@@ -13,7 +13,7 @@ import (
 )
 
 func labelsWith(role string) Labels {
-	return Labels{Kind: "rename", Origin: "explicit", Target: "code", Shape: "small", RepoRole: role}
+	return Labels{Kind: "rename", Origin: "file", Target: "code", Shape: "small", RepoRole: role}
 }
 
 func approvals(l Labels, n int, at time.Time) []Outcome {
@@ -149,6 +149,7 @@ func TestIsCredentialPath(t *testing.T) {
 		".env", ".env.prod", "prod/.env.local",
 		"certs/server.pem", "keys/id.key", "AUTH.JSON",
 		"config/secrets.json", "deploy/credentials.yaml", "SECRET_VALUE",
+		"secrets/token.json", "./secrets/token.json",
 	} {
 		if !IsCredentialPath(want) {
 			t.Errorf("IsCredentialPath(%q) = false, want true", want)
@@ -340,5 +341,177 @@ func TestClassifyUnresolvableRepoRoot(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
 	if got := ClassifyTarget(missing, "src/main.go", nil); got != "live_config" {
 		t.Errorf("ClassifyTarget with a missing repo root = %q, want live_config", got)
+	}
+}
+
+func TestClassifyNormalizesPath(t *testing.T) {
+	repo := t.TempDir()
+	// Dotted and redundant prefixes must classify exactly like the
+	// clean path: "./.github/..." is ci, not config.
+	for _, rel := range []string{
+		"./.github/workflows/build.yml",
+		"a/../.github/workflows/build.yml",
+		".circleci//config.yml",
+	} {
+		if got := ClassifyTarget(repo, rel, nil); got != "ci" {
+			t.Errorf("ClassifyTarget(%q) = %q, want ci", rel, got)
+		}
+	}
+}
+
+func TestUnknownLabelsNeverGraduate(t *testing.T) {
+	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		labels Labels
+	}{
+		{"both empty", Labels{Kind: "rename", Origin: "", Target: "", Shape: "small", RepoRole: "site"}},
+		{"unknown target", Labels{Kind: "rename", Origin: "file", Target: "script", Shape: "small", RepoRole: "site"}},
+		{"unknown origin", Labels{Kind: "rename", Origin: "explicit", Target: "code", Shape: "small", RepoRole: "site"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			auto, why := Decide(approvals(c.labels, 10, base), c.labels, "new text", "src/x.go", 10)
+			if auto {
+				t.Fatalf("auto with unknown labels %+v: %s", c.labels, why)
+			}
+			if !strings.Contains(why, "unknown label") {
+				t.Errorf("why = %q, want it to name the unknown label", why)
+			}
+		})
+	}
+}
+
+func TestWhitespaceOnlyNewTextIsDeletion(t *testing.T) {
+	l := labelsWith("site")
+	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	outs := approvals(l, 10, base)
+	for _, ws := range []string{"\n", "   ", "\t\n"} {
+		auto, why := Decide(outs, l, ws, "src/x.go", 10)
+		if auto {
+			t.Fatalf("auto with whitespace-only new text %q: %s", ws, why)
+		}
+		if !strings.Contains(why, "deletion") {
+			t.Errorf("why = %q, want the deletion rule for %q", why, ws)
+		}
+	}
+}
+
+func TestDuplicateApprovalsCountOnce(t *testing.T) {
+	l := labelsWith("site")
+	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	one := Outcome{ChangeID: "chg-000", Labels: l, Decision: "approved", By: "human", At: base, Repo: "r1", Commit: "abc123"}
+	var dup []Outcome
+	for i := 0; i < 10; i++ {
+		dup = append(dup, one)
+	}
+	if auto, why := Decide(dup, l, "new text", "src/x.go", 10); auto {
+		t.Fatalf("auto with the same approval appended 10 times: %s", why)
+	}
+	var empty []Outcome
+	for i := 0; i < 10; i++ {
+		empty = append(empty, Outcome{ChangeID: "", Labels: l, Decision: "approved", By: "human", At: base, Repo: "r1", Commit: "abc"})
+	}
+	if auto, why := Decide(empty, l, "new text", "src/x.go", 10); auto {
+		t.Fatalf("auto with empty change IDs: %s", why)
+	}
+	if auto, why := Decide(approvals(l, 10, base), l, "new text", "src/x.go", 10); !auto {
+		t.Fatalf("10 distinct approvals no longer graduate: %s", why)
+	}
+}
+
+func TestClassifyUnreadableDirFailsClosed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: chmod 0 does not block access")
+	}
+	repo := t.TempDir()
+	blocked := filepath.Join(repo, "blocked")
+	if err := os.MkdirAll(blocked, 0o755); err != nil {
+		t.Fatalf("mkdir blocked: %v", err)
+	}
+	if err := os.Chmod(blocked, 0); err != nil {
+		t.Fatalf("chmod blocked: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
+	if got := ClassifyTarget(repo, "blocked/file.go", nil); got != "live_config" {
+		t.Errorf("ClassifyTarget through an unreadable dir = %q, want live_config", got)
+	}
+}
+
+func TestResetOnEdited(t *testing.T) {
+	l := labelsWith("site")
+	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	outs := approvals(l, 10, base)
+	outs = append(outs, Outcome{
+		ChangeID: "chg-900", Labels: l, Decision: "edited", By: "human",
+		At: base.Add(time.Hour), Repo: "r1", Commit: "abc900",
+	})
+	if auto, why := Decide(outs, l, "new text", "src/x.go", 10); auto {
+		t.Fatalf("auto after an edited outcome, want false: %s", why)
+	}
+	outs = append(outs, Outcome{
+		ChangeID: "chg-901", Labels: l, Decision: "approved", By: "human",
+		At: base.Add(2 * time.Hour), Repo: "r1", Commit: "abc901",
+	})
+	if auto, why := Decide(outs, l, "new text", "src/x.go", 10); auto {
+		t.Fatalf("streak not reset by the edited outcome: %s", why)
+	}
+}
+
+func TestResetOnRejected(t *testing.T) {
+	l := labelsWith("site")
+	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	outs := approvals(l, 10, base)
+	outs = append(outs, Outcome{
+		ChangeID: "chg-900", Labels: l, Decision: "rejected", By: "human",
+		At: base.Add(time.Hour), Repo: "r1", Commit: "abc900",
+	})
+	if auto, why := Decide(outs, l, "new text", "src/x.go", 10); auto {
+		t.Fatalf("auto after a rejected outcome, want false: %s", why)
+	}
+	outs = append(outs, Outcome{
+		ChangeID: "chg-901", Labels: l, Decision: "approved", By: "human",
+		At: base.Add(2 * time.Hour), Repo: "r1", Commit: "abc901",
+	})
+	if auto, why := Decide(outs, l, "new text", "src/x.go", 10); auto {
+		t.Fatalf("streak not reset by the rejected outcome: %s", why)
+	}
+}
+
+func TestIsCredentialTarget(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "secrets"), 0o755); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "secrets", "token.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("write token.json: %v", err)
+	}
+	// A symlink into the secrets directory: the path itself is not a
+	// credential path, the resolved target is.
+	if err := os.MkdirAll(filepath.Join(repo, "config"), 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	if err := os.Symlink("../secrets/token.json", filepath.Join(repo, "config", "token.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{"secrets/token.json", true},
+		{"config/token.json", true}, // symlink to secrets/token.json
+		{"secrets/new.json", true},  // missing tail under secrets/
+		{"src/app.go", false},
+		{"config.json", false},
+	}
+	for _, c := range cases {
+		if got := IsCredentialTarget(repo, c.rel); got != c.want {
+			t.Errorf("IsCredentialTarget(%q) = %v, want %v", c.rel, got, c.want)
+		}
+	}
+	// A missing repo root fails closed.
+	missing := filepath.Join(t.TempDir(), "nope")
+	if !IsCredentialTarget(missing, "src/app.go") {
+		t.Error("IsCredentialTarget with a missing repo root = false, want true (fail closed)")
 	}
 }

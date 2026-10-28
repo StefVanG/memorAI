@@ -10,10 +10,16 @@ import (
 // ci, doc, config or code, in that order of precedence. A path whose
 // resolved location is outside the repo root or inside one of
 // liveDirs is live_config, even when the path itself looks like code.
-// The target file may not exist yet: the deepest existing ancestor is
-// resolved and the missing tail is re-appended, and any other
-// resolution failure fails closed to live_config.
+// The relPath is normalized (cleaned, slash-separated) first, so
+// "./.github/workflows/ci.yml" classifies exactly like
+// ".github/workflows/ci.yml". The target file may not exist yet: the
+// deepest existing ancestor is resolved and the missing tail is
+// re-appended, and any other resolution failure fails closed to
+// live_config. Credential material is not a class of its own: the
+// result is still the normal class, and the credential floor is
+// enforced by IsCredentialPath / IsCredentialTarget.
 func ClassifyTarget(repoRoot, relPath string, liveDirs []string) string {
+	relPath = filepath.ToSlash(filepath.Clean(relPath))
 	// The repo root must exist: a missing root cannot be verified to
 	// contain the target. resolveExisting alone would not catch this,
 	// because it re-appends the missing tail to an existing ancestor
@@ -63,11 +69,22 @@ func ClassifyTarget(repoRoot, relPath string, liveDirs []string) string {
 	return "code"
 }
 
-// IsCredentialPath reports whether the base name of relPath matches a
+// IsCredentialPath reports whether any component of relPath matches a
 // credential pattern: .env*, *.pem, *.key, auth.json, or any name
-// containing "secret" or "credential". Matching is case-insensitive.
+// containing "secret" or "credential". Matching is case-insensitive,
+// and the path is normalized first, so a secrets directory anywhere in
+// the path is caught, not only a credential file name.
 func IsCredentialPath(relPath string) bool {
-	base := strings.ToLower(filepath.Base(relPath))
+	for _, comp := range strings.Split(filepath.ToSlash(filepath.Clean(relPath)), "/") {
+		if isCredentialComponent(comp) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCredentialComponent(comp string) bool {
+	base := strings.ToLower(comp)
 	if strings.HasPrefix(base, ".env") {
 		return true
 	}
@@ -78,6 +95,40 @@ func IsCredentialPath(relPath string) bool {
 		return true
 	}
 	return strings.Contains(base, "secret") || strings.Contains(base, "credential")
+}
+
+// IsCredentialTarget reports whether a change to relPath in the repo
+// at repoRoot must stay human because it targets credential material:
+// true when relPath is a credential path itself, or when the resolved
+// target, relative to the resolved repo root, is one (a symlink named
+// config/token.json that points into a secrets directory is caught).
+// It fails closed: a repo root or target that cannot be resolved, or
+// a target that resolves outside the repo root, reports true.
+func IsCredentialTarget(repoRoot, relPath string) bool {
+	if IsCredentialPath(relPath) {
+		return true
+	}
+	// The repo root must exist: resolveExisting alone would re-append
+	// the missing tail and report a success that verifies nothing.
+	if _, err := os.Stat(repoRoot); err != nil {
+		return true
+	}
+	repo, ok := resolveExisting(repoRoot)
+	if !ok {
+		return true
+	}
+	target, ok := resolveExisting(filepath.Join(repoRoot, relPath))
+	if !ok {
+		return true
+	}
+	if !insidePath(repo, target) {
+		return true
+	}
+	rel, err := filepath.Rel(repo, target)
+	if err != nil {
+		return true
+	}
+	return IsCredentialPath(rel)
 }
 
 // isCIPath reports whether relPath names CI configuration.
@@ -117,6 +168,11 @@ func resolveExisting(p string) (string, bool) {
 				resolved = filepath.Join(resolved, tail[i])
 			}
 			return resolved, true
+		} else if !os.IsNotExist(err) {
+			// Only a missing path is recoverable by re-appending the
+			// missing tail; any other error (permission denied, ...)
+			// means what is below cannot be verified, so fail closed.
+			return "", false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

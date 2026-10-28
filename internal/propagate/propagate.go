@@ -180,6 +180,16 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 			queued = append(queued, c)
 			continue
 		}
+		// A credential target never graduates: it is checked before
+		// the ledger, on the path and its resolved target, so a clean
+		// streak can never write credential material.
+		if ledger.IsCredentialTarget(c.RepoPath, c.File) {
+			if err := queueHeld(home, &c, "hard floor: credential path"); err != nil {
+				return nil, nil, err
+			}
+			queued = append(queued, c)
+			continue
+		}
 		auto, why := ledger.Decide(outs, c.Labels, c.Edits[0].New, c.File, cfg.GraduationThreshold)
 		if !auto {
 			if err := queueHeld(home, &c, why); err != nil {

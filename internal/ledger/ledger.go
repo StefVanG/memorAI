@@ -118,11 +118,16 @@ func Load(home string) ([]Outcome, error) {
 // Decide reports whether a change with labels l, new text newText and
 // path relPath may be applied automatically. A hard floor keeps it
 // human: the target is live_config or ci, the origin is inferred, the
-// path is a credential path, or the change deletes content. Otherwise
-// it is automatic iff at least threshold clean human approvals for
-// l.Key() follow the last edit, rejection or revert of that key;
-// automatic outcomes never count toward the streak, and a threshold
-// below 1 is never automatic. why names the rule that decided.
+// path is a credential path, or the change deletes content (including
+// whitespace-only replacements). Unknown labels never graduate either:
+// the target must be one of doc, config or code and the origin one of
+// stated or file, so any label the system does not understand keeps
+// the decision with a human. Otherwise it is automatic iff at least
+// threshold distinct clean human approvals (by ChangeID; an empty
+// ChangeID never counts) for l.Key() follow the last edit, rejection
+// or revert of that key; automatic outcomes never count toward the
+// streak, and a threshold below 1 is never automatic. why names the
+// rule that decided.
 func Decide(outs []Outcome, l Labels, newText, relPath string, threshold int) (bool, string) {
 	switch {
 	case l.Target == "live_config":
@@ -133,10 +138,14 @@ func Decide(outs []Outcome, l Labels, newText, relPath string, threshold int) (b
 		return false, "hard floor: origin is inferred"
 	case IsCredentialPath(relPath):
 		return false, "hard floor: credential path"
-	case newText == "":
+	case strings.TrimSpace(newText) == "":
 		return false, "hard floor: change has empty new text (deletion)"
 	case threshold < 1:
 		return false, "threshold below 1: never automatic"
+	case l.Target != "doc" && l.Target != "config" && l.Target != "code":
+		return false, fmt.Sprintf("unknown label target=%q", l.Target)
+	case l.Origin != "stated" && l.Origin != "file":
+		return false, fmt.Sprintf("unknown label origin=%q", l.Origin)
 	}
 	key := l.Key()
 	lastReset := -1
@@ -151,9 +160,11 @@ func Decide(outs []Outcome, l Labels, newText, relPath string, threshold int) (b
 	}
 	count := 0
 	first := -1
+	seen := map[string]bool{}
 	for i := lastReset + 1; i < len(outs); i++ {
 		o := outs[i]
-		if o.Labels.Key() == key && o.Decision == "approved" && o.By == "human" {
+		if o.Labels.Key() == key && o.Decision == "approved" && o.By == "human" && o.ChangeID != "" && !seen[o.ChangeID] {
+			seen[o.ChangeID] = true
 			if first == -1 {
 				first = i
 			}

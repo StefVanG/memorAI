@@ -400,6 +400,82 @@ func TestDirtyTargetQueues(t *testing.T) {
 	}
 }
 
+func TestCredentialTargetQueuesBeforeDecide(t *testing.T) {
+	home, id, repoPath := newEnv(t)
+	now := time.Now()
+
+	// Two credential targets: one direct (secrets/token.json: a
+	// basename check alone misses it, so only the component and
+	// resolved-target check can catch it) and one reached through a
+	// symlink (config/token.json -> ../secrets/token.json). Commit
+	// them so the repo stays clean for the doc change below.
+	if err := os.MkdirAll(filepath.Join(repoPath, "secrets"), 0o755); err != nil {
+		t.Fatalf("mkdir secrets: %v", err)
+	}
+	mustWrite(t, filepath.Join(repoPath, "secrets", "token.json"), "version 1.0\n")
+	if err := os.MkdirAll(filepath.Join(repoPath, "config"), 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	if err := os.Symlink("../secrets/token.json", filepath.Join(repoPath, "config", "token.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	git(t, repoPath, "add", "-A")
+	git(t, repoPath, "commit", "-m", "add credential copies")
+	for _, p := range []string{"secrets/token.json", "config/token.json"} {
+		if err := facts.AddUse(home, "app.version", facts.Use{Repo: id, Path: p, Pattern: "version (?P<v>[0-9.]+)"}); err != nil {
+			t.Fatalf("facts.AddUse %s: %v", p, err)
+		}
+	}
+	touchAgo(t, filepath.Join(repoPath, "secrets", "token.json"), time.Hour, now)
+
+	setFact(t, home, "1.1", now)
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 3 {
+		t.Fatalf("Plan = %d changes, err %v; want 3", len(cs), err)
+	}
+	// Graduate every key so only the credential floor can stop the
+	// credential changes.
+	for _, c := range cs {
+		for i := 0; i < 10; i++ {
+			if err := ledger.Append(home, ledger.Outcome{
+				ChangeID: fmt.Sprintf("seed-%s-%02d", c.ID, i),
+				Labels:   c.Labels,
+				Decision: "approved",
+				By:       "human",
+				At:       now.Add(-time.Duration(i+1) * time.Hour),
+				Repo:     c.Repo,
+				Commit:   fmt.Sprintf("seedcommit-%s-%02d", c.ID, i),
+			}); err != nil {
+				t.Fatalf("ledger.Append: %v", err)
+			}
+		}
+	}
+	applied, queued, err := Apply(home, cs, now)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(applied) != 1 || len(queued) != 2 {
+		t.Fatalf("Apply applied %d, queued %d; want 1 (the doc), 2 (the credential targets)", len(applied), len(queued))
+	}
+	queuedFiles := map[string]bool{}
+	for _, q := range queued {
+		queuedFiles[q.File] = true
+		if !strings.Contains(q.Why, "hard floor: credential path") {
+			t.Errorf("queued %s Why = %q, want hard floor: credential path", q.File, q.Why)
+		}
+	}
+	if !queuedFiles["secrets/token.json"] || !queuedFiles["config/token.json"] {
+		t.Errorf("queued files = %v, want both credential targets", queuedFiles)
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "secrets", "token.json"))
+	if err != nil {
+		t.Fatalf("read token.json: %v", err)
+	}
+	if !strings.Contains(string(data), "version 1.0") {
+		t.Errorf("credential file was written without approval: %q", string(data))
+	}
+}
+
 func TestNeverPushes(t *testing.T) {
 	home, _, repoPath := newEnv(t)
 	now := time.Now()
