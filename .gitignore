@@ -1,0 +1,12 @@
+# Build output
+/memorai
+/dist/
+*.test
+*.out
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+.DS_Store
+CLAUDE.local.md
+.qwen/QWEN.local.md
