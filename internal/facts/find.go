@@ -1,19 +1,28 @@
 package facts
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/StefVanG/memorai/internal/secrets"
 )
 
 // Hit is one line of one file that contains the searched literal.
-// Line is 1-based; Text is the line's content.
+// Line is 1-based; Text is the line's content, replaced by hiddenLine
+// when the line matches a secret pattern.
 type Hit struct {
 	File string
 	Line int
 	Text string
 }
+
+// hiddenLine replaces the text of a matching line that matches a
+// secret pattern: hits are shown to agents later (MCP), so raw secret
+// text must never leave the tool.
+const hiddenLine = "[line hidden: matches a secret pattern]"
 
 // maxFindSize is the largest file FindLiteral reads (2 MiB).
 const maxFindSize = 2 << 20
@@ -39,8 +48,14 @@ var skipDirs = map[string]bool{
 // only themselves. The walk never follows symlinks, never enters the
 // skip directories (a root passed explicitly is still scanned), skips
 // files over 2 MiB and files with a NUL byte in their first 8 KiB.
-// A read error is returned together with the hits found so far.
+// A matching line that matches a secret pattern is reported with its
+// text replaced by hiddenLine. An empty literal is refused: it would
+// match every line. A read error is returned together with the hits
+// found so far.
 func FindLiteral(roots []string, literal string) ([]Hit, error) {
+	if literal == "" {
+		return nil, fmt.Errorf("memorai: empty literal would match every line")
+	}
 	var hits []Hit
 	var failed error
 	for _, root := range roots {
@@ -87,9 +102,14 @@ func FindLiteral(roots []string, literal string) ([]Hit, error) {
 				return nil
 			}
 			for i, line := range strings.Split(string(data), "\n") {
-				if strings.Contains(line, literal) {
-					hits = append(hits, Hit{File: p, Line: i + 1, Text: line})
+				if !strings.Contains(line, literal) {
+					continue
 				}
+				text := line
+				if secrets.Contains(line) {
+					text = hiddenLine
+				}
+				hits = append(hits, Hit{File: p, Line: i + 1, Text: text})
 			}
 			return nil
 		})

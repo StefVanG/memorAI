@@ -173,10 +173,14 @@ func Set(home string, f Fact, now time.Time) (old Fact, err error) {
 }
 
 // AddUse appends u to the fact's where-used list and commits the data
-// home. The pattern must compile and have exactly one named group,
-// "v". Adding a use that is already present is a no-op.
+// home. The path must be a relative path inside the repo, because later
+// commands write to it; the pattern must compile and have exactly one
+// named group, "v". Adding a use that is already present is a no-op.
 func AddUse(home, id string, u Use) error {
 	if err := validateID(id); err != nil {
+		return err
+	}
+	if err := validateUsePath(u.Path); err != nil {
 		return err
 	}
 	if _, err := validatePattern(u.Pattern); err != nil {
@@ -207,6 +211,17 @@ func AddUse(home, id string, u Use) error {
 		return err
 	}
 	return store.Commit(home, fmt.Sprintf("fact: %s where-used: %s", id, u.Path), path)
+}
+
+// validateUsePath reports an error when p is not a relative path that
+// stays inside its repo: it is empty, absolute, or escapes the root via
+// "..". Later commands write to these paths, so an escaping path would
+// write outside the repo.
+func validateUsePath(p string) error {
+	if !filepath.IsLocal(p) {
+		return fmt.Errorf("memorai: where-used path %q must be a relative path inside its repo", p)
+	}
+	return nil
 }
 
 // validatePattern compiles p and requires exactly one named group, "v".
@@ -254,7 +269,9 @@ func mergeUses(old, fresh []Use) []Use {
 // Copies finds every match of every where-used pattern of f on disk.
 // Repo paths come from repos.Load. A use whose pattern matches
 // nothing is reported as a "pattern lost" error (the surrounding text
-// changed); an untracked repo or an unreadable file is reported too.
+// changed); an untracked repo, an unreadable file and a use whose path
+// is not a relative path inside its repo are reported too (the JSON
+// can be edited by hand).
 func Copies(home string, f Fact) ([]Copy, []error) {
 	rs, err := repos.Load(home)
 	if err != nil {
@@ -263,6 +280,10 @@ func Copies(home string, f Fact) ([]Copy, []error) {
 	var out []Copy
 	var errs []error
 	for _, u := range f.WhereUsed {
+		if err := validateUsePath(u.Path); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		re, ok := rs[u.Repo]
 		if !ok {
 			errs = append(errs, fmt.Errorf("memorai: pattern lost: repo %s is not tracked", u.Repo))

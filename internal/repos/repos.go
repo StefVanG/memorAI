@@ -187,16 +187,30 @@ func SetRole(home, path, role string) error {
 // originURL returns the origin remote of the repo at path, or "" when
 // it has none. Userinfo (user:token@) is stripped from URLs that parse
 // with a scheme, so credentials in a remote URL never reach the data
-// home. scp-style URLs (git@host:path) have no scheme and pass through
-// unchanged.
+// home.
 func originURL(path string) string {
 	raw, err := gitOutput(path, "remote", "get-url", "origin")
 	if err != nil {
 		return ""
 	}
-	raw = strings.TrimSpace(raw)
+	return cleanRemote(strings.TrimSpace(raw))
+}
+
+// cleanRemote strips credentials from a remote URL. A URL that
+// url.Parse accepts loses its userinfo. A URL that url.Parse rejects
+// is untrusted: if it contains '@' it may carry credentials and fails
+// closed to ""; otherwise it passes through unchanged. Note that
+// scp-style URLs (git@host:path) are rejected by url.Parse, so they
+// fail closed too.
+func cleanRemote(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.User == nil {
+	if err != nil {
+		if strings.Contains(raw, "@") {
+			return ""
+		}
+		return raw
+	}
+	if u.Scheme == "" || u.User == nil {
 		return raw
 	}
 	u.User = nil

@@ -1,6 +1,7 @@
 package facts
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,5 +211,103 @@ func TestFindLiteralDotIsLiteral(t *testing.T) {
 	}
 	if hits[0].Line != 1 {
 		t.Errorf("hit Line = %d, want 1", hits[0].Line)
+	}
+}
+
+func TestAddUseRefusesEscapingPath(t *testing.T) {
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, time.Now()); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	factPath := filepath.Join(home, "facts", "app.version.json")
+	before, err := os.ReadFile(factPath)
+	if err != nil {
+		t.Fatalf("read fact: %v", err)
+	}
+	for _, p := range []string{"../outside.md", "/etc/hosts", ""} {
+		if err := AddUse(home, "app.version", Use{Repo: "abc123", Path: p, Pattern: "(?P<v>[^`]+)"}); err == nil {
+			t.Errorf("AddUse accepted path %q, want an error", p)
+		}
+	}
+	after, err := os.ReadFile(factPath)
+	if err != nil {
+		t.Fatalf("read fact: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("fact file changed after AddUse refused escaping paths, want it untouched")
+	}
+}
+
+func TestCopiesSkipsEscapingPath(t *testing.T) {
+	root := t.TempDir()
+	home, repoID := newHomeTracking(t, root, map[string]string{
+		"README.md": "The app is on `1.0`\n",
+	})
+	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, time.Now()); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	// A real file outside the repo that the escaping path resolves to:
+	// without the check, Copies reads it and reports copies from it.
+	if err := os.WriteFile(filepath.Join(root, "outside.md"), []byte("The app is on `9.9`\n"), 0o644); err != nil {
+		t.Fatalf("write outside.md: %v", err)
+	}
+	// Simulate a fact JSON edited by hand: AddUse now refuses such
+	// paths, but an old or edited file can still contain one.
+	f, err := Get(home, "app.version")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	f.WhereUsed = []Use{{Repo: repoID, Path: "../outside.md", Pattern: "(?P<v>[^`]+)"}}
+	if err := store.WriteJSON(filepath.Join(home, "facts", "app.version.json"), f); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+
+	copies, errs := Copies(home, f)
+	if len(errs) == 0 {
+		t.Fatal("Copies returned no error for a use with an escaping path, want one")
+	}
+	var joined strings.Builder
+	for _, e := range errs {
+		joined.WriteString(e.Error())
+		joined.WriteByte('\n')
+	}
+	if !strings.Contains(joined.String(), "../outside.md") {
+		t.Errorf("Copies errors do not refer to the escaping path: %s", joined.String())
+	}
+	if len(copies) != 0 {
+		t.Errorf("Copies returned %d copies for an escaping path, want none: %+v", len(copies), copies)
+	}
+}
+
+func TestFindLiteralHidesSecretLines(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("api_key = FIXTURE version 0.7.3rc1\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	hits, err := FindLiteral([]string{root}, "0.7.3rc1")
+	if err != nil {
+		t.Fatalf("FindLiteral: %v", err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("FindLiteral returned %d hits, want 1: %+v", len(hits), hits)
+	}
+	if strings.Contains(hits[0].Text, "abcdefgh12345") {
+		t.Errorf("hit Text leaks the secret from the line: %q", hits[0].Text)
+	}
+	if hits[0].Text != "[line hidden: matches a secret pattern]" {
+		t.Errorf("hit Text = %q, want the hidden-line marker", hits[0].Text)
+	}
+}
+
+func TestFindLiteralRefusesEmpty(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := FindLiteral([]string{root}, ""); err == nil {
+		t.Fatal("FindLiteral accepted an empty literal, want an error (it would match every line)")
 	}
 }
