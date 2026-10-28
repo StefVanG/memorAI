@@ -1,0 +1,185 @@
+package repos
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/StefVanG/memorai/internal/store"
+)
+
+// git runs a git command in dir with a fixed test author and signing
+// disabled, so the tests never depend on the machine's global git
+// config.
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-C", dir,
+		"-c", "user.name=test",
+		"-c", "user.email=test@example.invalid",
+		"-c", "commit.gpgsign=false"}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// newRepo creates a git repo at dir containing the given files and
+// returns its root commit hash.
+func newRepo(t *testing.T, dir string, files map[string]string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	git(t, dir, "init")
+	for name, content := range files {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", name, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-m", "initial")
+	return git(t, dir, "rev-parse", "HEAD")
+}
+
+func TestScanFindsReposAndSkipsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	idA := newRepo(t, filepath.Join(root, "a"), map[string]string{"a.txt": "a"})
+	idB := newRepo(t, filepath.Join(root, "nested", "b"), map[string]string{"b.txt": "b"})
+	// Directory symlink inside repo a. The walker must not follow it:
+	// b is already discovered via nested/b, and following the symlink
+	// would report b under the wrong path (a/link).
+	if err := os.Symlink("../nested/b", filepath.Join(root, "a", "link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	empty := filepath.Join(root, "c")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatalf("mkdir c: %v", err)
+	}
+	git(t, empty, "init")
+
+	repos, errs := Scan([]string{root})
+
+	if len(repos) != 2 {
+		t.Fatalf("Scan returned %d repos, want 2: %+v", len(repos), repos)
+	}
+	ids := map[string]bool{repos[0].ID: true, repos[1].ID: true}
+	if !ids[idA] || !ids[idB] {
+		t.Errorf("Scan IDs = %v, want %v and %v", repos, idA, idB)
+	}
+	paths := map[string]bool{repos[0].Path: true, repos[1].Path: true}
+	for _, want := range []string{
+		filepath.Join(root, "a"),
+		filepath.Join(root, "nested", "b"),
+	} {
+		if !paths[want] {
+			t.Errorf("Scan paths = %v, want %s among them", paths, want)
+		}
+	}
+	if len(errs) != 1 {
+		t.Fatalf("Scan returned %d errors, want 1 (repo c without commits): %v", len(errs), errs)
+	}
+	if !strings.Contains(errs[0].Error(), empty) {
+		t.Errorf("error %q does not refer to repo %s", errs[0], empty)
+	}
+}
+
+func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	p1 := filepath.Join(root, "app")
+	id := newRepo(t, p1, map[string]string{"main.go": "package main"})
+
+	rs, errs := Scan([]string{root})
+	if len(rs) != 1 || len(errs) != 0 {
+		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(rs), len(errs), rs, errs)
+	}
+	if err := Save(home, rs); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if err := SetRole(home, p1, "image"); err != nil {
+		t.Fatalf("SetRole: %v", err)
+	}
+
+	p2 := filepath.Join(root, "app-moved")
+	if err := os.Rename(p1, p2); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	rs2, errs2 := Scan([]string{root})
+	if len(rs2) != 1 || len(errs2) != 0 {
+		t.Fatalf("rescan = %d repos, %d errs, want 1, 0", len(rs2), len(errs2))
+	}
+	if rs2[0].ID != id {
+		t.Fatalf("rescan ID = %s, want %s (same repo after move)", rs2[0].ID, id)
+	}
+	if err := Save(home, rs2); err != nil {
+		t.Fatalf("Save after move: %v", err)
+	}
+
+	loaded, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	r := loaded[id]
+	if r.Path != p2 {
+		t.Errorf("Path = %q, want %q (moved repo keeps its record with the new path)", r.Path, p2)
+	}
+	if r.Role != "image" {
+		t.Errorf("Role = %q, want %q (previously assigned role must survive a rescan)", r.Role, "image")
+	}
+}
+
+func TestRootIDDeterministicWithTwoRoots(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "two-roots")
+	newRepo(t, dir, map[string]string{"a.txt": "alpha"})
+
+	// Create a second root commit on an orphan branch and merge it,
+	// so the repo has two unrelated root commits. Remember the branch
+	// name first: after an orphan checkout, HEAD@{1} is unborn, so
+	// "git checkout -" cannot return to the original branch.
+	branch := git(t, dir, "rev-parse", "--abbrev-ref", "HEAD")
+	git(t, dir, "checkout", "--orphan", "orphan")
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("beta"), 0o644); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-m", "orphan root")
+	git(t, dir, "checkout", branch)
+	git(t, dir, "merge", "--allow-unrelated-histories", "--no-ff", "-m", "merge orphan", "orphan")
+
+	// Independent expectation: the lexicographically smallest of the
+	// root commits git itself reports.
+	lines := strings.Fields(git(t, dir, "rev-list", "--max-parents=0", "HEAD"))
+	if len(lines) != 2 {
+		t.Fatalf("repo has %d root commits, want 2: %v", len(lines), lines)
+	}
+	sort.Strings(lines)
+	want := lines[0]
+
+	got, err := RootID(dir)
+	if err != nil {
+		t.Fatalf("RootID: %v", err)
+	}
+	if got != want {
+		t.Errorf("RootID = %s, want %s (smallest of the two root commits)", got, want)
+	}
+	again, err := RootID(dir)
+	if err != nil {
+		t.Fatalf("RootID second call: %v", err)
+	}
+	if again != got {
+		t.Errorf("RootID = %s then %s, want a deterministic ID", got, again)
+	}
+}
