@@ -1,6 +1,7 @@
 package propagate
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -526,5 +527,479 @@ func TestNeverPushes(t *testing.T) {
 	after := git(t, bare, "rev-parse", "refs/heads/main")
 	if after != before {
 		t.Errorf("bare main moved from %s to %s; memorAI must never push", before, after)
+	}
+}
+
+func TestCommitFailureRestoresOriginal(t *testing.T) {
+	home, _, repoPath := newEnv(t)
+	now := time.Now()
+	setFact(t, home, "1.1", now)
+
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if _, _, err := Apply(home, cs, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	// A pre-commit hook that always fails makes the commit fail after
+	// the file has been rewritten and staged.
+	hook := filepath.Join(repoPath, ".git", "hooks", "pre-commit")
+	mustWrite(t, hook, "#!/bin/sh\nexit 1\n")
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatalf("chmod hook: %v", err)
+	}
+	original, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read original: %v", err)
+	}
+
+	if err := Approve(home, cs[0].ID, now); err == nil {
+		t.Fatal("Approve succeeded with a failing pre-commit hook; want an error")
+	}
+	got, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README after failed approve: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("README after failed commit = %q, want the original bytes %q", got, original)
+	}
+	if staged, _ := gitOutput(repoPath, "diff", "--cached", "--name-only", "--", "README.md"); staged != "" {
+		t.Errorf("staged changes for README.md = %q, want none (the failed commit's staging must be undone)", staged)
+	}
+	if status, _ := gitOutput(repoPath, "status", "--porcelain", "--", "README.md"); strings.TrimSpace(status) != "" {
+		t.Errorf("git status for README.md = %q, want empty (restored and unstaged)", status)
+	}
+}
+
+func TestRewriteFileRefusesHeadMismatch(t *testing.T) {
+	home, _, repoPath := newEnv(t)
+	setFact(t, home, "1.1", time.Now())
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	// A concurrent edit that lands after CanWrite: the working tree no
+	// longer matches HEAD, so rewriteFile must refuse instead of
+	// committing the foreign edit.
+	mustWrite(t, filepath.Join(repoPath, "README.md"), "The app is on `1.0` ok, edited concurrently\n")
+	_, _, reason := rewriteFile(cs[0])
+	if reason != "file changed" {
+		t.Fatalf("rewriteFile reason = %q, want \"file changed\"", reason)
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	if !strings.Contains(string(data), "edited concurrently") {
+		t.Errorf("README = %q, want the concurrent edit left intact", data)
+	}
+}
+
+func TestApproveRefusesHandEditedPending(t *testing.T) {
+	home, _, repoPath := newEnv(t)
+	now := time.Now()
+	// Repoint the second tracked file so that the pending change's
+	// edit span (line 1, [15:18)) holds "1.0" there too: without a
+	// fresh-plan check, approval would rewrite and commit it.
+	mustWrite(t, filepath.Join(repoPath, "HISTORY.md"), "the app is now 1.0 x\n")
+	git(t, repoPath, "add", "HISTORY.md")
+	git(t, repoPath, "commit", "-m", "reword history")
+	touchAgo(t, filepath.Join(repoPath, "HISTORY.md"), time.Hour, now)
+
+	setFact(t, home, "1.1", now)
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if _, _, err := Apply(home, cs, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	id := cs[0].ID
+
+	// Hand-edit the pending JSON: point it at the other clean tracked
+	// file.
+	p := filepath.Join(home, "pending", id+".json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read pending: %v", err)
+	}
+	if !strings.Contains(string(data), `"file": "README.md"`) {
+		t.Fatalf("pending JSON = %s, want it to name README.md", data)
+	}
+	mustWrite(t, p, strings.Replace(string(data), `"file": "README.md"`, `"file": "HISTORY.md"`, 1))
+
+	before, err := os.ReadFile(filepath.Join(repoPath, "HISTORY.md"))
+	if err != nil {
+		t.Fatalf("read HISTORY: %v", err)
+	}
+	if err := Approve(home, id, now); err == nil {
+		t.Fatal("Approve succeeded on a hand-edited pending file; want an error")
+	}
+	after, err := os.ReadFile(filepath.Join(repoPath, "HISTORY.md"))
+	if err != nil {
+		t.Fatalf("read HISTORY after approve: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("HISTORY.md was rewritten by approval of a hand-edited pending file")
+	}
+	if _, err := os.ReadFile(p); err != nil {
+		t.Errorf("pending file %s was removed; a refused approval must keep it", p)
+	}
+}
+
+func TestApproveRefusesStaleValue(t *testing.T) {
+	home, _, repoPath := newEnv(t)
+	now := time.Now()
+	setFact(t, home, "1.1", now)
+
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if _, _, err := Apply(home, cs, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	id := cs[0].ID
+	original, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+
+	// The fact moves on while the 1.1 change sits in the queue.
+	setFact(t, home, "1.2", now)
+
+	if err := Approve(home, id, now); err == nil {
+		t.Fatal("Approve succeeded for a change whose value is no longer current; want an error")
+	}
+	got, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README after approve: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("README = %q, want it untouched (the 1.1 change is stale)", got)
+	}
+	if _, err := os.ReadFile(filepath.Join(home, "pending", id+".json")); err != nil {
+		t.Error("the pending file was removed; a refused approval must keep it")
+	}
+}
+
+func TestApplyQueuesStalePlan(t *testing.T) {
+	home, _, repoPath := newEnv(t)
+	now := time.Now()
+	setFact(t, home, "1.1", now)
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	// The fact moves on before Apply runs, so the planned 1.1 change
+	// is obsolete even though the key has graduated.
+	setFact(t, home, "1.2", now)
+	seed(t, home, 10, now)
+	original, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+
+	applied, queued, err := Apply(home, cs, now)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(applied) != 0 || len(queued) != 1 {
+		t.Fatalf("Apply applied %d, queued %d; want 0, 1 (stale)", len(applied), len(queued))
+	}
+	if !strings.Contains(queued[0].Why, "stale: plan changed") {
+		t.Errorf("queued Why = %q, want stale: plan changed", queued[0].Why)
+	}
+	got, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("README = %q, want it untouched (the 1.1 plan is stale)", got)
+	}
+}
+
+func TestPlanDedupesDuplicateSpans(t *testing.T) {
+	home, id, repoPath := newEnv(t)
+	now := time.Now()
+	// A second registration that matches the exact same span as the
+	// first one (the literal "1.0" is the same 1.0).
+	if err := facts.AddUse(home, "app.version", facts.Use{Repo: id, Path: "README.md", Pattern: `(?P<v>1\.0)`}); err != nil {
+		t.Fatalf("facts.AddUse: %v", err)
+	}
+	setFact(t, home, "1.10", now)
+
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if len(cs[0].Edits) != 1 {
+		t.Fatalf("change has %d edits, want 1 (the duplicate span deduped)", len(cs[0].Edits))
+	}
+	seed(t, home, 10, now)
+	applied, queued, err := Apply(home, cs, now)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(applied) != 1 || len(queued) != 0 {
+		t.Fatalf("Apply applied %d, queued %d; want 1, 0", len(applied), len(queued))
+	}
+	readme, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	if n := strings.Count(string(readme), "1.10"); n != 1 {
+		t.Errorf("README has %d occurrences of 1.10, want exactly 1: %q", n, readme)
+	}
+	if strings.Contains(string(readme), "1.100") {
+		t.Errorf("README = %q, want no corruption from a double-applied edit", readme)
+	}
+	if !strings.Contains(string(readme), "The app is on `1.10` ok") {
+		t.Errorf("README = %q, want the single 1.10 registration", readme)
+	}
+}
+
+func TestPlanOverlapQueues(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	repoPath := filepath.Join(t.TempDir(), "r")
+	newRepo(t, repoPath, map[string]string{"README.md": "value 1.00 here\n"})
+	id, err := repos.RootID(repoPath)
+	if err != nil {
+		t.Fatalf("repos.RootID: %v", err)
+	}
+	if err := repos.Save(home, []repos.Repo{{ID: id, Path: repoPath, Role: "docs"}}); err != nil {
+		t.Fatalf("repos.Save: %v", err)
+	}
+	// The fact is 9.9, so both copies drift: "1.0" [6:9) and "1.00"
+	// [6:10) on line 1. The spans overlap, so no edit order can apply
+	// both and the file must be queued.
+	if _, err := facts.Set(home, facts.Fact{ID: "app.version", Kind: "version", Value: "9.9", Origin: "file"}, now); err != nil {
+		t.Fatalf("facts.Set: %v", err)
+	}
+	if err := facts.AddUse(home, "app.version", facts.Use{Repo: id, Path: "README.md", Pattern: `value (?P<v>1\.0)`}); err != nil {
+		t.Fatalf("facts.AddUse: %v", err)
+	}
+	if err := facts.AddUse(home, "app.version", facts.Use{Repo: id, Path: "README.md", Pattern: `(?P<v>1\.00)`}); err != nil {
+		t.Fatalf("facts.AddUse: %v", err)
+	}
+	touchAgo(t, filepath.Join(repoPath, "README.md"), time.Hour, now)
+
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if len(cs[0].Edits) != 0 {
+		t.Fatalf("change has %d edits, want none (overlapping registrations)", len(cs[0].Edits))
+	}
+	if cs[0].Why != "overlapping registrations" {
+		t.Fatalf("Why = %q, want overlapping registrations", cs[0].Why)
+	}
+
+	applied, queued, err := Apply(home, cs, now)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(applied) != 0 || len(queued) != 1 {
+		t.Fatalf("Apply applied %d, queued %d; want 0, 1", len(applied), len(queued))
+	}
+	if !strings.Contains(queued[0].Why, "overlapping registrations") {
+		t.Errorf("queued Why = %q, want overlapping registrations", queued[0].Why)
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	if string(data) != "value 1.00 here\n" {
+		t.Errorf("README = %q, want it untouched", data)
+	}
+}
+
+func TestQueueHeldKeepsEditedPending(t *testing.T) {
+	home, _, _ := newEnv(t)
+	now := time.Now()
+	setFact(t, home, "1.1", now)
+
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if _, _, err := Apply(home, cs, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	id := cs[0].ID
+	p := filepath.Join(home, "pending", id+".json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read pending: %v", err)
+	}
+	// A human annotates the pending file while it waits.
+	annotated := strings.Replace(string(data), `"why":`, `"human-note": "checked the diff", "why":`, 1)
+	if annotated == string(data) {
+		t.Fatalf("pending JSON has no \"why\" field to annotate: %s", data)
+	}
+	mustWrite(t, p, annotated)
+
+	// Re-running the plan and apply must not clobber the annotation.
+	cs, err = Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	if _, _, err := Apply(home, cs, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	after, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read pending: %v", err)
+	}
+	if !strings.Contains(string(after), `"human-note": "checked the diff"`) {
+		t.Errorf("pending file lost the human annotation: %s", after)
+	}
+}
+
+func TestApplyRefusesSwappedRepo(t *testing.T) {
+	home, id, repoPath := newEnv(t)
+	now := time.Now()
+	// Swap the registered repo directory for a different repo that
+	// happens to hold the same text at the same path: the recorded
+	// path string is unchanged, only the root commit differs.
+	other := filepath.Join(t.TempDir(), "o")
+	newRepo(t, other, map[string]string{
+		"README.md":  "The app is on `1.0` ok\n",
+		"HISTORY.md": "swapped in\n",
+	})
+	if err := os.RemoveAll(repoPath); err != nil {
+		t.Fatalf("remove repo: %v", err)
+	}
+	if err := os.Rename(other, repoPath); err != nil {
+		t.Fatalf("swap repo: %v", err)
+	}
+	touchAgo(t, filepath.Join(repoPath, "README.md"), time.Hour, now)
+
+	setFact(t, home, "1.1", now)
+	seed(t, home, 10, now)
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("Plan = %d changes, err %v; want 1", len(cs), err)
+	}
+	applied, queued, err := Apply(home, cs, now)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(applied) != 0 || len(queued) != 1 {
+		t.Fatalf("Apply applied %d, queued %d; want 0, 1 (swapped repo)", len(applied), len(queued))
+	}
+	if !strings.Contains(queued[0].Why, "is not "+id) {
+		t.Errorf("queued Why = %q, want it to name the identity mismatch (repo at %s is not %s)", queued[0].Why, repoPath, id)
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "README.md"))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	if !strings.Contains(string(data), "`1.0`") {
+		t.Errorf("the swapped repo was written: %q", data)
+	}
+}
+
+func TestSyncRevertsSurfacesErrors(t *testing.T) {
+	home, id, repoPath := newEnv(t)
+	now := time.Now()
+	// A second repo with a second registered copy, so the scan has two
+	// outcomes to check: one whose repo breaks (error) and one that
+	// really is reverted (must still be recorded).
+	otherPath := filepath.Join(t.TempDir(), "o")
+	newRepo(t, otherPath, map[string]string{"README.md": "The app is on `1.0` ok\n"})
+	oid, err := repos.RootID(otherPath)
+	if err != nil {
+		t.Fatalf("repos.RootID: %v", err)
+	}
+	if err := repos.Save(home, []repos.Repo{
+		{ID: id, Path: repoPath, Role: "docs"},
+		{ID: oid, Path: otherPath, Role: "docs"},
+	}); err != nil {
+		t.Fatalf("repos.Save: %v", err)
+	}
+	touchAgo(t, filepath.Join(otherPath, "README.md"), time.Hour, now)
+	if err := facts.AddUse(home, "app.version", facts.Use{Repo: oid, Path: "README.md", Pattern: "The app is on `(?P<v>[0-9.]+)` ok"}); err != nil {
+		t.Fatalf("facts.AddUse: %v", err)
+	}
+	setFact(t, home, "1.1", now)
+	// Both changes share one label key, so ten approvals graduate
+	// both at once. (seed() expects a single change; seed by hand.)
+	cs2, err := Plan(home, "app.version")
+	if err != nil || len(cs2) != 2 {
+		t.Fatalf("Plan = %d changes, err %v; want 2", len(cs2), err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := ledger.Append(home, ledger.Outcome{
+			ChangeID: fmt.Sprintf("seed-%02d", i),
+			Labels:   cs2[0].Labels,
+			Decision: "approved",
+			By:       "human",
+			At:       now.Add(-time.Duration(i+1) * time.Hour),
+			Repo:     cs2[0].Repo,
+			Commit:   fmt.Sprintf("seedcommit%d", i),
+		}); err != nil {
+			t.Fatalf("ledger.Append: %v", err)
+		}
+	}
+
+	cs, err := Plan(home, "app.version")
+	if err != nil || len(cs) != 2 {
+		t.Fatalf("Plan = %d changes, err %v; want 2", len(cs), err)
+	}
+	applied, queued, err := Apply(home, cs, now)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(applied) != 2 || len(queued) != 0 {
+		t.Fatalf("Apply applied %d, queued %d; want 2, 0", len(applied), len(queued))
+	}
+	outs, err := ledger.Load(home)
+	if err != nil {
+		t.Fatalf("ledger.Load: %v", err)
+	}
+	autoCommit := map[string]string{}
+	for _, o := range outs {
+		if o.Decision == "auto" {
+			autoCommit[o.Repo] = o.Commit
+		}
+	}
+	if len(autoCommit) != 2 {
+		t.Fatalf("ledger has %d auto outcomes, want 2", len(autoCommit))
+	}
+
+	// Break the first repo for the scan: git can no longer read it.
+	if err := os.RemoveAll(filepath.Join(repoPath, ".git")); err != nil {
+		t.Fatalf("remove .git: %v", err)
+	}
+	// The second repo really is reverted.
+	git(t, otherPath, "revert", "--no-edit", autoCommit[oid])
+
+	n, err := SyncReverts(home)
+	if err == nil {
+		t.Fatal("SyncReverts returned no error; want the RevertedBy failure of the broken repo")
+	}
+	if n != 1 {
+		t.Errorf("SyncReverts = %d, want 1 (the real revert is still recorded)", n)
+	}
+	outs, err = ledger.Load(home)
+	if err != nil {
+		t.Fatalf("ledger.Load: %v", err)
+	}
+	reverted := 0
+	for _, o := range outs {
+		if o.Decision == "reverted" && o.Repo == oid {
+			reverted++
+		}
+	}
+	if reverted != 1 {
+		t.Errorf("ledger has %d reverted outcomes for the second repo, want 1", reverted)
 	}
 }

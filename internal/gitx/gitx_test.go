@@ -428,6 +428,57 @@ func TestCommitFileLiteralPathspec(t *testing.T) {
 	}
 }
 
+func TestUnstage(t *testing.T) {
+	setTestIdentity(t)
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"A.txt": "a\n"})
+	mustWrite(t, filepath.Join(repo, "A.txt"), "a2\n")
+	git(t, repo, "add", "A.txt")
+
+	if err := Unstage(repo, "A.txt"); err != nil {
+		t.Fatalf("Unstage: %v", err)
+	}
+	// The index matches HEAD again (nothing staged)...
+	if staged, _ := gitOutput(repo, "diff", "--cached", "--name-only", "--", "A.txt"); staged != "" {
+		t.Errorf("staged changes after Unstage = %q, want none", staged)
+	}
+	// ...and the worktree still carries the edit.
+	if diff, _ := gitOutput(repo, "diff", "--name-only", "--", "A.txt"); diff != "A.txt" {
+		t.Errorf("worktree diff after Unstage = %q, want A.txt still modified", diff)
+	}
+	// The worktree must be untouched: Unstage only resets the index.
+	data, err := os.ReadFile(filepath.Join(repo, "A.txt"))
+	if err != nil {
+		t.Fatalf("read A.txt: %v", err)
+	}
+	if string(data) != "a2\n" {
+		t.Errorf("A.txt = %q, want the worktree edit left in place", data)
+	}
+	// A path git does not know about is an error, not a silent no-op.
+	if err := Unstage(repo, "nope.txt"); err == nil {
+		t.Error("Unstage of an unknown path succeeded; want an error")
+	}
+}
+
+func TestHeadContent(t *testing.T) {
+	setTestIdentity(t)
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"A.txt": "  padded  \n"})
+
+	got, err := HeadContent(repo, "A.txt")
+	if err != nil {
+		t.Fatalf("HeadContent: %v", err)
+	}
+	if string(got) != "  padded  \n" {
+		t.Errorf("HeadContent = %q, want the exact committed bytes (no trimming)", got)
+	}
+	// A file that is not in HEAD cannot be read back: the caller must
+	// refuse, not guess.
+	if _, err := HeadContent(repo, "missing.txt"); err == nil {
+		t.Error("HeadContent of a file absent from HEAD succeeded; want an error")
+	}
+}
+
 func TestRevertedBy(t *testing.T) {
 	setTestIdentity(t)
 	repo := filepath.Join(t.TempDir(), "app")

@@ -182,6 +182,36 @@ func RevertedBy(repo, sha string) (string, bool, error) {
 	return "", false, nil
 }
 
+// Unstage resets the index entry of relPath in the repo at repo back to
+// HEAD, undoing the staging step of CommitFile after a failed commit.
+// The working tree is left untouched. runGit passes --literal-pathspecs,
+// so relPath is always treated as a literal file name.
+func Unstage(repo, relPath string) error {
+	if !filepath.IsLocal(relPath) {
+		return fmt.Errorf("memorai: path %q is not a relative path inside the repo", relPath)
+	}
+	if _, err := runGit(repo, "restore", "--staged", "--", relPath); err != nil {
+		return err
+	}
+	return nil
+}
+
+// HeadContent returns the committed (HEAD) bytes of relPath in the repo
+// at repo, so a caller can verify that what it read from the working
+// tree is exactly what is committed before it rewrites and commits the
+// file. The bytes are returned unmodified: no trimming, no newline
+// conversion. A file that is absent from HEAD is an error.
+func HeadContent(repo, relPath string) ([]byte, error) {
+	if !filepath.IsLocal(relPath) {
+		return nil, fmt.Errorf("memorai: path %q is not a relative path inside the repo", relPath)
+	}
+	out, err := gitRaw(repo, "show", "HEAD:"+relPath)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // isFullSHA reports whether s is a 40-character hex string.
 func isFullSHA(s string) bool {
 	if len(s) != 40 {
@@ -202,10 +232,22 @@ func isFullSHA(s string) bool {
 // repo behaves exactly as it does for the user. The error carries
 // git's output.
 func runGit(dir string, args ...string) (string, error) {
+	out, err := gitRaw(dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// gitRaw runs a git command in dir and returns its output untrimmed:
+// for byte-exact content (file bytes from git show) trimming would
+// corrupt the data. Same --literal-pathspecs and environment contract
+// as runGit.
+func gitRaw(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"--literal-pathspecs", "-C", dir}, args...)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
-	return strings.TrimSpace(string(out)), nil
+	return out, nil
 }

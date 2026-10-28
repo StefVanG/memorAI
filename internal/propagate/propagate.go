@@ -9,6 +9,7 @@
 package propagate
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -123,6 +124,17 @@ func Plan(home, factID string) ([]Change, error) {
 	}
 	out := make([]Change, 0, len(groups))
 	for _, ch := range groups {
+		// Two registrations can match the exact same span (e.g. two
+		// patterns for the same copy): applying the replacement twice
+		// would corrupt the file, so the duplicate is dropped.
+		ch.Edits = dedupeSpans(ch.Edits)
+		if editsOverlap(ch.Edits) {
+			// Two remaining spans on one line overlap: no order can
+			// apply both, so the change goes to a human without
+			// edits.
+			ch.Edits = nil
+			ch.Why = "overlapping registrations"
+		}
 		out = append(out, *ch)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -173,8 +185,40 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 			queued = append(queued, c)
 			continue
 		}
+		// Re-plan under the lock and act only on what a fresh plan
+		// still produces for this change: a fact or file that
+		// changed since the caller planned is a doubt, so the change
+		// queues instead of writing stale content. From here on the
+		// fresh change is the change: writes come from it, never
+		// from the caller's copy.
+		fresh, _ := Plan(home, c.FactID)
+		fc, ok := findChange(fresh, c.ID)
+		if !ok || fc.RepoPath != c.RepoPath || fc.File != c.File || !editsEqual(fc.Edits, c.Edits) {
+			if err := queueHeld(home, &c, "stale: plan changed"); err != nil {
+				return nil, nil, err
+			}
+			queued = append(queued, c)
+			continue
+		}
+		c = fc
+		// The repo directory must still be the registered repo (same
+		// root commit): a swapped or symlinked directory is a doubt.
+		if reason := checkRepoIdentity(c.Repo, c.RepoPath); reason != "" {
+			if err := queueHeld(home, &c, reason); err != nil {
+				return nil, nil, err
+			}
+			queued = append(queued, c)
+			continue
+		}
 		if len(c.Edits) == 0 {
-			if err := queueHeld(home, &c, "no edits"); err != nil {
+			// Plan marks overlapping registrations with no edits and
+			// its own reason; anything else that reaches here simply
+			// has nothing to do.
+			reason := c.Why
+			if reason == "" {
+				reason = "no edits"
+			}
+			if err := queueHeld(home, &c, reason); err != nil {
 				return nil, nil, err
 			}
 			queued = append(queued, c)
@@ -205,7 +249,7 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 			queued = append(queued, c)
 			continue
 		}
-		newContent, reason := rewriteFile(c)
+		orig, _, reason := rewriteFile(c)
 		if reason != "" {
 			if err := queueHeld(home, &c, reason); err != nil {
 				return nil, nil, err
@@ -215,10 +259,19 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 		}
 		sha, err := gitx.CommitFile(c.RepoPath, c.File, commitMessage(c))
 		if err != nil {
-			// The file was rewritten but the commit failed; restore
-			// the original bytes exactly and keep the change queued.
-			restore(c, newContent)
-			if err := queueHeld(home, &c, "commit failed: "+err.Error()); err != nil {
+			// The file was rewritten but the commit failed: restore
+			// the ORIGINAL bytes exactly, unstage what CommitFile
+			// staged, and keep the change queued. A failure of the
+			// restore or the unstage goes into the reason; it is
+			// never ignored.
+			reason := "commit failed: " + err.Error()
+			if werr := restore(c, orig); werr != nil {
+				reason += "; restoring the original bytes failed: " + werr.Error()
+			}
+			if uerr := gitx.Unstage(c.RepoPath, c.File); uerr != nil {
+				reason += "; unstaging the file failed: " + uerr.Error()
+			}
+			if err := queueHeld(home, &c, reason); err != nil {
 				return nil, nil, err
 			}
 			queued = append(queued, c)
@@ -234,7 +287,11 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 			Commit:   sha,
 		}
 		if err := ledger.AppendHeld(home, o); err != nil {
-			return nil, nil, err
+			// The target repo already changed; name the change, the
+			// repo and the commit so a human can record the outcome
+			// by hand.
+			return nil, nil, fmt.Errorf("memorai: change %s: commit %s in repo %s succeeded but the ledger record failed: %v; record the outcome by hand",
+				c.ID, sha, c.RepoPath, err)
 		}
 		// Later changes in this run see the fresh streak.
 		outs = append(outs, o)
@@ -281,17 +338,44 @@ func Approve(home, id string, now time.Time) error {
 	if !tracked || re.Path != c.RepoPath {
 		return fmt.Errorf("memorai: %s: repo not tracked at the recorded path", id)
 	}
+	// The pending JSON can be edited by hand; only write what a fresh
+	// plan still produces for this change id, and write from the
+	// fresh change, never from the JSON.
+	fresh, err := Plan(home, c.FactID)
+	if err != nil {
+		return fmt.Errorf("memorai: %s: %v", id, err)
+	}
+	fc, ok := findChange(fresh, id)
+	if !ok || fc.RepoPath != c.RepoPath || fc.File != c.File || !editsEqual(fc.Edits, c.Edits) {
+		return fmt.Errorf("memorai: %s: stale: the fact or file changed since this was queued; run the plan again", id)
+	}
+	c = fc
+	// The repo directory must still be the registered repo (same
+	// root commit): a swapped or symlinked directory is a refusal.
+	if reason := checkRepoIdentity(c.Repo, c.RepoPath); reason != "" {
+		return fmt.Errorf("memorai: %s: %s", id, reason)
+	}
 	if ok, reason := gitx.CanWrite(c.RepoPath, c.File, time.Duration(cfg.QuietMinutes)*time.Minute, now); !ok {
 		return fmt.Errorf("memorai: %s: %s", id, reason)
 	}
-	newContent, reason := rewriteFile(c)
+	orig, _, reason := rewriteFile(c)
 	if reason != "" {
 		return fmt.Errorf("memorai: %s: %s", id, reason)
 	}
 	sha, err := gitx.CommitFile(c.RepoPath, c.File, commitMessage(c))
 	if err != nil {
-		restore(c, newContent)
-		return fmt.Errorf("memorai: %s: commit failed: %v", id, err)
+		// The file was rewritten but the commit failed: restore the
+		// ORIGINAL bytes exactly and unstage what CommitFile staged.
+		// A failure of either is joined into the returned error; it
+		// is never ignored.
+		fails := []error{err}
+		if werr := restore(c, orig); werr != nil {
+			fails = append(fails, werr)
+		}
+		if uerr := gitx.Unstage(c.RepoPath, c.File); uerr != nil {
+			fails = append(fails, uerr)
+		}
+		return fmt.Errorf("memorai: %s: commit failed: %w", id, errors.Join(fails...))
 	}
 	if err := ledger.AppendHeld(home, ledger.Outcome{
 		ChangeID: c.ID,
@@ -302,7 +386,11 @@ func Approve(home, id string, now time.Time) error {
 		Repo:     c.Repo,
 		Commit:   sha,
 	}); err != nil {
-		return err
+		// The target repo already changed; name the change, the
+		// repo and the commit so a human can record the outcome by
+		// hand.
+		return fmt.Errorf("memorai: %s: commit %s in repo %s succeeded but the ledger record failed: %v; record the outcome by hand",
+			id, sha, c.RepoPath, err)
 	}
 	if err := os.Remove(pendingPath(home, id)); err != nil {
 		return fmt.Errorf("memorai: remove pending %s: %w", id, err)
@@ -393,6 +481,7 @@ func SyncReverts(home string) (int, error) {
 		}
 	}
 	added := 0
+	var scanErrs []error
 	for _, o := range outs {
 		if (o.Decision != "auto" && o.Decision != "approved") || o.Commit == "" {
 			continue
@@ -407,7 +496,14 @@ func SyncReverts(home string) (int, error) {
 		if !ok {
 			continue // the repo vanished; the outcome stays as recorded
 		}
-		if _, found, err := gitx.RevertedBy(re.Path, o.Commit); err != nil || !found {
+		_, found, gerr := gitx.RevertedBy(re.Path, o.Commit)
+		if gerr != nil {
+			// Keep scanning the other outcomes; the failure is joined
+			// into the returned error, never hidden.
+			scanErrs = append(scanErrs, gerr)
+			continue
+		}
+		if !found {
 			continue
 		}
 		if err := ledger.AppendHeld(home, ledger.Outcome{
@@ -419,17 +515,17 @@ func SyncReverts(home string) (int, error) {
 			Repo:     o.Repo,
 			Commit:   o.Commit,
 		}); err != nil {
-			return added, err
+			return added, errors.Join(append(scanErrs, err)...)
 		}
 		seen[o.Repo+"\x00"+o.Commit] = true
 		added++
 	}
 	if added > 0 {
 		if err := store.Commit(home, "propagate: record reverts"); err != nil {
-			return added, err
+			return added, errors.Join(append(scanErrs, err)...)
 		}
 	}
-	return added, nil
+	return added, errors.Join(scanErrs...)
 }
 
 // Pending lists every queued change, sorted by ID. A missing pending
@@ -462,12 +558,20 @@ func Pending(home string) ([]Change, error) {
 	return out, nil
 }
 
-// queueHeld sets c.Why and writes c to pending/<id>.json. The caller
-// holds the home lock. The same ID always maps to the same file, so
-// re-queueing a change cannot create a duplicate.
+// queueHeld sets c.Why and writes c to pending/<id>.json, unless that
+// file already exists: the same ID is the same change, and an existing
+// file may carry a human's decision-in-progress, so it is kept
+// untouched. It only creates new pending files. The caller holds the
+// home lock.
 func queueHeld(home string, c *Change, why string) error {
 	c.Why = why
-	if err := store.WriteJSON(pendingPath(home, c.ID), c); err != nil {
+	p := pendingPath(home, c.ID)
+	if _, err := os.Stat(p); err == nil {
+		return nil // keep the existing pending file
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("memorai: queue %s: %w", c.ID, err)
+	}
+	if err := store.WriteJSON(p, c); err != nil {
 		return fmt.Errorf("memorai: queue %s: %w", c.ID, err)
 	}
 	return nil
@@ -490,20 +594,34 @@ func readPending(home, id string) (Change, error) {
 	return c, nil
 }
 
-// rewriteFile re-reads the target file, verifies every edit's Old is
-// still at [Start:End) on its line and writes the new content with the
-// file's existing permissions. It returns the new content (so the
-// caller can restore it if a later step fails) and a non-empty reason
-// when the file must not be written to.
-func rewriteFile(c Change) (newContent []byte, reason string) {
+// rewriteFile re-reads the target file, verifies the bytes it read are
+// exactly the committed version, verifies every edit's Old is still at
+// [Start:End) on its line, and atomically writes the new content (temp
+// file in the same directory, synced and chmodded, then renamed over
+// the target) with the file's existing permissions. It returns the
+// original bytes (so the caller can restore them if a later step
+// fails), the new content, and a non-empty reason when the file must
+// not be written to; on a reason the target is left untouched and no
+// temp file remains.
+func rewriteFile(c Change) (orig, newContent []byte, reason string) {
 	path := filepath.Join(c.RepoPath, c.File)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Sprintf("cannot read target file: %v", err)
+		return nil, nil, fmt.Sprintf("cannot read target file: %v", err)
+	}
+	// Verify the bytes just read against the committed version: a
+	// concurrent edit that landed after CanWrite must not be folded
+	// into the memorAI commit.
+	head, err := gitx.HeadContent(c.RepoPath, c.File)
+	if err != nil {
+		return data, nil, fmt.Sprintf("cannot read the committed version of %s: %v", c.File, err)
+	}
+	if !bytes.Equal(data, head) {
+		return data, nil, "file changed"
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, fmt.Sprintf("cannot stat target file: %v", err)
+		return data, nil, fmt.Sprintf("cannot stat target file: %v", err)
 	}
 	lines := strings.Split(string(data), "\n")
 	editsByLine := map[int][]Edit{}
@@ -518,7 +636,7 @@ func rewriteFile(c Change) (newContent []byte, reason string) {
 		if es := editsByLine[i+1]; len(es) > 0 {
 			for _, e := range es {
 				if e.Start < 0 || e.End > len(line) || line[e.Start:e.End] != e.Old {
-					return nil, "file changed"
+					return data, nil, "file changed"
 				}
 			}
 			// Apply back-to-front so earlier offsets stay valid.
@@ -529,24 +647,59 @@ func rewriteFile(c Change) (newContent []byte, reason string) {
 		}
 		buf.WriteString(line)
 	}
-	if err := os.WriteFile(path, []byte(buf.String()), info.Mode().Perm()); err != nil {
-		return nil, fmt.Sprintf("cannot write target file: %v", err)
+	newContent = []byte(buf.String())
+	if err := atomicWrite(path, newContent, info.Mode().Perm()); err != nil {
+		return data, nil, fmt.Sprintf("cannot write target file: %v", err)
 	}
-	return []byte(buf.String()), ""
+	return data, newContent, ""
 }
 
-// restore writes data back to the change's target file after a failed
-// commit, keeping the file's permissions when it still exists. It is
-// the undo of rewriteFile; a failure here is a disk-level problem on
-// top of the commit error the caller already reports, so there is
-// nowhere left to surface it.
-func restore(c Change, data []byte) {
+// atomicWrite writes data to path without ever truncating the existing
+// file: it writes a temp file in the same directory, syncs it, chmods
+// it to perm and renames it over path. On any failure the temp file is
+// removed and path is left intact.
+func atomicWrite(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	name := tmp.Name()
+	defer os.Remove(name) // no-op once the rename succeeded
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := os.Chmod(name, perm); err != nil {
+		tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("rename into place: %w", err)
+	}
+	return nil
+}
+
+// restore writes the original bytes back to the change's target file
+// after a failed commit, keeping the file's permissions when it still
+// exists. It is the undo of rewriteFile; its failure is returned so
+// the caller can report it, never ignored.
+func restore(c Change, orig []byte) error {
 	path := filepath.Join(c.RepoPath, c.File)
 	perm := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
 		perm = info.Mode().Perm()
 	}
-	_ = os.WriteFile(path, data, perm)
+	if err := os.WriteFile(path, orig, perm); err != nil {
+		return fmt.Errorf("memorai: restore %s: %w", c.File, err)
+	}
+	return nil
 }
 
 // commitMessage is the target repo commit: "memorai: <fact> <old> ->
@@ -569,4 +722,82 @@ func isFullSHA(s string) bool {
 		}
 	}
 	return true
+}
+
+// dedupeSpans drops edits that claim the exact same span (same line,
+// start and end): different registrations of the same copy, e.g. two
+// patterns matching the same text. Applying the same replacement twice
+// would corrupt the file, so only the first is kept.
+func dedupeSpans(edits []Edit) []Edit {
+	seen := map[[3]int]bool{}
+	out := make([]Edit, 0, len(edits))
+	for _, e := range edits {
+		k := [3]int{e.Line, e.Start, e.End}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, e)
+	}
+	return out
+}
+
+// editsOverlap reports whether two edits on the same line claim
+// overlapping byte spans: neither order can apply both, so the file is
+// queued for a human instead of being rewritten.
+func editsOverlap(edits []Edit) bool {
+	byLine := map[int][]Edit{}
+	for _, e := range edits {
+		byLine[e.Line] = append(byLine[e.Line], e)
+	}
+	for _, es := range byLine {
+		for i := 0; i < len(es); i++ {
+			for j := i + 1; j < len(es); j++ {
+				if es[i].Start < es[j].End && es[j].Start < es[i].End {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// findChange returns the change with the given ID from cs.
+func findChange(cs []Change, id string) (Change, bool) {
+	for _, c := range cs {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return Change{}, false
+}
+
+// editsEqual reports whether two edit lists are identical, element by
+// element: same lines, spans, old and new text, in the same order.
+func editsEqual(a, b []Edit) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// checkRepoIdentity verifies that the repo at path still has root
+// commit id, catching a repo directory that was swapped for another
+// repo (or a symlink to one) even though the recorded path string is
+// unchanged. It returns a non-empty reason on any failure: when in
+// doubt, memorAI does not write.
+func checkRepoIdentity(id, path string) string {
+	root, err := repos.RootID(path)
+	if err != nil {
+		return fmt.Sprintf("cannot identify the repo at %s: %v", path, err)
+	}
+	if root != id {
+		return fmt.Sprintf("repo at %s is not %s", path, id)
+	}
+	return ""
 }
