@@ -61,9 +61,11 @@ var homeDirs = []string{
 	"ledger",
 }
 
-// Init creates the data home layout, a default config.json and the home
-// git repo with its first commit. It is idempotent: an existing home
-// keeps its config.json, contents and history.
+// Init creates the data home layout, a default config.json, a .gitignore
+// keeping the lock and temp files out of git, and the home git repo with
+// its first commit. It is idempotent: an existing home keeps its
+// config.json, .gitignore, contents and history. A half-initialized home
+// (a .git directory with no commits) gets its first commit here too.
 func Init(home string) error {
 	for _, d := range homeDirs {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
@@ -79,6 +81,17 @@ func Init(home string) error {
 			return fmt.Errorf("memorai: write config.json: %w", err)
 		}
 	}
+	gitignorePath := filepath.Join(home, ".gitignore")
+	createdGitignore := false
+	if _, err := os.Stat(gitignorePath); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("memorai: stat .gitignore: %w", err)
+		}
+		if err := os.WriteFile(gitignorePath, []byte(".lock\n*.tmp\n"), 0o644); err != nil {
+			return fmt.Errorf("memorai: write .gitignore: %w", err)
+		}
+		createdGitignore = true
+	}
 	if _, err := os.Stat(filepath.Join(home, ".git")); err != nil {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("memorai: stat .git: %w", err)
@@ -88,7 +101,18 @@ func Init(home string) error {
 		}
 		return Commit(home, "chore: initialize memorAI home")
 	}
+	if !hasCommits(home) {
+		return Commit(home, "chore: initialize memorAI home")
+	}
+	if createdGitignore {
+		return Commit(home, "chore: ignore lock and temp files", ".gitignore")
+	}
 	return nil
+}
+
+// hasCommits reports whether the git repo in dir has at least one commit.
+func hasCommits(dir string) bool {
+	return git(dir, "rev-parse", "HEAD") == nil
 }
 
 // LoadConfig reads config.json from the data home. Fields absent from the
@@ -137,6 +161,10 @@ func WriteJSON(path string, v any) error {
 	if err := enc.Encode(v); err != nil {
 		tmp.Close()
 		return fmt.Errorf("memorai: encode JSON: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("memorai: sync temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("memorai: close temp file: %w", err)
