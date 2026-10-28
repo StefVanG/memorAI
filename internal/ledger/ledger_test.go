@@ -195,6 +195,37 @@ func TestAppendLoadRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAppendHeldDoesNotLock(t *testing.T) {
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	// The caller of AppendHeld holds the home lock already; if
+	// AppendHeld took it again it would deadlock (flock is per open
+	// file), so it must return quickly.
+	unlock, err := store.Lock(home)
+	if err != nil {
+		t.Fatalf("store.Lock: %v", err)
+	}
+	defer unlock()
+	done := make(chan error, 1)
+	go func() {
+		done <- AppendHeld(home, Outcome{ChangeID: "c1", Labels: labelsWith("site"), Decision: "auto", By: "policy"})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("AppendHeld: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("AppendHeld did not return within 1 s while the lock was held; it must not lock")
+	}
+	got, err := Load(home)
+	if err != nil || len(got) != 1 || got[0].ChangeID != "c1" {
+		t.Fatalf("Load after AppendHeld = %d outcomes, err %v; want the one outcome c1", len(got), err)
+	}
+}
+
 func TestLoadNamesCorruptLine(t *testing.T) {
 	home := t.TempDir()
 	if err := store.Init(home); err != nil {

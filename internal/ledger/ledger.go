@@ -47,13 +47,25 @@ type Outcome struct {
 
 // Append adds o as one JSON line to ledger/outcomes.jsonl while
 // holding the home lock. It syncs the file but does not commit: the
-// calling command commits the data home.
+// calling command commits the data home. Callers that hold the lock
+// already (to commit the ledger line together with other files) must
+// use AppendHeld: flock is per open file, so taking the lock a second
+// time from the same process would deadlock.
 func Append(home string, o Outcome) error {
 	unlock, err := store.Lock(home)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	return AppendHeld(home, o)
+}
+
+// AppendHeld writes o as one JSON line to ledger/outcomes.jsonl
+// without taking the home lock: the caller must already hold
+// store.Lock for the duration covering the ledger line and the other
+// files it is committing together. It syncs the file but does not
+// commit.
+func AppendHeld(home string, o Outcome) error {
 	path := filepath.Join(home, "ledger", "outcomes.jsonl")
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
