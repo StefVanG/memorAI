@@ -158,24 +158,32 @@ func TestScanStripsRemoteCredentials(t *testing.T) {
 }
 
 func TestCleanRemoteFailsClosed(t *testing.T) {
-	// %zz is an invalid percent escape, so url.Parse fails; the raw
-	// URL also contains '@' and may carry credentials, so it must not
-	// be echoed back.
+	// %zz is an invalid percent escape, so url.Parse fails; a URL with
+	// a scheme that does not parse is untrusted and must not be
+	// echoed back.
 	if got := cleanRemote("https://fixture@host/%zz"); got != "" {
 		t.Errorf("cleanRemote = %q, want \"\" for an unparseable URL containing '@'", got)
 	}
-	// Unparseable without '@': nothing to hide, pass through.
-	if got := cleanRemote("https://host/%zz"); got != "https://host/%zz" {
-		t.Errorf("cleanRemote = %q, want the raw URL unchanged", got)
+	// Unparseable without '@': fails closed too — a URL that cannot be
+	// parsed cannot be proven credential-free.
+	if got := cleanRemote("https://host/%zz"); got != "" {
+		t.Errorf("cleanRemote = %q, want \"\" for an unparseable URL", got)
 	}
 	// A parseable URL still loses its userinfo.
 	if got := cleanRemote("https://fixture@host/x.git"); got != "https://host/x.git" {
 		t.Errorf("cleanRemote = %q, want the URL without userinfo", got)
 	}
-	// scp-style URLs are rejected by url.Parse and contain '@', so
-	// they fail closed too under the same rule.
-	if got := cleanRemote("git@example.invalid:x/y.git"); got != "" {
-		t.Errorf("cleanRemote = %q, want \"\" for an unparseable scp-style URL", got)
+	// scp-style remotes have no scheme and pass through unchanged.
+	if got := cleanRemote("git@github.com:org/repo.git"); got != "git@github.com:org/repo.git" {
+		t.Errorf("cleanRemote = %q, want the scp-style remote unchanged", got)
+	}
+	// A local path passes through unchanged.
+	if got := cleanRemote("/srv/git/repo.git"); got != "/srv/git/repo.git" {
+		t.Errorf("cleanRemote = %q, want the local path unchanged", got)
+	}
+	// A token embedded in a scheme-less remote fails closed.
+	if got := cleanRemote("ghp_" + strings.Repeat("a", 36) + "@github.com:org/repo.git"); got != "" {
+		t.Errorf("cleanRemote = %q, want \"\" for a remote containing a token", got)
 	}
 }
 

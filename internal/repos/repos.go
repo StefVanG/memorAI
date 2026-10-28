@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -196,25 +197,27 @@ func originURL(path string) string {
 	return cleanRemote(strings.TrimSpace(raw))
 }
 
-// cleanRemote strips credentials from a remote URL. A URL that
-// url.Parse accepts loses its userinfo. A URL that url.Parse rejects
-// is untrusted: if it contains '@' it may carry credentials and fails
-// closed to ""; otherwise it passes through unchanged. Note that
-// scp-style URLs (git@host:path) are rejected by url.Parse, so they
-// fail closed too.
+// cleanRemote strips credentials from a remote URL. A URL with a
+// scheme is parsed with net/url and loses its userinfo; one that fails
+// to parse is untrusted and fails closed to "". A URL without a
+// scheme (scp-style like git@host:org/repo.git, or a local path) is
+// returned unchanged unless it matches a secrets pattern.
 func cleanRemote(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		if strings.Contains(raw, "@") {
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
 			return ""
 		}
-		return raw
+		if u.User == nil {
+			return raw
+		}
+		u.User = nil
+		return u.String()
 	}
-	if u.Scheme == "" || u.User == nil {
-		return raw
+	if secrets.Contains(raw) {
+		return ""
 	}
-	u.User = nil
-	return u.String()
+	return raw
 }
 
 // gitOutput runs a read-only git command in dir with the system config
