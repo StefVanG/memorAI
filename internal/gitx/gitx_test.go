@@ -204,6 +204,134 @@ func TestCanWriteRefusals(t *testing.T) {
 		}
 	})
 
+	t.Run("mid-cherry-pick", func(t *testing.T) {
+		setTestIdentity(t)
+		repo := filepath.Join(t.TempDir(), "app")
+		newRepo(t, repo, map[string]string{
+			"conflict.txt": "base\n",
+			"clean.txt":    "stable\n",
+		})
+		// feature has a change to conflict.txt; main changes the same
+		// line; cherry-picking feature onto main must conflict.
+		// clean.txt is untouched by the cherry-pick.
+		git(t, repo, "branch", "feature")
+		mustWrite(t, filepath.Join(repo, "conflict.txt"), "main\n")
+		git(t, repo, "add", "conflict.txt")
+		git(t, repo, "commit", "-m", "main change")
+		git(t, repo, "checkout", "-q", "feature")
+		mustWrite(t, filepath.Join(repo, "conflict.txt"), "feature\n")
+		git(t, repo, "add", "conflict.txt")
+		git(t, repo, "commit", "-m", "feature change")
+		git(t, repo, "checkout", "-q", "main")
+		if err := gitFail(t, repo, "cherry-pick", "feature"); err == nil {
+			t.Fatal("cherry-pick did not conflict; the test setup is wrong")
+		}
+		touchAgo(t, filepath.Join(repo, "clean.txt"), time.Hour, now)
+		ok, reason := CanWrite(repo, "clean.txt", quiet, now)
+		if ok || reason == "" {
+			t.Fatalf("CanWrite = %v, %q; want a refusal mid-cherry-pick", ok, reason)
+		}
+	})
+
+	t.Run("mid-revert", func(t *testing.T) {
+		setTestIdentity(t)
+		repo := filepath.Join(t.TempDir(), "app")
+		newRepo(t, repo, map[string]string{
+			"conflict.txt": "base\n",
+			"clean.txt":    "stable\n",
+		})
+		// Reverting the second change conflicts with the third: the
+		// inverted patch expects "second" but the file says "third".
+		mustWrite(t, filepath.Join(repo, "conflict.txt"), "second\n")
+		git(t, repo, "add", "conflict.txt")
+		git(t, repo, "commit", "-m", "second change")
+		second := git(t, repo, "rev-parse", "HEAD")
+		mustWrite(t, filepath.Join(repo, "conflict.txt"), "third\n")
+		git(t, repo, "add", "conflict.txt")
+		git(t, repo, "commit", "-m", "third change")
+		if err := gitFail(t, repo, "revert", second); err == nil {
+			t.Fatal("revert did not conflict; the test setup is wrong")
+		}
+		touchAgo(t, filepath.Join(repo, "clean.txt"), time.Hour, now)
+		ok, reason := CanWrite(repo, "clean.txt", quiet, now)
+		if ok || reason == "" {
+			t.Fatalf("CanWrite = %v, %q; want a refusal mid-revert", ok, reason)
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		setTestIdentity(t)
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "app")
+		outside := filepath.Join(tmp, "outside")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatalf("mkdir outside: %v", err)
+		}
+		mustWrite(t, filepath.Join(outside, "target.md"), "outside\n")
+		newRepo(t, repo, map[string]string{"README.md": "hello\n"})
+		// notes.md is a tracked symlink to a file outside the repo.
+		if err := os.Symlink(filepath.Join(outside, "target.md"), filepath.Join(repo, "notes.md")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		git(t, repo, "add", "notes.md")
+		git(t, repo, "commit", "-m", "add link")
+		touchAgo(t, filepath.Join(repo, "notes.md"), time.Hour, now)
+		ok, reason := CanWrite(repo, "notes.md", quiet, now)
+		if ok || reason == "" {
+			t.Fatalf("CanWrite = %v, %q; want a refusal for a symlinked target", ok, reason)
+		}
+	})
+
+	t.Run("symlinked parent dir", func(t *testing.T) {
+		setTestIdentity(t)
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "app")
+		outside := filepath.Join(tmp, "outside")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatalf("mkdir outside: %v", err)
+		}
+		mustWrite(t, filepath.Join(outside, "target.md"), "outside\n")
+		newRepo(t, repo, map[string]string{"README.md": "hello\n"})
+		// dir/ is a tracked symlink to a directory outside the repo.
+		if err := os.Symlink(outside, filepath.Join(repo, "dir")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		git(t, repo, "add", "dir")
+		git(t, repo, "commit", "-m", "add dir link")
+		touchAgo(t, filepath.Join(repo, "dir", "target.md"), time.Hour, now)
+		ok, reason := CanWrite(repo, "dir/target.md", quiet, now)
+		if ok || reason == "" {
+			t.Fatalf("CanWrite = %v, %q; want a refusal for a path through a symlinked parent dir", ok, reason)
+		}
+	})
+
+	t.Run("assume-unchanged", func(t *testing.T) {
+		setTestIdentity(t)
+		repo := filepath.Join(t.TempDir(), "app")
+		newRepo(t, repo, map[string]string{"README.md": "hello\n"})
+		// The edit is real, but the flag hides it from git status.
+		mustWrite(t, filepath.Join(repo, "README.md"), "changed\n")
+		git(t, repo, "update-index", "--assume-unchanged", "README.md")
+		touchAgo(t, filepath.Join(repo, "README.md"), time.Hour, now)
+		ok, reason := CanWrite(repo, "README.md", quiet, now)
+		if ok || reason == "" {
+			t.Fatalf("CanWrite = %v, %q; want a refusal for an assume-unchanged file with hidden edits", ok, reason)
+		}
+	})
+
+	t.Run("skip-worktree", func(t *testing.T) {
+		setTestIdentity(t)
+		repo := filepath.Join(t.TempDir(), "app")
+		newRepo(t, repo, map[string]string{"README.md": "hello\n"})
+		mustWrite(t, filepath.Join(repo, "README.md"), "changed\n")
+		git(t, repo, "update-index", "--skip-worktree", "README.md")
+		touchAgo(t, filepath.Join(repo, "README.md"), time.Hour, now)
+		ok, reason := CanWrite(repo, "README.md", quiet, now)
+		if ok || reason == "" {
+			t.Fatalf("CanWrite = %v, %q; want a refusal for a skip-worktree file with hidden edits", ok, reason)
+		}
+	})
+
 	t.Run("path outside repo", func(t *testing.T) {
 		// No repo state is involved: the path check fires before any
 		// git command.
@@ -252,6 +380,54 @@ func TestCommitFileOnlyThatPath(t *testing.T) {
 	}
 }
 
+func TestCommitFileLeavesOtherStagedFiles(t *testing.T) {
+	setTestIdentity(t)
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"A.txt": "a\n", "B.txt": "b\n"})
+	mustWrite(t, filepath.Join(repo, "A.txt"), "a2\n")
+	mustWrite(t, filepath.Join(repo, "B.txt"), "b2\n")
+	// B.txt is staged before CommitFile runs.
+	git(t, repo, "add", "B.txt")
+
+	sha, err := CommitFile(repo, "A.txt", "update A")
+	if err != nil {
+		t.Fatalf("CommitFile: %v", err)
+	}
+	if head := git(t, repo, "rev-parse", "HEAD"); sha != head {
+		t.Errorf("CommitFile sha = %s, want HEAD %s", sha, head)
+	}
+	// B.txt must still be staged...
+	if status := git(t, repo, "status", "--porcelain", "--", "B.txt"); !strings.HasPrefix(status, "M ") {
+		t.Errorf("B.txt status = %q, want it still staged (M  )", status)
+	}
+	// ...and not in the new commit.
+	if files := git(t, repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"); files != "A.txt" {
+		t.Errorf("HEAD commit touches %q, want exactly A.txt", files)
+	}
+}
+
+func TestCommitFileLiteralPathspec(t *testing.T) {
+	setTestIdentity(t)
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"README.md": "hello\n", "other.md": "other\n"})
+	// A dirty tracked file that a glob pathspec would sweep in.
+	mustWrite(t, filepath.Join(repo, "other.md"), "other2\n")
+
+	// ":(top)*" is pathspec magic. With literal pathspecs it is a file
+	// name; no file of that name exists, so the call must fail, and
+	// other.md must not be committed.
+	_, err := CommitFile(repo, ":(top)*", "commit everything?")
+	if err == nil {
+		t.Fatal("CommitFile succeeded on the literal name \":(top)*\"; want an error")
+	}
+	if status := git(t, repo, "status", "--porcelain", "--", "other.md"); strings.TrimSpace(status) == "" {
+		t.Error("other.md was committed by a literal pathspec that should have failed")
+	}
+	if cnt := git(t, repo, "rev-list", "--count", "HEAD"); cnt != "1" {
+		t.Errorf("commit count = %s, want 1 (no new commit)", cnt)
+	}
+}
+
 func TestRevertedBy(t *testing.T) {
 	setTestIdentity(t)
 	repo := filepath.Join(t.TempDir(), "app")
@@ -275,5 +451,57 @@ func TestRevertedBy(t *testing.T) {
 	first := git(t, repo, "rev-list", "--max-parents=0", "HEAD")
 	if _, found, err := RevertedBy(repo, first); err != nil || found {
 		t.Errorf("RevertedBy(first commit) = found=%v, err=%v; want not found, no error", found, err)
+	}
+}
+
+func TestRevertedByOlderRevert(t *testing.T) {
+	setTestIdentity(t)
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"README.md": "v1\n"})
+	mustWrite(t, filepath.Join(repo, "README.md"), "v2\n")
+	git(t, repo, "add", "README.md")
+	git(t, repo, "commit", "-m", "bump to v2")
+	x := git(t, repo, "rev-parse", "HEAD")
+	git(t, repo, "revert", "--no-edit", x)
+	// Two more commits after the revert, so the revert is no longer HEAD.
+	mustWrite(t, filepath.Join(repo, "README.md"), "v3\n")
+	git(t, repo, "add", "README.md")
+	git(t, repo, "commit", "-m", "bump to v3")
+	mustWrite(t, filepath.Join(repo, "README.md"), "v4\n")
+	git(t, repo, "add", "README.md")
+	git(t, repo, "commit", "-m", "bump to v4")
+
+	revertSHA, found, err := RevertedBy(repo, x)
+	if err != nil {
+		t.Fatalf("RevertedBy: %v", err)
+	}
+	if !found {
+		t.Fatal("RevertedBy did not find a revert that is two commits behind HEAD")
+	}
+	want := git(t, repo, "rev-parse", "HEAD~2")
+	if revertSHA != want {
+		t.Errorf("RevertedBy = %s, want the revert commit %s", revertSHA, want)
+	}
+}
+
+func TestRevertedByIgnoresQuotedMarker(t *testing.T) {
+	setTestIdentity(t)
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"README.md": "v1\n"})
+	mustWrite(t, filepath.Join(repo, "README.md"), "v2\n")
+	git(t, repo, "add", "README.md")
+	git(t, repo, "commit", "-m", "bump to v2")
+	x := git(t, repo, "rev-parse", "HEAD")
+	// A later commit merely quotes the revert marker; it is not a revert.
+	mustWrite(t, filepath.Join(repo, "README.md"), "v3\n")
+	git(t, repo, "add", "README.md")
+	git(t, repo, "commit", "-m", "see: This reverts commit "+x+" was discussed")
+
+	revertSHA, found, err := RevertedBy(repo, x)
+	if err != nil {
+		t.Fatalf("RevertedBy: %v", err)
+	}
+	if found {
+		t.Errorf("RevertedBy = %s for a quoted marker; want not found", revertSHA)
 	}
 }

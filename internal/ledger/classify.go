@@ -14,7 +14,17 @@ import (
 // resolved and the missing tail is re-appended, and any other
 // resolution failure fails closed to live_config.
 func ClassifyTarget(repoRoot, relPath string, liveDirs []string) string {
+	// The repo root must exist: a missing root cannot be verified to
+	// contain the target. resolveExisting alone would not catch this,
+	// because it re-appends the missing tail to an existing ancestor
+	// and reports success.
+	if _, err := os.Stat(repoRoot); err != nil {
+		return "live_config"
+	}
 	repo, ok := resolveExisting(repoRoot)
+	if !ok {
+		return "live_config"
+	}
 	target, ok := resolveExisting(filepath.Join(repoRoot, relPath))
 	if !ok {
 		return "live_config"

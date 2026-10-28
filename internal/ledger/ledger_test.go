@@ -302,3 +302,12 @@ func TestClassifySymlinkLeavingRepo(t *testing.T) {
 		t.Errorf("ClassifyTarget through a dir symlink leaving the repo = %q, want live_config", got)
 	}
 }
+
+func TestClassifyUnresolvableRepoRoot(t *testing.T) {
+	// The repo root does not exist: nothing can be verified inside it,
+	// so the classification must fail closed to live_config.
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if got := ClassifyTarget(missing, "src/main.go", nil); got != "live_config" {
+		t.Errorf("ClassifyTarget with a missing repo root = %q, want live_config", got)
+	}
+}
