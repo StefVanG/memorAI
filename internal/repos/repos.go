@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,7 +45,7 @@ var roles = map[string]bool{
 func Scan(roots []string) ([]Repo, []error) {
 	var repos []Repo
 	var errs []error
-	seen := map[string]bool{}
+	seen := map[string]string{} // root commit -> path kept first
 	for _, root := range roots {
 		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -64,10 +65,14 @@ func Scan(roots []string) ([]Repo, []error) {
 				errs = append(errs, err)
 				return fs.SkipDir
 			}
-			if !seen[id] {
-				seen[id] = true
-				repos = append(repos, Repo{ID: id, Path: p, Role: "unknown", Remote: originURL(p)})
+			if first, ok := seen[id]; ok {
+				// Two clones of the same project: keep the first,
+				// report the second instead of dropping it silently.
+				errs = append(errs, fmt.Errorf("duplicate root commit %s: %s and %s", id, first, p))
+				return fs.SkipDir
 			}
+			seen[id] = p
+			repos = append(repos, Repo{ID: id, Path: p, Role: "unknown", Remote: originURL(p)})
 			return fs.SkipDir
 		})
 		if walkErr != nil {
@@ -180,13 +185,22 @@ func SetRole(home, path, role string) error {
 }
 
 // originURL returns the origin remote of the repo at path, or "" when
-// it has none.
+// it has none. Userinfo (user:token@) is stripped from URLs that parse
+// with a scheme, so credentials in a remote URL never reach the data
+// home. scp-style URLs (git@host:path) have no scheme and pass through
+// unchanged.
 func originURL(path string) string {
-	out, err := gitOutput(path, "remote", "get-url", "origin")
+	raw, err := gitOutput(path, "remote", "get-url", "origin")
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(out)
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
 }
 
 // gitOutput runs a read-only git command in dir with the system config

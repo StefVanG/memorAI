@@ -141,6 +141,47 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	}
 }
 
+func TestScanStripsRemoteCredentials(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "a")
+	newRepo(t, p, map[string]string{"a.txt": "a"})
+	git(t, p, "remote", "add", "origin", "https://fixture@example.invalid/x.git")
+
+	repos, errs := Scan([]string{root})
+	if len(repos) != 1 || len(errs) != 0 {
+		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(repos), len(errs), repos, errs)
+	}
+	if repos[0].Remote != "https://example.invalid/x.git" {
+		t.Errorf("Remote = %q, want %q (userinfo must never reach the data home)",
+			repos[0].Remote, "https://example.invalid/x.git")
+	}
+}
+
+func TestScanReportsDuplicateClone(t *testing.T) {
+	root := t.TempDir()
+	newRepo(t, filepath.Join(root, "a"), map[string]string{"a.txt": "a"})
+	git(t, root, "clone", filepath.Join(root, "a"), filepath.Join(root, "a2"))
+
+	repos, errs := Scan([]string{root})
+	if len(repos) != 1 {
+		t.Fatalf("Scan returned %d repos, want 1 (duplicates keep the first): %+v", len(repos), repos)
+	}
+	var dup string
+	for i := range errs {
+		if strings.Contains(errs[i].Error(), "duplicate root commit") {
+			dup = errs[i].Error()
+		}
+	}
+	if dup == "" {
+		t.Fatalf("Scan returned no duplicate-root-commit error: %v", errs)
+	}
+	for _, want := range []string{filepath.Join(root, "a"), filepath.Join(root, "a2")} {
+		if !strings.Contains(dup, want) {
+			t.Errorf("duplicate error %q does not refer to %s", dup, want)
+		}
+	}
+}
+
 func TestRootIDDeterministicWithTwoRoots(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "two-roots")
 	newRepo(t, dir, map[string]string{"a.txt": "alpha"})
