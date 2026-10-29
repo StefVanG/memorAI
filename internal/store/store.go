@@ -62,10 +62,11 @@ var homeDirs = []string{
 }
 
 // Init creates the data home layout, a default config.json, a .gitignore
-// keeping the lock and temp files out of git, and the home git repo with
-// its first commit. It is idempotent: an existing home keeps its
-// config.json, .gitignore, contents and history. A half-initialized home
-// (a .git directory with no commits) gets its first commit here too.
+// keeping the lock, temp files and the session-start timestamp out of
+// git, and the home git repo with its first commit. It is idempotent: an
+// existing home keeps its config.json, .gitignore, contents and history.
+// A half-initialized home (a .git directory with no commits) gets its
+// first commit here too.
 func Init(home string) error {
 	for _, d := range homeDirs {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
@@ -87,7 +88,7 @@ func Init(home string) error {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("memorai: stat .gitignore: %w", err)
 		}
-		if err := os.WriteFile(gitignorePath, []byte(".lock\n*.tmp\n"), 0o644); err != nil {
+		if err := os.WriteFile(gitignorePath, []byte(".lock\n*.tmp\nledger/last-session-start\n"), 0o644); err != nil {
 			return fmt.Errorf("memorai: write .gitignore: %w", err)
 		}
 		createdGitignore = true

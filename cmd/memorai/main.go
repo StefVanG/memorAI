@@ -1,9 +1,13 @@
-// Command memorai is the CLI. The real CLI lands in Task 8; this stub
-// only proves the module builds.
+// Command memorai is the memorAI command-line interface.
 package main
 
-import "fmt"
+import (
+	"os"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/cli"
+)
 
 func main() {
-	fmt.Println("memorai: phase 1 in development")
+	os.Exit(cli.Run(os.Args[1:], os.Stdout, os.Stderr, time.Now()))
 }
