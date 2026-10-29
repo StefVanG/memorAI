@@ -84,10 +84,19 @@ func SessionStart(home string, stdout io.Writer, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if len(ps) > 0 {
-		lines = append(lines, fmt.Sprintf("pending: %d", len(ps)))
+	fps, err := propagate.FactProposals(home)
+	if err != nil {
+		return err
+	}
+	if len(ps) > 0 || len(fps) > 0 {
+		// Fact proposals count as pending too: they await a human
+		// decision exactly like queued changes do.
+		lines = append(lines, fmt.Sprintf("pending: %d", len(ps)+len(fps)))
 		for _, p := range ps {
 			lines = append(lines, pendingLine(p))
+		}
+		for _, f := range fps {
+			lines = append(lines, factProposalLine(f))
 		}
 	}
 	// Drift errors (lost patterns) do not change the count a session

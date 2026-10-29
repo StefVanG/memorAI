@@ -269,6 +269,77 @@ func TestApproveFactProposal(t *testing.T) {
 	}
 }
 
+// TestPendingListsAndRejectsFactProposal: a queued fact proposal from
+// the MCP server shows up in `memorai pending`, `memorai show` and
+// `memorai session-start`, and `memorai reject fact-<id>` removes it.
+// A user who missed the proposal's initial reply can still review and
+// reject it in the queue.
+func TestPendingListsAndRejectsFactProposal(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
+		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
+	}
+	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
+		`port is (?P<v>\d+)`}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("use add exited %d: %s", rc, errOut.String())
+	}
+
+	// The queued proposal, as the MCP server writes it.
+	proposal := facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"}
+	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
+		t.Fatalf("mkdir pending-facts: %v", err)
+	}
+	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
+		t.Fatalf("WriteJSON proposal: %v", err)
+	}
+	const want = "fact-app.port app.port = 9090 (proposed by an agent, guessed in session)"
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"pending"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("pending exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("pending did not list the fact proposal:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"show", "fact-app.port"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show fact-app.port exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("show did not print the fact proposal:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("session-start exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("session-start did not list the fact proposal:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"reject", "fact-app.port"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("reject fact-app.port exited %d: %s", rc, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
+		t.Fatalf("the rejected proposal was not removed (stat err = %v)", err)
+	}
+	// Rejecting again must fail: the proposal is gone.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"reject", "fact-app.port"}, &out, &errOut, now); rc == 0 {
+		t.Fatal("second reject fact-app.port succeeded; the proposal was already removed")
+	}
+}
+
 // TestCheckExitCode: 1 with drift, 0 without.
 func TestCheckExitCode(t *testing.T) {
 	_, repoPath, now := mainEnv(t)
@@ -482,7 +553,8 @@ func TestShowHidesSecrets(t *testing.T) {
 	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("init exited %d: %s", rc, errOut.String())
 	}
-	mustWrite(t, filepath.Join(home, "rules", "a.md"), "token = FIXTURE rule\n")
+	// Built at runtime so the source line itself matches no rule.
+	mustWrite(t, filepath.Join(home, "rules", "a.md"), "token = abcdef"+"123456\nplain rule\n")
 	target := filepath.Join(t.TempDir(), "CLAUDE.md")
 	mustWrite(t, target, "# Agent\n")
 	cfg, err := store.LoadConfig(home)

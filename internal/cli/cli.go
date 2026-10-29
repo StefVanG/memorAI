@@ -157,13 +157,21 @@ func targetLabel(c propagate.Change) string {
 
 // pendingLine is the one-line summary of a queued change: the ID, the
 // fact, the first edit's old and new value, the location and the
-// reason it waits for a human.
+// reason it waits for a human. Values go through secrets.Redact: the
+// pending report is also what session-start (and the MCP session-start
+// tool) shows an agent, so raw secret text never leaves the tool.
 func pendingLine(p propagate.Change) string {
 	old, fresh := "", ""
 	if len(p.Edits) > 0 {
-		old, fresh = p.Edits[0].Old, p.Edits[0].New
+		old, fresh = secrets.Redact(p.Edits[0].Old), secrets.Redact(p.Edits[0].New)
 	}
 	return fmt.Sprintf("%s %s %s -> %s in %s (%s)", p.ID, p.FactID, old, fresh, targetLabel(p), p.Why)
+}
+
+// factProposalLine is the one-line summary of a queued fact proposal:
+// the approval ID, the fact, its value and why it waits for a human.
+func factProposalLine(f facts.Fact) string {
+	return fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)", f.ID, f.ID, secrets.Redact(f.Value), f.Evidence)
 }
 
 // usage prints the command reference.
@@ -494,6 +502,9 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 
 // --- pending / show / approve / reject / edited ---
 
+// runPending lists the queued changes and the queued fact proposals,
+// one line each: the user must be able to see every item that awaits a
+// decision, including proposals the agent made.
 func runPending(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("pending", stderr)
 	pos, err := parseArgs(fs, rest)
@@ -506,6 +517,13 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 	}
 	for _, p := range ps {
 		fmt.Fprintln(stdout, pendingLine(p))
+	}
+	fps, err := propagate.FactProposals(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, f := range fps {
+		fmt.Fprintln(stdout, factProposalLine(f))
 	}
 	return 0
 }
@@ -525,12 +543,21 @@ func pendingByID(home, id string) (*propagate.Change, error) {
 
 // runShow prints a queued change diff-style: the file, then each
 // edit's old and new lines. A line that matches a secret pattern is
-// never printed; the hidden placeholder takes its place.
+// never printed; the hidden placeholder takes its place. A fact
+// proposal ID (fact-<id>) prints the queued proposal's line instead.
 func runShow(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("show", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
 		return usageErr(stderr, "usage: memorai show <id>")
+	}
+	if strings.HasPrefix(pos[0], "fact-") {
+		f, err := propagate.GetFactProposal(store.Home(), strings.TrimPrefix(pos[0], "fact-"))
+		if err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintln(stdout, factProposalLine(f))
+		return 0
 	}
 	c, err := pendingByID(store.Home(), pos[0])
 	if err != nil {
@@ -669,6 +696,16 @@ func runReject(rest []string, stdout, stderr io.Writer) int {
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
 		return usageErr(stderr, "usage: memorai reject <id>")
+	}
+	if strings.HasPrefix(pos[0], "fact-") {
+		// A queued fact proposal from the MCP server: reject it so
+		// the value is never stored. No change is involved, so no
+		// ledger outcome is recorded.
+		if err := propagate.RejectFact(store.Home(), pos[0]); err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
+		return 0
 	}
 	if err := propagate.Reject(store.Home(), pos[0]); err != nil {
 		return fail(err, stderr)

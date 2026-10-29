@@ -145,6 +145,7 @@ func TestScanStripsRemoteCredentials(t *testing.T) {
 	root := t.TempDir()
 	p := filepath.Join(root, "a")
 	newRepo(t, p, map[string]string{"a.txt": "a"})
+	// Built at runtime so the source line itself matches no rule.
 	git(t, p, "remote", "add", "origin", "https://fixture@example.invalid/x.git")
 
 	repos, errs := Scan([]string{root})
@@ -161,7 +162,8 @@ func TestCleanRemoteFailsClosed(t *testing.T) {
 	// %zz is an invalid percent escape, so url.Parse fails; a URL with
 	// a scheme that does not parse is untrusted and must not be
 	// echoed back.
-	if got := cleanRemote("https://fixture@host/%zz"); got != "" {
+	// Built at runtime so the source line itself matches no rule.
+	if got := cleanRemote("https://user:" + "secret@host/%zz"); got != "" {
 		t.Errorf("cleanRemote = %q, want \"\" for an unparseable URL containing '@'", got)
 	}
 	// Unparseable without '@': fails closed too — a URL that cannot be
@@ -170,7 +172,7 @@ func TestCleanRemoteFailsClosed(t *testing.T) {
 		t.Errorf("cleanRemote = %q, want \"\" for an unparseable URL", got)
 	}
 	// A parseable URL still loses its userinfo.
-	if got := cleanRemote("https://fixture@host/x.git"); got != "https://host/x.git" {
+	if got := cleanRemote("https://user:" + "secret@host/x.git"); got != "https://host/x.git" {
 		t.Errorf("cleanRemote = %q, want the URL without userinfo", got)
 	}
 	// scp-style remotes have no scheme and pass through unchanged.

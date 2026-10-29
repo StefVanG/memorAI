@@ -127,8 +127,22 @@ func List(home string) ([]Fact, error) {
 // values that match a secret pattern, and carries the existing fact's
 // where-used list and history forward: when the value changes, the old
 // value is appended to History with ValidTo = now. The old fact (zero
-// value for a new fact) is returned.
+// value for a new fact) is returned. It is SetHeld under the home lock.
 func Set(home string, f Fact, now time.Time) (old Fact, err error) {
+	unlock, err := store.Lock(home)
+	if err != nil {
+		return old, err
+	}
+	defer unlock()
+	return SetHeld(home, f, now)
+}
+
+// SetHeld stores f exactly like Set, but without taking the home lock:
+// the caller must already hold store.Lock. It exists so a caller that
+// commits the fact together with other home changes (e.g. removing the
+// proposal file) can do it under one lock: flock is per open file, so
+// taking the lock a second time from the same process would deadlock.
+func SetHeld(home string, f Fact, now time.Time) (old Fact, err error) {
 	if err := validateID(f.ID); err != nil {
 		return old, err
 	}
@@ -138,11 +152,6 @@ func Set(home string, f Fact, now time.Time) (old Fact, err error) {
 	if secrets.Contains(f.Value) {
 		return old, fmt.Errorf("memorai: value for fact %s matches a secret pattern", f.ID)
 	}
-	unlock, err := store.Lock(home)
-	if err != nil {
-		return old, err
-	}
-	defer unlock()
 
 	path := filepath.Join(home, "facts", f.ID+".json")
 	if data, err := os.ReadFile(path); err == nil {

@@ -284,7 +284,8 @@ func TestCopiesSkipsEscapingPath(t *testing.T) {
 
 func TestFindLiteralHidesSecretLines(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("api_key = FIXTURE version 0.7.3rc1\n"), 0o644); err != nil {
+	// Built at runtime so the source line itself matches no rule.
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("api_key = abcdef"+"gh12345 version 0.7.3rc1\n"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	hits, err := FindLiteral([]string{root}, "0.7.3rc1")

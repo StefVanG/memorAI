@@ -54,3 +54,13 @@ func Find(text string) []Match {
 func Contains(text string) bool {
 	return len(Find(text)) > 0
 }
+
+// Redact returns hidden when text matches any rule, else text. It is
+// the single redaction helper for every agent-facing and session
+// surface: fact values, edit old/new text, proposal values.
+func Redact(text string) string {
+	if Contains(text) {
+		return "[hidden]"
+	}
+	return text
+}
