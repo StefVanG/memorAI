@@ -18,19 +18,41 @@ go build -o memorai ./cmd/memorai
 # put memorai on your PATH
 ```
 
-memorAI never pushes anything: the data home has no remote, and target
-repos keep their remotes untouched. Your repos' own git hooks (pre-push,
-pre-commit, ...) run exactly as you configure them.
+memorAI never runs `git push`: the data home has no remote, and target
+repos keep their remotes untouched. Git hooks you configured (for example
+a `post-commit` hook that pushes) still run on memorAI's commits.
 
 ## Quick start
 
 ```sh
 export MEMORAI_HOME=~/code/memorai-home   # or leave unset: ~/.memorai
 memorai init
-memorai fact set app.port 8080 --kind service --evidence "docs at ~/code/my-repo"
-memorai use add app.port ~/code/my-repo notes.txt 'port is (?P<v>\d+)'
-memorai check      # prints every drifted copy, exits 1 while any drift exists
 ```
+
+`init` creates the data home and a default `config.json`. Edit
+`config.json` and point `roots` at the folders that hold your repos
+(the path is walked literally, so use an absolute path, not `~`):
+
+```json
+{
+  "roots": ["/home/you/code"]
+}
+```
+
+Then discover the repos, tag one with a role, and register a fact with
+a copy to keep in sync:
+
+```sh
+memorai repos scan        # prints every repo found, with the path to use next
+memorai repos role /home/you/code/my-repo docs
+memorai fact set app.port 8080 --kind service --evidence "docs at my-repo"
+memorai use add app.port /home/you/code/my-repo notes.txt 'port is (?P<v>[0-9]+)'
+memorai check             # prints every drifted copy, exits 1 while any drift exists
+```
+
+`repos role` and `use add` take the repo path exactly as `repos scan`
+printed it. The pattern is a Go regexp (RE2) with exactly one named
+group, `v`.
 
 `memorai fact set` stores the value and propagates it immediately: each
 registered copy is decided by the trust ledger — applied and committed in
@@ -61,8 +83,19 @@ and **queues** every copy (agent-stated never auto-applies, however clean
 the streak); an `inferred` proposal only queues the value itself as a fact
 proposal (`memorai approve fact-<id>` stores it with origin `inferred`,
 whose copies are then queued per the floor above). Approvals are
-human-only: the MCP server has no approve, reject or edited tool, so an
-agent can never approve its own work.
+human-only at the server: the MCP server has no approve, reject or edited
+tool, so an agent cannot approve its own work through it.
+
+## Limits
+
+The no-self-approval guarantee is a property of the MCP server, not of
+the machine. The server exposes no approve, reject or edited tool, so an
+agent cannot approve through it — but any process with a shell can run
+`memorai approve`, and the CLI does not ask who is calling: the trust
+ledger records the outcome, not the identity of whoever typed the
+command. If you run agents with shell access, tell them not to approve
+(a shared rule in the data home is the natural place), and read the
+ledger as an audit of *what* happened, not *who* did it.
 
 ## Rules
 
@@ -74,11 +107,17 @@ go through the same ledger and queue.
 ## Secrets
 
 Values matching a secret pattern (PEM keys, cloud and platform tokens,
-URL credentials, `key = value` assignments) are refused at the boundary —
-they cannot be stored, proposed or written. Every agent-facing and
-session surface hides matching text as `[hidden]`, and the fact search
-skips any fact that carries a secret: the search filters, it never
-reveals.
+URL credentials, `key = value` assignments) are refused at the boundary:
+in a fact's value, kind, owner or evidence; in an agent's proposed fact
+(value, kind or evidence); and in a rule's rendered text, which would
+otherwise be written into an agent's instruction files. None of it can
+be stored, proposed or written through the CLI or the MCP server.
+
+Every agent-facing and session surface hides matching text as
+`[hidden]` — check drift output, pending and fact proposals,
+`fact get` and `fact list`, commit messages and MCP output — and the
+fact search skips any fact that carries a secret: the search filters,
+it never reveals.
 
 ## MCP server
 
@@ -130,11 +169,16 @@ rule name only — never the secret text) and `file:line: <term>` for
 private terms, and exits 1 on any finding. It scans tracked files only,
 skips binary files, and looks for every fact value, every tracked repo's
 base name and the config's `private_terms` (terms under 4 chars are
-ignored). `scripts/pre-push` wraps the guard as a git pre-push hook;
-install it per repo if you want the check at push time:
+ignored). `scripts/pre-push` wraps the guard in push mode: at push time it scans
+the commits the push would upload — their messages and file contents,
+not just the worktree — so a secret anywhere in the pushed history is
+refused. Install it per repo; first check that the repo has no pre-push
+hook, and if it does, call memorai from that hook instead of replacing
+it:
 
 ```sh
-git config core.hooksPath scripts   # in the repo you push
+cp /path/to/memorai/scripts/pre-push .git/hooks/pre-push   # in the repo
+chmod +x .git/hooks/pre-push
 ```
 
 ## Data home and configuration
