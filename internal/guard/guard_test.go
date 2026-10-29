@@ -1,0 +1,138 @@
+// Package guard_test drives the publishing guard against a real git
+// repository in a temp dir: tracked files only, synthetic content
+// built at runtime so no source line here matches a secret rule.
+package guard_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/StefVanG/memorai/internal/guard"
+)
+
+// setTestIdentity pins the git identity and disables commit signing
+// through the environment, so the tests never depend on the machine's
+// git config.
+func setTestIdentity(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_AUTHOR_NAME", "test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
+	t.Setenv("GIT_CONFIG_VALUE_0", "false")
+}
+
+// runGit runs git in dir with the system config disabled.
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+	}
+}
+
+// pemLine is a private-key header built at runtime so this source
+// line itself matches no rule.
+func pemLine() string {
+	return "-----BEGIN " + "RSA PRIVATE KEY-----"
+}
+
+// findDiff reports the first mismatch between got and want.
+func findDiff(t *testing.T, got, want []guard.Finding) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("Check returned %d findings, want %d:\ngot  %v\nwant %v", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("finding %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// TestGuardFindsTermAndSecret: a tracked file carrying a private term
+// and a fake PEM header yields exactly two findings — one per kind —
+// sorted deterministically, and a term under 4 chars is ignored.
+func TestGuardFindsTermAndSecret(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	content := "the BlueOrchid plan ships next quarter\n" + pemLine() + "\n"
+	if err := os.WriteFile(filepath.Join(repo, "notes.md"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "init", "-b", "main")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "initial")
+
+	got, err := guard.Check(repo, []string{"BlueOrchid", "a"})
+	if err != nil {
+		t.Fatalf("guard.Check: %v", err)
+	}
+	want := []guard.Finding{
+		{File: "notes.md", Line: 1, Kind: "term", Text: "BlueOrchid"},
+		{File: "notes.md", Line: 2, Kind: "secret", Text: "pem_private_key"},
+	}
+	findDiff(t, got, want)
+}
+
+// TestGuardIgnoresUntracked: only the tracked content is scanned —
+// the index is the boundary, so a dirty worktree with untracked
+// material is clean.
+func TestGuardIgnoresUntracked(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("clean tracked content\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "initial")
+	// Written after the commit: untracked, never scanned.
+	if err := os.WriteFile(filepath.Join(repo, "untracked.txt"),
+		[]byte("the BlueOrchid plan\n"+pemLine()+"\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	got, err := guard.Check(repo, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.Check: %v", err)
+	}
+	findDiff(t, got, nil)
+}
+
+// TestGuardSkipsBinaryFiles: a NUL byte in the first 8 KiB marks a
+// file binary and skips it, even when it contains a term and a
+// secret; a NUL beyond the probe window does not.
+func TestGuardSkipsBinaryFiles(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	// binary.bin: NUL first, then term and secret.
+	bin := append([]byte{0x00}, []byte("the BlueOrchid plan "+pemLine()+"\n")...)
+	if err := os.WriteFile(filepath.Join(repo, "binary.bin"), bin, 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// texty.bin: 8 KiB of text (the whole probe window), then a NUL
+	// line with the term — past the window, so still scanned.
+	texty := strings.Repeat("x ", 4096) + "\n\x00BlueOrchid\n"
+	if err := os.WriteFile(filepath.Join(repo, "texty.bin"), []byte(texty), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "init", "-b", "main")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "initial")
+
+	got, err := guard.Check(repo, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.Check: %v", err)
+	}
+	want := []guard.Finding{
+		{File: "texty.bin", Line: 2, Kind: "term", Text: "BlueOrchid"},
+	}
+	findDiff(t, got, want)
+}

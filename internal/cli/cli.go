@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
@@ -70,6 +71,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runSessionStart(rest, stdout, now)
 	case "mcp":
 		return runMCP(rest, stdout, stderr)
+	case "guard":
+		return runGuard(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -198,6 +201,7 @@ Usage:
   memorai summary [--since 24h]
   memorai session-start
   memorai mcp
+  memorai guard <repo>
 `)
 }
 
@@ -847,5 +851,55 @@ func runMCP(rest []string, stdout, stderr io.Writer) int {
 	if err := RunMCP(store.Home()); err != nil {
 		return fail(err, stderr)
 	}
+	return 0
+}
+
+// --- guard ---
+
+// runGuard scans the git repository at rest[0] for material that must
+// not be published and prints one finding per line:
+// <file>:<line>: <rule or term>. Secret findings carry only the rule
+// name — never the secret text — and term findings carry the term,
+// not the rest of the line. Exit 1 on findings, 0 when clean. The
+// terms are the configured private_terms, every fact value and every
+// tracked repo's base name: the strings that identify this
+// installation. Terms under 4 chars are skipped by the scan itself.
+func runGuard(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("guard", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai guard <repo>")
+	}
+	home := store.Home()
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	terms := append([]string{}, cfg.PrivateTerms...)
+	fls, err := facts.List(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, f := range fls {
+		terms = append(terms, f.Value)
+	}
+	rs, err := repos.Load(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, r := range rs {
+		terms = append(terms, filepath.Base(r.Path))
+	}
+	findings, err := guard.Check(pos[0], terms)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, f := range findings {
+		fmt.Fprintf(stdout, "%s:%d: %s\n", f.File, f.Line, f.Text)
+	}
+	if len(findings) > 0 {
+		return 1
+	}
+	fmt.Fprintln(stdout, "guard: no findings")
 	return 0
 }

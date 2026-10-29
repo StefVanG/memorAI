@@ -145,8 +145,10 @@ func TestScanStripsRemoteCredentials(t *testing.T) {
 	root := t.TempDir()
 	p := filepath.Join(root, "a")
 	newRepo(t, p, map[string]string{"a.txt": "a"})
-	// Built at runtime so the source line itself matches no rule.
-	git(t, p, "remote", "add", "origin", "https://fixture@example.invalid/x.git")
+	// Built at runtime so the source line itself matches no rule: the
+	// quote before "://" keeps the url_credentials pattern from
+	// reaching across the seam.
+	git(t, p, "remote", "add", "origin", "https"+"://someone:abc123secret@example.invalid/x.git")
 
 	repos, errs := Scan([]string{root})
 	if len(repos) != 1 || len(errs) != 0 {

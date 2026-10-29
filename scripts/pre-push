@@ -1,0 +1,14 @@
+#!/bin/sh
+# pre-push: refuse to push a repo that would publish secrets or private
+# terms. It runs memorai guard over the repository being pushed, so
+# the data home's facts, private terms and repo names all count as
+# publish-forbidden. Install per repo with:
+#   git config core.hooksPath scripts
+# If memorai is not on PATH the push is refused, not skipped: a guard
+# that cannot run must not be silently bypassed.
+if ! command -v memorai >/dev/null 2>&1; then
+	echo "pre-push: memorai is not on PATH; install it and re-run the push" >&2
+	echo "pre-push: (a missing guard must not silently allow the push)" >&2
+	exit 1
+fi
+exec memorai guard "$(git rev-parse --show-toplevel)"
