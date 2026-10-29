@@ -176,25 +176,70 @@ func WriteJSON(path string, v any) error {
 	return nil
 }
 
-// Commit stages the given paths (relative to home; all changes when none
-// are given) and commits them in the home repo. When there is nothing to
-// commit the call is a no-op, not an error.
+// Commit stages the given paths (relative to home) and commits them
+// in the home repo. When no paths are given, all changes are staged
+// and committed. With paths, ONLY those paths are staged and
+// committed: git add -A -- <paths> stages their changes (add -A, not
+// bare add, so a deleted file stages as a removal) and the commit is
+// limited to the same pathspec, so an unrelated file that is already
+// in the index (a concurrent operation's work) cannot be swept in and
+// stays staged for its owner. Paths that exist neither in the
+// worktree nor in the index are dropped; when nothing remains, or
+// nothing is staged, the call is a no-op, not an error.
 func Commit(home, msg string, paths ...string) error {
 	if len(paths) == 0 {
 		if err := git(home, "add", "-A"); err != nil {
 			return fmt.Errorf("memorai: %w", err)
 		}
-	} else {
-		if err := git(home, append([]string{"add", "--"}, paths...)...); err != nil {
-			return fmt.Errorf("memorai: %w", err)
+		return commitMsg(home, msg)
+	}
+	rel, err := homePaths(home, paths)
+	if err != nil {
+		return err
+	}
+	var live []string
+	for _, p := range rel {
+		if pathLive(home, p) {
+			live = append(live, p)
 		}
 	}
-	err := git(home,
-		"-c", "user.name=memorAI",
-		"-c", "user.email=memorai@local",
-		"commit", "-m", msg,
-	)
-	if err != nil {
+	if len(live) == 0 {
+		return nil
+	}
+	if err := git(home, append([]string{"add", "-A", "--"}, live...)...); err != nil {
+		if strings.Contains(err.Error(), "did not match any files") {
+			return nil
+		}
+		return fmt.Errorf("memorai: %w", err)
+	}
+	return commitMsg(home, msg, append([]string{"--"}, live...)...)
+}
+
+// homePaths resolves every path (relative to home, or absolute under
+// it) to a home-relative slash path. A path outside the home is an
+// error: a commit must never stage or limit itself to a file outside
+// the data home.
+func homePaths(home string, paths []string) ([]string, error) {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(home, p)
+		}
+		rel, err := filepath.Rel(home, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return nil, fmt.Errorf("memorai: commit path %q is outside the data home", p)
+		}
+		out = append(out, filepath.ToSlash(rel))
+	}
+	return out, nil
+}
+
+// commitMsg runs the home commit with the memorAI identity, extending
+// the args (e.g. a "--" pathspec limit). A commit with nothing staged
+// is a no-op, not an error.
+func commitMsg(home, msg string, extra ...string) error {
+	args := append([]string{"-c", "user.name=memorAI", "-c", "user.email=memorai@local", "commit", "-m", msg}, extra...)
+	if err := git(home, args...); err != nil {
 		if strings.Contains(err.Error(), "nothing to commit") {
 			return nil
 		}
@@ -203,10 +248,22 @@ func Commit(home, msg string, paths ...string) error {
 	return nil
 }
 
+// pathLive reports whether p (relative to home) refers to a place this
+// commit can own: a file present in the worktree, or a tracked file
+// that has been deleted in the worktree (still in the index).
+func pathLive(home, p string) bool {
+	if _, err := os.Stat(filepath.Join(home, p)); err == nil {
+		return true
+	}
+	return git(home, "ls-files", "--error-unmatch", p) == nil
+}
+
 // git runs git in dir with the system git config disabled so the data
-// home behaves the same on every machine. The error carries git's output.
+// home behaves the same on every machine. Pathspecs are literal: a
+// hand-edited path with glob characters must match itself, never a
+// set of files. The error carries git's output.
 func git(dir string, args ...string) error {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.Command("git", append([]string{"-C", dir, "--literal-pathspecs"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {

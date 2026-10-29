@@ -125,6 +125,35 @@ func TestSetRejectsSecretValue(t *testing.T) {
 	}
 }
 
+// TestSetHeldRefusesSecretField: a secret in ANY string field of the
+// fact (not just the value) is refused: the home JSON is agent-facing
+// storage and a hand-crafted id, kind, owner or evidence must not
+// carry a credential past the Set boundary.
+func TestSetHeldRefusesSecretField(t *testing.T) {
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	secret := "sk-" + strings.Repeat("a", 24)
+	cases := []struct {
+		field string
+		fact  Fact
+	}{
+		{"value", Fact{ID: "app.port", Kind: "service", Value: secret, Origin: "stated"}},
+		{"kind", Fact{ID: "app.port", Kind: secret, Value: "8080", Origin: "stated"}},
+		{"owner", Fact{ID: "app.port", Kind: "service", Value: "8080", Owner: secret, Origin: "stated"}},
+		{"evidence", Fact{ID: "app.port", Kind: "service", Value: "8080", Origin: "stated", Evidence: secret}},
+	}
+	for _, tc := range cases {
+		if _, err := Set(home, tc.fact, time.Now()); err == nil {
+			t.Errorf("Set accepted a %s field matching a secret pattern, want an error", tc.field)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "facts", "app.port.json")); !os.IsNotExist(err) {
+		t.Errorf("facts/app.port.json exists after rejected Sets (stat err=%v), want no file", err)
+	}
+}
+
 func TestCopiesAndDrift(t *testing.T) {
 	root := t.TempDir()
 	home, repoID := newHomeTracking(t, root, map[string]string{

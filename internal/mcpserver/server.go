@@ -228,8 +228,17 @@ func factProposeHandler(home string) mcp.ToolHandlerFor[factProposeIn, any] {
 		if in.Origin != "stated" && in.Origin != "inferred" {
 			return nil, nil, fmt.Errorf("memorai: origin must be stated or inferred")
 		}
-		if secrets.Contains(in.Value) {
-			return nil, nil, fmt.Errorf("memorai: value for fact %s matches a secret pattern", in.ID)
+		// Every field is checked, not just the value: the proposed
+		// fact becomes agent-facing storage (stored, or queued as a
+		// hand-editable proposal JSON).
+		for field, s := range map[string]string{
+			"evidence": in.Evidence,
+			"kind":     in.Kind,
+			"value":    in.Value,
+		} {
+			if secrets.Contains(s) {
+				return nil, nil, fmt.Errorf("memorai: %s for fact %s matches a secret pattern", field, in.ID)
+			}
 		}
 		now := time.Now()
 		if in.Origin == "inferred" {
@@ -293,8 +302,20 @@ func queueProposedFact(home, id, kind, value, evidence string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("memorai: mkdir pending-facts: %w", err)
 	}
-	f := facts.Fact{ID: id, Kind: kind, Value: value, Origin: "inferred", Evidence: evidence}
-	if err := store.WriteJSON(path, f); err != nil {
+	// base_value freezes the current fact value at proposal time
+	// (empty for a new fact): approving is refused when the fact has
+	// moved on, so the human approves the value they were shown.
+	base := ""
+	if cur, gerr := facts.Get(home, id); gerr == nil {
+		base = cur.Value
+	} else if !os.IsNotExist(gerr) {
+		return gerr
+	}
+	p := propagate.FactProposal{
+		Fact:      facts.Fact{ID: id, Kind: kind, Value: value, Origin: "inferred", Evidence: evidence},
+		BaseValue: base,
+	}
+	if err := store.WriteJSON(path, p); err != nil {
 		return err
 	}
 	return store.Commit(home, "propose: fact-"+id, filepath.Join("pending-facts", id+".json"))
@@ -350,7 +371,7 @@ func pendingHandler(home string) mcp.ToolHandlerFor[any, any] {
 		}
 		for _, f := range fps {
 			lines = append(lines, fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)",
-				f.ID, f.ID, secrets.Redact(f.Value), f.Evidence))
+				f.Fact.ID, f.Fact.ID, secrets.Redact(f.Fact.Value), secrets.Redact(f.Fact.Evidence)))
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "no pending changes")

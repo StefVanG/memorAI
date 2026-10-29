@@ -135,7 +135,9 @@ func IsCredentialTarget(repoRoot, relPath string) bool {
 func isCIPath(relPath string) bool {
 	base := filepath.Base(relPath)
 	switch base {
-	case "Jenkinsfile", ".gitlab-ci.yml":
+	case "Jenkinsfile", ".gitlab-ci.yml",
+		"azure-pipelines.yml", ".drone.yml",
+		"bitbucket-pipelines.yml", ".travis.yml":
 		return true
 	}
 	if strings.HasPrefix(base, ".woodpecker") {
@@ -143,6 +145,10 @@ func isCIPath(relPath string) bool {
 	}
 	return strings.HasPrefix(relPath, ".github/") ||
 		strings.HasPrefix(relPath, ".circleci/") ||
+		strings.HasPrefix(relPath, ".buildkite/") ||
+		strings.HasPrefix(relPath, ".gitlab/") ||
+		strings.HasPrefix(relPath, ".gitea/workflows/") ||
+		strings.HasPrefix(relPath, ".forgejo/workflows/") ||
 		relPath == ".github" ||
 		relPath == ".circleci"
 }

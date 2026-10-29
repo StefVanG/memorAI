@@ -85,6 +85,77 @@ func TestInitIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestCommitOnlyTouchesGivenPaths: a Commit given paths stages and
+// commits ONLY those paths. An unrelated file that is already in the
+// index (a concurrent operation's work) must not be swept into the
+// commit, and it must remain staged for its owner.
+func TestCommitOnlyTouchesGivenPaths(t *testing.T) {
+	tmp := t.TempDir()
+	if err := Init(tmp); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	// Unrelated, already staged by something else.
+	if err := os.WriteFile(filepath.Join(tmp, "unrelated.txt"), []byte("someone else's staged work\n"), 0o644); err != nil {
+		t.Fatalf("write unrelated: %v", err)
+	}
+	if err := git(tmp, "add", "unrelated.txt"); err != nil {
+		t.Fatalf("git add unrelated: %v", err)
+	}
+	// This operation's own file.
+	if err := os.WriteFile(filepath.Join(tmp, "facts", "x.json"), []byte(`{"n":1}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write facts/x.json: %v", err)
+	}
+	if err := Commit(tmp, "scoped commit", "facts/x.json"); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	out, err := exec.Command("git", "-C", tmp, "show", "--name-only", "--format=", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("git show: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	files := strings.Fields(string(out))
+	if len(files) != 1 || files[0] != "facts/x.json" {
+		t.Errorf("commit contains %v, want exactly [facts/x.json]", files)
+	}
+	// The unrelated file is still staged, not committed.
+	staged, err := exec.Command("git", "-C", tmp, "diff", "--cached", "--name-only", "--", "unrelated.txt").Output()
+	if err != nil {
+		t.Fatalf("git diff --cached: %v", err)
+	}
+	if strings.TrimSpace(string(staged)) != "unrelated.txt" {
+		t.Errorf("unrelated.txt is no longer staged after the scoped commit (staged=%q)", staged)
+	}
+}
+
+// TestCommitRemovesDeletedPaths: a Commit given a path of a tracked
+// file that was deleted in the worktree commits the deletion — the
+// pending-removal callers rely on it.
+func TestCommitRemovesDeletedPaths(t *testing.T) {
+	tmp := t.TempDir()
+	if err := Init(tmp); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	p := filepath.Join(tmp, "pending", "abcdef123456.json")
+	if err := os.WriteFile(p, []byte("queued change\n"), 0o644); err != nil {
+		t.Fatalf("write pending: %v", err)
+	}
+	if err := Commit(tmp, "add pending", "pending/abcdef123456.json"); err != nil {
+		t.Fatalf("first Commit: %v", err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatalf("remove pending: %v", err)
+	}
+	if err := Commit(tmp, "remove pending", "pending/abcdef123456.json"); err != nil {
+		t.Fatalf("deletion Commit: %v", err)
+	}
+	out, err := exec.Command("git", "-C", tmp, "ls-tree", "--name-only", "HEAD", "--", "pending/abcdef123456.json").Output()
+	if err != nil {
+		t.Fatalf("git ls-tree: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		t.Errorf("HEAD still contains the deleted pending file:\n%s", out)
+	}
+}
+
 func TestLockSerializes(t *testing.T) {
 	tmp := t.TempDir()
 	if err := Init(tmp); err != nil {

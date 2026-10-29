@@ -26,6 +26,7 @@ import (
 	"github.com/StefVanG/memorai/internal/gitx"
 	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -359,11 +360,27 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 		}
 		applied = append(applied, c)
 	}
-	if err := store.Commit(home, fmt.Sprintf("propagate: %d applied, %d queued", len(applied), len(queued))); err != nil {
+	commitPaths := append(pendingPaths(home, append(append([]Change{}, applied...), queued...)), ledgerPath)
+	if err := store.Commit(home, fmt.Sprintf("propagate: %d applied, %d queued", len(applied), len(queued)), commitPaths...); err != nil {
 		return nil, nil, err
 	}
 	return applied, queued, nil
 }
+
+// pendingPaths returns the home-relative path of the pending file of
+// each change: the set of home files an operation's final commit owns.
+func pendingPaths(home string, cs []Change) []string {
+	out := make([]string, 0, len(cs))
+	for i := range cs {
+		out = append(out, filepath.Join("pending", cs[i].ID+".json"))
+	}
+	return out
+}
+
+// ledgerPath is the home-relative path of the trust-ledger log. Every
+// operation that appends an outcome must list it in its commit, or the
+// line waits uncommitted for the next pathless commit.
+const ledgerPath = "ledger/outcomes.jsonl"
 
 // QueueAll queues every planned change as pending/<id>.json for a
 // human decision, under the home lock, and commits the data home. It
@@ -397,7 +414,7 @@ func QueueAll(home string, cs []Change) ([]Change, error) {
 			return nil, fmt.Errorf("memorai: queue %s: %w", c.ID, err)
 		}
 	}
-	if err := store.Commit(home, "propagate: queue agent changes"); err != nil {
+	if err := store.Commit(home, "propagate: queue agent changes", pendingPaths(home, cs)...); err != nil {
 		return nil, err
 	}
 	return cs, nil
@@ -500,7 +517,8 @@ func Approve(home, id string, now time.Time) error {
 		if err := os.Remove(pendingPath(home, id)); err != nil {
 			return fmt.Errorf("memorai: remove pending %s: %w", id, err)
 		}
-		return store.Commit(home, fmt.Sprintf("propagate: approve %s", id))
+		return store.Commit(home, fmt.Sprintf("propagate: approve %s", id),
+			filepath.Join("pending", id+".json"), ledgerPath)
 	}
 	re, tracked := rs[c.Repo]
 	if !tracked || re.Path != c.RepoPath {
@@ -563,7 +581,8 @@ func Approve(home, id string, now time.Time) error {
 	if err := os.Remove(pendingPath(home, id)); err != nil {
 		return fmt.Errorf("memorai: remove pending %s: %w", id, err)
 	}
-	return store.Commit(home, fmt.Sprintf("propagate: approve %s", id))
+	return store.Commit(home, fmt.Sprintf("propagate: approve %s", id),
+		filepath.Join("pending", id+".json"), ledgerPath)
 }
 
 // factProposalID matches a queued fact proposal ID: "fact-" plus a
@@ -579,36 +598,46 @@ func factProposalPath(home, id string) string {
 	return filepath.Join(home, "pending-facts", id+".json")
 }
 
+// FactProposal is a queued fact proposal: the fact the agent wants
+// stored, plus the fact's value at proposal time (base_value, empty
+// for a new fact). Approving is refused when the current fact differs
+// from base_value: the human must approve the value they can see, not
+// a base the fact has already moved on from.
+type FactProposal struct {
+	Fact      facts.Fact `json:"fact"`
+	BaseValue string     `json:"base_value"`
+}
+
 // GetFactProposal reads the queued fact proposal for factID. The ID is
 // validated: it is a path component, and the file can be edited by
 // hand.
-func GetFactProposal(home, factID string) (facts.Fact, error) {
+func GetFactProposal(home, factID string) (FactProposal, error) {
 	if !factProposalIDRe.MatchString("fact-" + factID) {
-		return facts.Fact{}, fmt.Errorf("memorai: invalid fact id %q", factID)
+		return FactProposal{}, fmt.Errorf("memorai: invalid fact id %q", factID)
 	}
-	var f facts.Fact
+	var p FactProposal
 	data, err := os.ReadFile(factProposalPath(home, factID))
 	if err != nil {
-		return f, fmt.Errorf("memorai: no pending fact proposal fact-%s: %w", factID, err)
+		return p, fmt.Errorf("memorai: no pending fact proposal fact-%s: %w", factID, err)
 	}
-	if err := json.Unmarshal(data, &f); err != nil {
-		return f, fmt.Errorf("memorai: parse pending fact proposal fact-%s: %w", factID, err)
+	if err := json.Unmarshal(data, &p); err != nil {
+		return p, fmt.Errorf("memorai: parse pending fact proposal fact-%s: %w", factID, err)
 	}
-	return f, nil
+	return p, nil
 }
 
 // FactProposals lists the queued fact proposals (pending-facts/*.json),
 // sorted by fact ID. A missing directory is not an error.
-func FactProposals(home string) ([]facts.Fact, error) {
+func FactProposals(home string) ([]FactProposal, error) {
 	dir := filepath.Join(home, "pending-facts")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return []facts.Fact{}, nil
+			return []FactProposal{}, nil
 		}
 		return nil, fmt.Errorf("memorai: read pending-facts: %w", err)
 	}
-	out := []facts.Fact{}
+	out := []FactProposal{}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -617,13 +646,13 @@ func FactProposals(home string) ([]facts.Fact, error) {
 		if err != nil {
 			return nil, fmt.Errorf("memorai: read pending fact %s: %w", e.Name(), err)
 		}
-		var f facts.Fact
-		if err := json.Unmarshal(data, &f); err != nil {
+		var p FactProposal
+		if err := json.Unmarshal(data, &p); err != nil {
 			return nil, fmt.Errorf("memorai: parse pending fact %s: %w", e.Name(), err)
 		}
-		out = append(out, f)
+		out = append(out, p)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sort.Slice(out, func(i, j int) bool { return out[i].Fact.ID < out[j].Fact.ID })
 	return out, nil
 }
 
@@ -651,8 +680,22 @@ func ApproveFact(home, id string, now time.Time) (applied, queued []Change, err 
 		unlock()
 		return nil, nil, err
 	}
-	f.Origin = "inferred"
-	if _, err := facts.SetHeld(home, f, now); err != nil {
+	// Stale check: the proposal froze the fact's value at proposal
+	// time; if the fact moved on since, the human is approving
+	// something different from what they were shown.
+	var current facts.Fact
+	if cur, gerr := facts.Get(home, factID); gerr == nil {
+		current = cur
+	} else if !os.IsNotExist(gerr) {
+		unlock()
+		return nil, nil, gerr
+	}
+	if current.Value != f.BaseValue {
+		unlock()
+		return nil, nil, fmt.Errorf("memorai: stale: %s changed from %s to %s since the proposal; reject it and propose again", id, f.BaseValue, current.Value)
+	}
+	f.Fact.Origin = "inferred"
+	if _, err := facts.SetHeld(home, f.Fact, now); err != nil {
 		unlock()
 		return nil, nil, err
 	}
@@ -660,7 +703,7 @@ func ApproveFact(home, id string, now time.Time) (applied, queued []Change, err 
 		unlock()
 		return nil, nil, err
 	}
-	if err := store.Commit(home, "propagate: approve "+id); err != nil {
+	if err := store.Commit(home, "propagate: approve "+id, filepath.Join("pending-facts", factID+".json")); err != nil {
 		unlock()
 		return nil, nil, err
 	}
@@ -693,7 +736,7 @@ func RejectFact(home, id string) error {
 	if err := os.Remove(factProposalPath(home, factID)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return store.Commit(home, "propagate: reject "+id)
+	return store.Commit(home, "propagate: reject "+id, filepath.Join("pending-facts", factID+".json"))
 }
 
 // Reject records a rejected/human outcome for the queued change id and
@@ -721,7 +764,8 @@ func Reject(home, id string) error {
 	if err := os.Remove(pendingPath(home, id)); err != nil {
 		return fmt.Errorf("memorai: remove pending %s: %w", id, err)
 	}
-	return store.Commit(home, fmt.Sprintf("propagate: reject %s", id))
+	return store.Commit(home, fmt.Sprintf("propagate: reject %s", id),
+		filepath.Join("pending", id+".json"), ledgerPath)
 }
 
 // MarkEdited records an edited/human outcome for the queued change id:
@@ -750,7 +794,8 @@ func MarkEdited(home, id string) error {
 	if err := os.Remove(pendingPath(home, id)); err != nil {
 		return fmt.Errorf("memorai: remove pending %s: %w", id, err)
 	}
-	return store.Commit(home, fmt.Sprintf("propagate: mark %s edited", id))
+	return store.Commit(home, fmt.Sprintf("propagate: mark %s edited", id),
+		filepath.Join("pending", id+".json"), ledgerPath)
 }
 
 // SyncReverts finds, for every auto or approved outcome that records a
@@ -819,7 +864,7 @@ func SyncReverts(home string) (int, error) {
 		added++
 	}
 	if added > 0 {
-		if err := store.Commit(home, "propagate: record reverts"); err != nil {
+		if err := store.Commit(home, "propagate: record reverts", ledgerPath); err != nil {
 			return added, errors.Join(append(scanErrs, err)...)
 		}
 	}
@@ -950,6 +995,12 @@ func ruleStep(home string, c *Change, rs map[string]repos.Repo, outs []ledger.Ou
 // non-empty reason on refusal; on a reason the target is left
 // untouched.
 func writeRuleFile(c Change) (orig []byte, reason string) {
+	// The rule write path is the one place memorAI writes user content
+	// verbatim into agent instructions: a new body matching a secret
+	// pattern is refused before anything is read, backed up or written.
+	if secrets.Contains(c.Edits[0].New) {
+		return nil, "new rule content matches a secret pattern"
+	}
 	path := c.File
 	if c.RepoPath != "" {
 		path = filepath.Join(c.RepoPath, c.File)
@@ -1128,13 +1179,15 @@ func restore(c Change, orig []byte) error {
 // <new>" plus the change ID as a trailer, so the commit can be linked
 // back to the memorAI change. A rule change carries the whole file in
 // its single edit, so quoting old and new would flood the log; the
-// message names the file instead.
+// message names the file instead. Old and new go through secrets.
+// Redact: the message becomes pushed history, and an old text that
+// held a credential must not be committed into it.
 func commitMessage(c Change) string {
 	if c.Labels.Kind == "rule" {
 		return fmt.Sprintf("memorai: rules %s\n\nMemorai-Change: %s", c.File, c.ID)
 	}
 	return fmt.Sprintf("memorai: %s %s -> %s\n\nMemorai-Change: %s",
-		c.FactID, c.Edits[0].Old, c.Edits[0].New, c.ID)
+		c.FactID, secrets.Redact(c.Edits[0].Old), secrets.Redact(c.Edits[0].New), c.ID)
 }
 
 // isFullSHA reports whether s is a 40-character hex string, i.e. a

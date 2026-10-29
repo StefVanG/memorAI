@@ -597,6 +597,56 @@ func TestRewriteFileRefusesHeadMismatch(t *testing.T) {
 	}
 }
 
+// TestWriteRuleFileRefusesSecret: the rule write path refuses new
+// content that matches a secret pattern: the target is left byte-
+// identical and no backup is created.
+func TestWriteRuleFileRefusesSecret(t *testing.T) {
+	secret := "token = abcdef" + "123456"
+	dir := t.TempDir()
+	p := filepath.Join(dir, "CLAUDE.md")
+	if err := os.WriteFile(p, []byte("current content\n"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	c := Change{
+		ID:    "rule",
+		File:  p,
+		Edits: []Edit{{Old: "current content\n", New: "current content\n" + secret + "\n"}},
+	}
+	if _, reason := writeRuleFile(c); reason == "" {
+		t.Fatal("writeRuleFile accepted new content that matches a secret pattern")
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if string(got) != "current content\n" {
+		t.Errorf("target file was modified: %q", got)
+	}
+	if _, err := os.Stat(p + ".memorai-bak"); !os.IsNotExist(err) {
+		t.Errorf("a refused write created a backup: %v", err)
+	}
+}
+
+// TestCommitMessageRedactsSecretOld: the target repo's commit message
+// is pushed history — a secret in the edit's old text (e.g. a value
+// that was itself a credential, replaced by the change) must reach
+// the log as [hidden], never as raw text.
+func TestCommitMessageRedactsSecretOld(t *testing.T) {
+	secret := "sk-" + strings.Repeat("a", 24)
+	c := Change{
+		ID:     "abcdef123456",
+		FactID: "app.port",
+		Edits:  []Edit{{Line: 1, Old: secret, New: "8080"}},
+	}
+	msg := commitMessage(c)
+	if strings.Contains(msg, secret) {
+		t.Errorf("commit message carries the secret old text: %q", msg)
+	}
+	if !strings.Contains(msg, "[hidden]") {
+		t.Errorf("commit message = %q, want the secret old redacted to [hidden]", msg)
+	}
+}
+
 func TestApproveRefusesHandEditedPending(t *testing.T) {
 	home, _, repoPath := newEnv(t)
 	now := time.Now()

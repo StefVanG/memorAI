@@ -222,11 +222,15 @@ func TestApproveFactProposal(t *testing.T) {
 		t.Fatalf("use add exited %d: %s", rc, errOut.String())
 	}
 
-	// The queued proposal, as the MCP server writes it.
+	// The queued proposal, as the MCP server writes it: the fact plus
+	// the fact's value at proposal time (8080, set above).
+	proposal := propagate.FactProposal{
+		Fact:      facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"},
+		BaseValue: "8080",
+	}
 	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
 		t.Fatalf("mkdir pending-facts: %v", err)
 	}
-	proposal := facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"}
 	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
 		t.Fatalf("WriteJSON proposal: %v", err)
 	}
@@ -288,7 +292,10 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 	}
 
 	// The queued proposal, as the MCP server writes it.
-	proposal := facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"}
+	proposal := propagate.FactProposal{
+		Fact:      facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"},
+		BaseValue: "8080",
+	}
 	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
 		t.Fatalf("mkdir pending-facts: %v", err)
 	}
@@ -375,6 +382,76 @@ func TestCheckExitCode(t *testing.T) {
 	}
 	if strings.TrimSpace(out.String()) != "" {
 		t.Fatalf("check (in sync) printed %q, want nothing", out.String())
+	}
+}
+
+// TestCheckRedactsSecretDrift: the drift line of check is agent-
+// facing: a copy whose value matches a secret pattern is reported as
+// [hidden], never as raw secret text.
+func TestCheckRedactsSecretDrift(t *testing.T) {
+	_, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
+		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
+	}
+	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
+		`(?P<v>.+)`}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("use add exited %d: %s", rc, errOut.String())
+	}
+	// The file now carries a secret line; the copy's value is the
+	// whole line, so the drift value itself matches a secret rule.
+	secret := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	if err := os.WriteFile(filepath.Join(repoPath, "notes.txt"), []byte(secret+"\n"), 0o644); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"check"}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("check (drift) exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Errorf("check output carries the secret drift value:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "[hidden]") {
+		t.Errorf("check output = %q, want the secret drift value redacted to [hidden]", out.String())
+	}
+}
+
+// TestPendingShowsRedactedProposalEvidence: a queued fact proposal
+// whose evidence matches a secret pattern (the proposal JSON is
+// editable by hand) is listed with [hidden] evidence in both
+// pending and show.
+func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	secret := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	proposal := propagate.FactProposal{
+		Fact: facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred",
+			Evidence: "saw " + secret + " in session"},
+	}
+	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
+		t.Fatalf("mkdir pending-facts: %v", err)
+	}
+	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
+		t.Fatalf("write proposal: %v", err)
+	}
+	if rc := cli.Run([]string{"pending"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("pending exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Errorf("pending output carries the secret evidence:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "[hidden]") {
+		t.Errorf("pending output = %q, want the secret evidence redacted to [hidden]", out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"show", "fact-app.port"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show fact-app.port exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Errorf("show output carries the secret evidence:\n%s", out.String())
 	}
 }
 
@@ -543,7 +620,9 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 
 // TestShowHidesSecrets: a queued rule change whose rendered section
 // contains a secret-matching line is shown with that line replaced by
-// the hidden placeholder.
+// the hidden placeholder. Plan now refuses to plan a secret body, so
+// the pending change is written directly: it stands for a hand-edited
+// queue entry, which show must still redact.
 func TestShowHidesSecrets(t *testing.T) {
 	setTestIdentity(t)
 	now := time.Now()
@@ -553,27 +632,23 @@ func TestShowHidesSecrets(t *testing.T) {
 	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("init exited %d: %s", rc, errOut.String())
 	}
-	// Built at runtime so the source line itself matches no rule.
-	mustWrite(t, filepath.Join(home, "rules", "a.md"), "token = abcdef"+"123456\nplain rule\n")
 	target := filepath.Join(t.TempDir(), "CLAUDE.md")
 	mustWrite(t, target, "# Agent\n")
-	cfg, err := store.LoadConfig(home)
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
-	}
-	cfg.GlobalRuleFiles = []string{target}
-	if err := store.WriteJSON(filepath.Join(home, "config.json"), cfg); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
 
-	// The global file is live_config: the hard floor queues it.
-	if rc := cli.Run([]string{"rules", "render"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("rules render exited %d: %s", rc, errOut.String())
+	// Built at runtime so the source line itself matches no rule.
+	id := "deadbeefcafe"
+	c := propagate.Change{
+		ID:     id,
+		File:   target,
+		Edits:  []propagate.Edit{{Old: "# Agent\n", New: "# Agent\n\ntoken = abcdef" + "123456\nplain rule\n"}},
+		Labels: ledger.Labels{Kind: "rule", Origin: "stated", Target: "live_config", Shape: "new", RepoRole: "global"},
 	}
-	if !strings.Contains(out.String(), "queued:") {
-		t.Fatalf("rules render printed no queued line: %q", out.String())
+	if err := os.MkdirAll(filepath.Join(home, "pending"), 0o755); err != nil {
+		t.Fatalf("mkdir pending: %v", err)
 	}
-	id := queuedID(t, out.String())
+	if err := store.WriteJSON(filepath.Join(home, "pending", id+".json"), c); err != nil {
+		t.Fatalf("write pending: %v", err)
+	}
 
 	out.Reset()
 	errOut.Reset()
@@ -614,5 +689,146 @@ func TestUsageExitCodes(t *testing.T) {
 		if rc != 2 {
 			t.Errorf("Run(%q) exited %d, want 2 (stderr: %s)", args, rc, errOut.String())
 		}
+	}
+}
+
+// withStdin points os.Stdin at content for the duration of the test,
+// so a command that reads the pre-push stdin can be driven.
+func withStdin(t *testing.T, content string) {
+	t.Helper()
+	tmp := filepath.Join(t.TempDir(), "stdin")
+	mustWrite(t, tmp, content)
+	f, err := os.Open(tmp)
+	if err != nil {
+		t.Fatalf("open stdin file: %v", err)
+	}
+	t.Cleanup(func() { f.Close() })
+	old := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() { os.Stdin = old })
+}
+
+// TestGuardPushScansPushedCommits: guard --push reads git's pre-push
+// lines, skips ref deletions, and scans the commits being pushed —
+// so a secret removed only in the worktree still blocks the push, and
+// the finding names the commit, not the worktree file.
+func TestGuardPushScansPushedCommits(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	secret := "token: abcdef" + "123456"
+	newRepo(t, repo, map[string]string{"notes.txt": "the port is " + secret + "\n"})
+	// Remove the secret in the worktree only: HEAD still carries it,
+	// which is exactly what a push would transfer.
+	mustWrite(t, filepath.Join(repo, "notes.txt"), "the port is 8080\n")
+	sha := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	zero := strings.Repeat("0", 40)
+	withStdin(t,
+		"refs/heads/main "+sha+" refs/heads/main "+zero+"\n"+
+			"refs/heads/old "+zero+" refs/heads/old "+sha+"\n") // deletion: skipped
+
+	out.Reset()
+	errOut.Reset()
+	rc := cli.Run([]string{"guard", "--push", repo}, &out, &errOut, now)
+	if rc != 1 {
+		t.Fatalf("guard --push exited %d, want 1 (findings): %s%s", rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if strings.Contains(s, secret) {
+		t.Fatalf("guard --push printed the secret text: %s", s)
+	}
+	if !strings.Contains(s, sha[:7]+":notes.txt") {
+		t.Fatalf("guard --push did not name the pushed commit's file: %s", s)
+	}
+	if !strings.Contains(s, "pem_private_key") && !strings.Contains(s, "assignment") {
+		t.Fatalf("guard --push named no secret rule: %s", s)
+	}
+
+	// A repo whose pushed history is clean gets no findings.
+	clean := filepath.Join(t.TempDir(), "clean")
+	newRepo(t, clean, map[string]string{"notes.txt": "the port is 8080\n"})
+	cleanSHA := strings.Fields(runGitOut(t, clean, "rev-parse", "HEAD"))[0]
+	withStdin(t, "refs/heads/main "+cleanSHA+" refs/heads/main "+zero+"\n")
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", "--push", clean}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("guard --push on a clean range exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "no findings") {
+		t.Fatalf("clean guard --push = %q, want no findings", out.String())
+	}
+}
+
+// runGitOut runs git in dir and returns its trimmed output, failing
+// the test on a non-zero exit.
+func runGitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestGuardSkipsOwnRepoName: guarding a repo must not flag every
+// mention of the repo's own base name, no matter where the name comes
+// from (a private term, a repo base name, a fact value); the same term
+// still flags a different repo.
+func TestGuardSkipsOwnRepoName(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	own := filepath.Join(root, "blueorchid")
+	newRepo(t, own, map[string]string{"notes.txt": "blueorchid ships tomorrow\n"})
+	other := filepath.Join(root, "other")
+	newRepo(t, other, map[string]string{"notes.txt": "about blueorchid\n"})
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	cfg.PrivateTerms = []string{"blueorchid"}
+	if err := store.WriteJSON(filepath.Join(home, "config.json"), cfg); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+
+	// Guarding blueorchid: the term "blueorchid" (private term AND
+	// repo base name) matches the repo's own name, so it is skipped.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", own}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("guard on its own repo exited %d, want 0: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "no findings") {
+		t.Fatalf("guard on its own repo = %q, want no findings", out.String())
+	}
+
+	// Guarding the other repo: the same term is a foreign name there
+	// and is reported.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", other}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("guard on the other repo exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "blueorchid") {
+		t.Fatalf("guard on the other repo did not flag the term: %s", out.String())
 	}
 }

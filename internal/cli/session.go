@@ -96,7 +96,7 @@ func SessionStart(home string, stdout io.Writer, now time.Time) error {
 			lines = append(lines, pendingLine(p))
 		}
 		for _, f := range fps {
-			lines = append(lines, factProposalLine(f))
+			lines = append(lines, factProposalLine(f.Fact))
 		}
 	}
 	// Drift errors (lost patterns) do not change the count a session

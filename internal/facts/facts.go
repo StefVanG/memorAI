@@ -149,8 +149,18 @@ func SetHeld(home string, f Fact, now time.Time) (old Fact, err error) {
 	if !origins[f.Origin] {
 		return old, fmt.Errorf("memorai: invalid origin %q for fact %s", f.Origin, f.ID)
 	}
-	if secrets.Contains(f.Value) {
-		return old, fmt.Errorf("memorai: value for fact %s matches a secret pattern", f.ID)
+	// Every string field is checked, not only the value: the fact
+	// JSON is agent-facing storage, and a hand-crafted kind, owner
+	// or evidence could carry a credential past the Set boundary.
+	for field, s := range map[string]string{
+		"value":    f.Value,
+		"kind":     f.Kind,
+		"owner":    f.Owner,
+		"evidence": f.Evidence,
+	} {
+		if secrets.Contains(s) {
+			return old, fmt.Errorf("memorai: %s for fact %s matches a secret pattern", field, f.ID)
+		}
 	}
 
 	path := filepath.Join(home, "facts", f.ID+".json")

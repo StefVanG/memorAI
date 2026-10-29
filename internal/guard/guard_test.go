@@ -136,3 +136,120 @@ func TestGuardSkipsBinaryFiles(t *testing.T) {
 	}
 	findDiff(t, got, want)
 }
+
+// shortSHA is the spelling CheckRange uses in finding files: the first
+// 7 chars of the full hash (git's minimum abbreviation length).
+func shortSHA(sha string) string { return sha[:7] }
+
+// mustGit runs git in dir and returns the combined output, failing the
+// test on a non-zero exit.
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+	}
+	return string(out)
+}
+
+// TestCheckRangeFindsWorktreeRemovedSecret: a secret that is committed
+// and then removed only in the worktree is still in the pushed head —
+// CheckRange over the head (the range a push would add) must find it,
+// while the worktree-based Check sees clean tracked content.
+func TestCheckRangeFindsWorktreeRemovedSecret(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"),
+		[]byte("the BlueOrchid plan\n"+pemLine()+"\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "initial")
+	// Remove the secret in the worktree only: HEAD still carries it.
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"),
+		[]byte("clean notes\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got, err := guard.Check(repo, []string{"BlueOrchid"}); err != nil || len(got) != 0 {
+		t.Fatalf("worktree Check = %d findings, err %v; want 0 (the worktree is clean)", len(got), err)
+	}
+	sha := strings.Fields(mustGit(t, repo, "rev-parse", "HEAD"))[0]
+	got, err := guard.CheckRange(repo, []string{sha, "--not", "--remotes"}, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.CheckRange: %v", err)
+	}
+	want := []guard.Finding{
+		{File: shortSHA(sha) + ":notes.txt", Line: 1, Kind: "term", Text: "BlueOrchid"},
+		{File: shortSHA(sha) + ":notes.txt", Line: 2, Kind: "secret", Text: "pem_private_key"},
+	}
+	findDiff(t, got, want)
+}
+
+// TestCheckRangeFindsCommitMessageSecret checks material in a commit
+// message: the message is pushed with the commit, so the range scan
+// covers it, with File "<short-sha>:message".
+func TestCheckRangeFindsCommitMessageSecret(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("clean\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "initial")
+	// A clean file, a message carrying the secret.
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"), []byte("cleaner\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "commit", "-am", "the BlueOrchid plan "+pemLine())
+	sha := strings.Fields(mustGit(t, repo, "rev-parse", "HEAD"))[0]
+	got, err := guard.CheckRange(repo, []string{sha, "--not", "--remotes"}, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.CheckRange: %v", err)
+	}
+	want := []guard.Finding{
+		{File: shortSHA(sha) + ":message", Line: 1, Kind: "secret", Text: "pem_private_key"},
+		{File: shortSHA(sha) + ":message", Line: 1, Kind: "term", Text: "BlueOrchid"},
+	}
+	findDiff(t, got, want)
+}
+
+// TestCheckRangeExcludesAncestorCommits: a commit already on a remote
+// is not in the pushed range — with the ancestor excluded, a clean
+// range yields no findings, while the full range would carry the term.
+func TestCheckRangeExcludesAncestorCommits(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"),
+		[]byte("the BlueOrchid plan\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "first")
+	first := strings.Fields(mustGit(t, repo, "rev-parse", "HEAD"))[0]
+	// A second, clean commit on top.
+	if err := os.WriteFile(filepath.Join(repo, "notes.txt"),
+		[]byte("cleaner notes\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	runGit(t, repo, "commit", "-am", "second")
+	sha := strings.Fields(mustGit(t, repo, "rev-parse", "HEAD"))[0]
+	// The full range carries the term...
+	full, err := guard.CheckRange(repo, []string{sha}, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.CheckRange (full): %v", err)
+	}
+	if len(full) != 1 || full[0].File != shortSHA(first)+":notes.txt" {
+		t.Fatalf("full range = %+v, want the term in the first commit's file", full)
+	}
+	// ...and the range beyond the already-pushed first commit does not.
+	got, err := guard.CheckRange(repo, []string{sha, "--not", first}, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.CheckRange: %v", err)
+	}
+	findDiff(t, got, nil)
+}

@@ -41,7 +41,7 @@ var roles = map[string]bool{
 // Scan walks roots and returns one Repo for every directory that
 // contains a .git (a repository), plus an error for every repository
 // that has no commits yet. The walk never follows directory symlinks:
-// a folder like references/omlx_app -> ~/.omlx stays outside, which
+// a folder like references/config -> ~/.app stays outside, which
 // later tasks rely on for the live_config hard floor.
 func Scan(roots []string) ([]Repo, []error) {
 	var repos []Repo

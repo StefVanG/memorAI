@@ -386,12 +386,12 @@ func TestInferredProposalCannotBeReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read proposal: %v", err)
 	}
-	var f facts.Fact
-	if err := json.Unmarshal(data, &f); err != nil {
+	var p propagate.FactProposal
+	if err := json.Unmarshal(data, &p); err != nil {
 		t.Fatalf("parse proposal: %v", err)
 	}
-	if f.Value != "9090" || f.Evidence != "first guess" {
-		t.Fatalf("proposal = %q / %q, want the first proposal (9090 / first guess)", f.Value, f.Evidence)
+	if p.Fact.Value != "9090" || p.Fact.Evidence != "first guess" {
+		t.Fatalf("proposal = %q / %q, want the first proposal (9090 / first guess)", p.Fact.Value, p.Fact.Evidence)
 	}
 }
 
@@ -416,6 +416,116 @@ func TestPendingListsFactProposals(t *testing.T) {
 	}
 	if !strings.Contains(text, "memorai approve") {
 		t.Fatalf("pending did not carry the human-approval reminder: %q", text)
+	}
+}
+
+// TestProposeRefusesSecretFields: a secret in any field of the
+// proposal (not just the value) is refused for both origins, and
+// nothing is queued or stored.
+func TestProposeRefusesSecretFields(t *testing.T) {
+	home, _ := newEnv(t)
+	cs, ctx := connect(t, home)
+	secret := "sk-" + strings.Repeat("a", 24)
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"secret value", map[string]any{"id": "app.port", "value": secret, "kind": "service", "origin": "inferred"}},
+		{"secret evidence", map[string]any{"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": secret}},
+		{"secret kind", map[string]any{"id": "app.port", "value": "9090", "kind": secret, "origin": "inferred"}},
+		{"secret kind (stated)", map[string]any{"id": "app.port", "value": "9090", "kind": secret, "origin": "stated"}},
+		{"secret evidence (stated)", map[string]any{"id": "app.port", "value": "9090", "kind": "service", "origin": "stated", "evidence": secret}},
+	}
+	for _, tc := range cases {
+		if _, isErr := callTool(t, ctx, cs, "memorai_fact_propose", tc.args); !isErr {
+			t.Errorf("propose accepted a proposal with a secret %s, want an error", tc.name)
+		}
+	}
+	if f, err := facts.Get(home, "app.port"); err != nil || f.Value != "8080" {
+		t.Errorf("the stored fact changed (value %q, err %v), want it untouched at 8080", f.Value, err)
+	}
+	data, err := os.ReadFile(filepath.Join(home, "pending-facts", "app.port.json"))
+	if err == nil {
+		t.Errorf("a proposal was queued despite the refusals: %q", data)
+	}
+}
+
+// TestPendingRedactsSecretEvidence: a queued proposal whose evidence
+// matches a secret pattern (the proposal JSON is editable by hand) is
+// listed with [hidden] evidence, never with the raw text.
+func TestPendingRedactsSecretEvidence(t *testing.T) {
+	home, _ := newEnv(t)
+	cs, ctx := connect(t, home)
+
+	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
+		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": "clean guess",
+	}); isErr {
+		t.Fatalf("propose (inferred) failed: %s", text)
+	}
+	// A hand edit puts a secret into the queued evidence.
+	secret := "sk-" + strings.Repeat("a", 24)
+	var p propagate.FactProposal
+	data, err := os.ReadFile(filepath.Join(home, "pending-facts", "app.port.json"))
+	if err != nil {
+		t.Fatalf("read proposal: %v", err)
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		t.Fatalf("parse proposal: %v", err)
+	}
+	p.Fact.Evidence = "saw " + secret + " in session"
+	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), p); err != nil {
+		t.Fatalf("write proposal: %v", err)
+	}
+	text, isErr := callTool(t, ctx, cs, "memorai_pending", nil)
+	if isErr {
+		t.Fatalf("pending failed: %s", text)
+	}
+	if strings.Contains(text, secret) {
+		t.Errorf("pending output carries the secret evidence:\n%s", text)
+	}
+	if !strings.Contains(text, "[hidden]") {
+		t.Errorf("pending output = %q, want the secret evidence redacted to [hidden]", text)
+	}
+}
+
+// TestApproveFactRefusesStaleProposal: a proposal records the fact's
+// value at proposal time; when the fact changed since, the human
+// approval is refused with the stale message, and both the current
+// fact and the proposal are left for a fresh decision.
+func TestApproveFactRefusesStaleProposal(t *testing.T) {
+	home, _ := newEnv(t) // fact app.port = 8080
+	cs, ctx := connect(t, home)
+	now := time.Now()
+
+	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
+		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": "first guess",
+	}); isErr {
+		t.Fatalf("propose (inferred) failed: %s", text)
+	}
+	// The fact changes after the proposal.
+	f, err := facts.Get(home, "app.port")
+	if err != nil {
+		t.Fatalf("facts.Get: %v", err)
+	}
+	f.Value = "8081"
+	if _, err := facts.Set(home, f, now); err != nil {
+		t.Fatalf("facts.Set: %v", err)
+	}
+	// Approving the stale proposal must be refused.
+	if _, _, err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
+		t.Fatal("ApproveFact accepted a proposal whose base value is stale, want a refusal")
+	} else if want := "stale: fact-app.port changed from 8080 to 8081 since the proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("ApproveFact error = %q, want it to carry %q", err, want)
+	}
+	// The current fact is untouched...
+	f, err = facts.Get(home, "app.port")
+	if err != nil || f.Value != "8081" {
+		t.Fatalf("fact = %q, err %v; want it still 8081", f.Value, err)
+	}
+	// ...and the stale proposal still waits for a human decision.
+	if _, err := propagate.GetFactProposal(home, "app.port"); err != nil {
+		t.Fatalf("the stale proposal was removed: %v", err)
 	}
 }
 

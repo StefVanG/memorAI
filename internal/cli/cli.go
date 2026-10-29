@@ -9,6 +9,7 @@
 package cli
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
 	"io"
@@ -173,8 +174,11 @@ func pendingLine(p propagate.Change) string {
 
 // factProposalLine is the one-line summary of a queued fact proposal:
 // the approval ID, the fact, its value and why it waits for a human.
+// The value and the evidence go through secrets.Redact: the line is
+// shown to agents (pending, show, session-start) and the proposal JSON
+// is editable by hand.
 func factProposalLine(f facts.Fact) string {
-	return fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)", f.ID, f.ID, secrets.Redact(f.Value), f.Evidence)
+	return fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)", f.ID, f.ID, secrets.Redact(f.Value), secrets.Redact(f.Evidence))
 }
 
 // usage prints the command reference.
@@ -330,7 +334,7 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if old.Value == "" {
 		fmt.Fprintf(stdout, "set: %s = %s\n", pos[0], pos[1])
 	} else {
-		fmt.Fprintf(stdout, "changed: %s %s -> %s\n", pos[0], old.Value, pos[1])
+		fmt.Fprintf(stdout, "changed: %s %s -> %s\n", pos[0], secrets.Redact(old.Value), pos[1])
 	}
 	cs, perr := propagate.Plan(home, pos[0])
 	if perr != nil {
@@ -360,18 +364,18 @@ func runFactGet(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "id: %s\n", f.ID)
-	fmt.Fprintf(stdout, "kind: %s\n", f.Kind)
-	fmt.Fprintf(stdout, "value: %s\n", f.Value)
+	fmt.Fprintf(stdout, "kind: %s\n", secrets.Redact(f.Kind))
+	fmt.Fprintf(stdout, "value: %s\n", secrets.Redact(f.Value))
 	fmt.Fprintf(stdout, "origin: %s\n", f.Origin)
 	fmt.Fprintf(stdout, "valid_from: %s\n", f.ValidFrom)
 	if f.Evidence != "" {
-		fmt.Fprintf(stdout, "evidence: %s\n", f.Evidence)
+		fmt.Fprintf(stdout, "evidence: %s\n", secrets.Redact(f.Evidence))
 	}
 	for _, u := range f.WhereUsed {
 		fmt.Fprintf(stdout, "use: %s %s %s\n", u.Repo, u.Path, u.Pattern)
 	}
 	for _, p := range f.History {
-		fmt.Fprintf(stdout, "past: %s (%s .. %s)\n", p.Value, p.ValidFrom, p.ValidTo)
+		fmt.Fprintf(stdout, "past: %s (%s .. %s)\n", secrets.Redact(p.Value), p.ValidFrom, p.ValidTo)
 	}
 	return 0
 }
@@ -387,7 +391,7 @@ func runFactList(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	for _, f := range all {
-		fmt.Fprintf(stdout, "%s %s %s %s\n", f.ID, f.Kind, f.Origin, f.Value)
+		fmt.Fprintf(stdout, "%s %s %s %s\n", f.ID, secrets.Redact(f.Kind), f.Origin, secrets.Redact(f.Value))
 	}
 	return 0
 }
@@ -493,7 +497,7 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 			base = filepath.Base(re.Path)
 		}
 		fmt.Fprintf(stdout, "drift: %s has %q in %s/%s:%d (want %q)\n",
-			f.ID, c.Value, base, c.Use.Path, c.Line, f.Value)
+			f.ID, secrets.Redact(c.Value), base, c.Use.Path, c.Line, secrets.Redact(f.Value))
 	}
 	for _, e := range errs {
 		fmt.Fprintf(stdout, "%s\n", strings.TrimPrefix(e.Error(), "memorai: "))
@@ -527,7 +531,7 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	for _, f := range fps {
-		fmt.Fprintln(stdout, factProposalLine(f))
+		fmt.Fprintln(stdout, factProposalLine(f.Fact))
 	}
 	return 0
 }
@@ -560,7 +564,7 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail(err, stderr)
 		}
-		fmt.Fprintln(stdout, factProposalLine(f))
+		fmt.Fprintln(stdout, factProposalLine(f.Fact))
 		return 0
 	}
 	c, err := pendingByID(store.Home(), pos[0])
@@ -864,11 +868,23 @@ func runMCP(rest []string, stdout, stderr io.Writer) int {
 // terms are the configured private_terms, every fact value and every
 // tracked repo's base name: the strings that identify this
 // installation. Terms under 4 chars are skipped by the scan itself.
+// The guarded repo's own base name is skipped as a term (case-
+// insensitive): guarding a repo must not flag every mention of its
+// own name, however that name got into the term list.
+//
+// With --push the scan covers what the push transfers instead of the
+// worktree: stdin carries git's pre-push lines
+// ("<local ref> <local sha> <remote ref> <remote sha>" per ref
+// update), deletions (local sha all zeros) are skipped, and every
+// other line scans "<local sha> --not --remotes" — exactly the
+// commits and messages the push would add, so a secret removed only
+// in the worktree still blocks the push.
 func runGuard(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("guard", stderr)
+	push := fs.Bool("push", false, "scan the commits being pushed (reads the pre-push stdin)")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai guard <repo>")
+		return usageErr(stderr, "usage: memorai guard [--push] <repo>")
 	}
 	home := store.Home()
 	cfg, err := store.LoadConfig(home)
@@ -890,6 +906,19 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 	for _, r := range rs {
 		terms = append(terms, filepath.Base(r.Path))
 	}
+	own := strings.ToLower(filepath.Base(pos[0]))
+	if own != "" && own != "." {
+		kept := terms[:0]
+		for _, term := range terms {
+			if strings.ToLower(term) != own {
+				kept = append(kept, term)
+			}
+		}
+		terms = kept
+	}
+	if *push {
+		return runGuardPush(pos[0], terms, os.Stdin, stdout, stderr)
+	}
 	findings, err := guard.Check(pos[0], terms)
 	if err != nil {
 		return fail(err, stderr)
@@ -898,6 +927,50 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s:%d: %s\n", f.File, f.Line, f.Text)
 	}
 	if len(findings) > 0 {
+		return 1
+	}
+	fmt.Fprintln(stdout, "guard: no findings")
+	return 0
+}
+
+// zeroSHA is the all-zero object ID git uses for the absent end of a
+// ref update: a pre-push line with it as the local sha is a ref
+// deletion, which pushes no new content.
+const zeroSHA = "0000000000000000000000000000000000000000"
+
+// runGuardPush is the --push mode of guard: it reads the pre-push
+// stdin from stdin and scans, per line, the commits the push would
+// add. A malformed line is an error (the push is refused), never
+// skipped: a guard that cannot verify a line must not allow it.
+func runGuardPush(repo string, terms []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	var all []guard.Finding
+	scanner := bufio.NewScanner(stdin)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			return fail(fmt.Errorf("guard --push: malformed pre-push line %q", line), stderr)
+		}
+		localSHA := fields[1]
+		if localSHA == zeroSHA {
+			continue // ref deletion: nothing to push
+		}
+		findings, err := guard.CheckRange(repo, []string{localSHA, "--not", "--remotes"}, terms)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		all = append(all, findings...)
+	}
+	if err := scanner.Err(); err != nil {
+		return fail(err, stderr)
+	}
+	for _, f := range all {
+		fmt.Fprintf(stdout, "%s:%d: %s\n", f.File, f.Line, f.Text)
+	}
+	if len(all) > 0 {
 		return 1
 	}
 	fmt.Fprintln(stdout, "guard: no findings")

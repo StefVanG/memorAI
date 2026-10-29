@@ -304,6 +304,39 @@ func TestPlanResolvesGlobalRulePaths(t *testing.T) {
 	}
 }
 
+// TestPlanRefusesSecretBody: a rule file whose rendered body matches a
+// secret pattern is refused: Plan returns an error and plans nothing,
+// so no change can carry the material into a rule file.
+func TestPlanRefusesSecretBody(t *testing.T) {
+	setTestIdentity(t)
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	secret := "token = abcdef" + "123456"
+	mustWrite(t, filepath.Join(home, "rules", "bad.md"), "- A rule.\n"+secret+"\n")
+
+	marked := filepath.Join(t.TempDir(), "CLAUDE.md")
+	mustWrite(t, marked, "# Global\n\n"+beginMarker+"\n- Old body\n"+endMarker+"\n")
+	writeConfig(t, home, store.Config{
+		GraduationThreshold: 10,
+		QuietMinutes:        10,
+		GlobalRuleFiles:     []string{marked},
+		RepoRuleFiles:       []string{},
+	})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cs, err := Plan(home, cfg)
+	if err == nil {
+		t.Fatalf("Plan succeeded for a rules body that matches a secret pattern; want a refusal")
+	}
+	if len(cs) != 0 {
+		t.Errorf("Plan returned %d changes for a secret body, want none:\n%v", len(cs), cs)
+	}
+}
+
 func TestPlanEmptyBody(t *testing.T) {
 	setTestIdentity(t)
 	home := t.TempDir()

@@ -23,6 +23,7 @@ import (
 	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -128,11 +129,22 @@ func Upsert(content, body string) (string, error) {
 // markers produces no change and its error is joined into the
 // returned error. A GlobalRuleFiles entry must be absolute or start
 // with ~/ (expanded to the user's home directory); any other relative
-// path is an error and is never resolved against the data home.
+// path is an error and is never resolved against the data home. A
+// rendered body that matches a secret pattern is refused with an error
+// and nothing is planned: a rule file is the one place memorAI writes
+// user content verbatim into agent instructions, and a secret there
+// must not be propagated.
 func Plan(home string, cfg store.Config) ([]propagate.Change, error) {
 	rs, err := repos.Load(home)
 	if err != nil {
 		return nil, err
+	}
+	globalBody, err := Body(home, "")
+	if err != nil {
+		return nil, err
+	}
+	if secrets.Contains(globalBody) {
+		return nil, fmt.Errorf("memorai: the rules contain a secret pattern; remove it before planning")
 	}
 	now := time.Now().UTC()
 	out := []propagate.Change{}
@@ -168,12 +180,7 @@ func Plan(home string, cfg store.Config) ([]propagate.Change, error) {
 			errs = append(errs, rerr)
 			continue
 		}
-		body, berr := Body(home, "")
-		if berr != nil {
-			errs = append(errs, berr)
-			continue
-		}
-		add("global", "", path, current, body, "live_config", "global")
+		add("global", "", path, current, globalBody, "live_config", "global")
 	}
 
 	ids := make([]string, 0, len(rs))
@@ -192,6 +199,9 @@ func Plan(home string, cfg store.Config) ([]propagate.Change, error) {
 		if berr != nil {
 			errs = append(errs, berr)
 			continue
+		}
+		if secrets.Contains(body) {
+			return nil, fmt.Errorf("memorai: the rules for role %q contain a secret pattern; remove it before planning", re.Role)
 		}
 		for _, relPath := range cfg.RepoRuleFiles {
 			full := filepath.Join(re.Path, relPath)
