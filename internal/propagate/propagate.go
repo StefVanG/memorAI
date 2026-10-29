@@ -528,6 +528,65 @@ func Approve(home, id string, now time.Time) error {
 	return store.Commit(home, fmt.Sprintf("propagate: approve %s", id))
 }
 
+// factProposalID matches a queued fact proposal ID: "fact-" plus a
+// valid fact ID.
+var factProposalIDRe = regexp.MustCompile(`^fact-[a-z0-9][a-z0-9._-]*$`)
+
+// factProposalPath is where the MCP server queues a proposed fact:
+// pending-facts/<id>.json in the data home. The proposals live in a
+// separate directory, not in pending/: Pending reads every
+// pending/*.json as a queued change, and a fact JSON there would show
+// up as a corrupt change in the human's queue.
+func factProposalPath(home, id string) string {
+	return filepath.Join(home, "pending-facts", id+".json")
+}
+
+// ApproveFact applies the queued fact proposal fact-<id>, as the human
+// decided: it stores the proposed fact with origin inferred (the value
+// is inferred regardless of who approved it), then plans and applies
+// the copies. The trust ledger and its hard floors still decide each
+// copy, so an inferred fact's copies always land in the pending queue
+// for a per-change human approval. On success the proposal file is
+// removed; when the plan or the apply fails it is kept, so the
+// approval can be retried. Unlike Approve it takes no lock around
+// facts.Set, which locks itself: flock is per open file, so taking the
+// lock a second time from the same process would deadlock.
+func ApproveFact(home, id string, now time.Time) (applied, queued []Change, err error) {
+	if !factProposalIDRe.MatchString(id) {
+		return nil, nil, fmt.Errorf("memorai: invalid fact proposal id %q", id)
+	}
+	factID := strings.TrimPrefix(id, "fact-")
+	data, err := os.ReadFile(factProposalPath(home, factID))
+	if err != nil {
+		return nil, nil, fmt.Errorf("memorai: no pending fact proposal %s: %w", id, err)
+	}
+	var f facts.Fact
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, nil, fmt.Errorf("memorai: parse pending fact proposal %s: %w", id, err)
+	}
+	f.Origin = "inferred"
+	if _, err := facts.Set(home, f, now); err != nil {
+		return nil, nil, err
+	}
+	cs, perr := Plan(home, factID)
+	applied, queued, aerr := Apply(home, cs, now)
+	if perr != nil || aerr != nil {
+		return applied, queued, errors.Join(perr, aerr)
+	}
+	unlock, lerr := store.Lock(home)
+	if lerr != nil {
+		return applied, queued, lerr
+	}
+	defer unlock()
+	if err := os.Remove(factProposalPath(home, factID)); err != nil && !os.IsNotExist(err) {
+		return applied, queued, err
+	}
+	if err := store.Commit(home, "propagate: approve "+id); err != nil {
+		return applied, queued, err
+	}
+	return applied, queued, nil
+}
+
 // Reject records a rejected/human outcome for the queued change id and
 // removes the pending file. Nothing in a target repo is touched.
 func Reject(home, id string) error {

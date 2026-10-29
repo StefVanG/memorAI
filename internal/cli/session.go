@@ -36,13 +36,19 @@ const firstRunLookback = 24 * time.Hour
 // runSessionStart is the session hook. Extra args are ignored: a hook
 // that is ever invoked wrong must still report, not fail.
 func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
-	if err := sessionStart(store.Home(), stdout, now); err != nil {
+	if err := SessionStart(store.Home(), stdout, now); err != nil {
 		fmt.Fprintf(stdout, "memorai: %v\n", err)
 	}
 	return 0
 }
 
-func sessionStart(home string, stdout io.Writer, now time.Time) error {
+// SessionStart is the session hook report for the data home home: it
+// records reverts, then prints the auto commits since the last run,
+// the pending queue and the drift count, at most maxSessionStartLines
+// lines. It is exported so the MCP server's session-start tool reports
+// exactly the same text (this package cannot be imported from
+// mcpserver through the CLI, so the builder is the shared surface).
+func SessionStart(home string, stdout io.Writer, now time.Time) error {
 	// An uninitialized (or unreadable) home is an error line, not a
 	// failing session.
 	if _, err := store.LoadConfig(home); err != nil {

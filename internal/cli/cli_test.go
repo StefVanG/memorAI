@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/cli"
+	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
@@ -201,6 +202,70 @@ func TestFactSetQueuesAndApprove(t *testing.T) {
 	errOut.Reset()
 	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc == 0 {
 		t.Fatal("second approve succeeded; the change was already applied")
+	}
+}
+
+// TestApproveFactProposal is the human side of an MCP inferred
+// proposal: the server queues it in pending-facts/<id>.json, and
+// `memorai approve fact-<id>` stores the fact with origin inferred
+// and queues every copy (inferred never auto-applies).
+func TestApproveFactProposal(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
+		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
+	}
+	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
+		`port is (?P<v>\d+)`}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("use add exited %d: %s", rc, errOut.String())
+	}
+
+	// The queued proposal, as the MCP server writes it.
+	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
+		t.Fatalf("mkdir pending-facts: %v", err)
+	}
+	proposal := facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"}
+	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
+		t.Fatalf("WriteJSON proposal: %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"approve", "fact-app.port"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve fact-app.port exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "approved: fact-app.port") {
+		t.Fatalf("approve output %q does not confirm the approval", s)
+	}
+	if !strings.Contains(s, "queued:") {
+		t.Fatalf("approve output %q: the inferred copy must be queued, not auto-applied", s)
+	}
+	f, err := facts.Get(home, "app.port")
+	if err != nil {
+		t.Fatalf("facts.Get: %v", err)
+	}
+	if f.Value != "9090" || f.Origin != "inferred" {
+		t.Fatalf("fact = value %q origin %q, want 9090 and inferred", f.Value, f.Origin)
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
+	if err != nil {
+		t.Fatalf("read notes.txt: %v", err)
+	}
+	if string(data) != "the port is 8080\n" {
+		t.Fatalf("notes.txt = %q, want it unchanged until the copy is approved", string(data))
+	}
+	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
+		t.Fatalf("the approved proposal was not removed (stat err = %v)", err)
+	}
+
+	// Approving again must fail: the proposal is consumed.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"approve", "fact-app.port"}, &out, &errOut, now); rc == 0 {
+		t.Fatal("second approve fact-app.port succeeded; the proposal was already consumed")
 	}
 }
 

@@ -68,6 +68,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runSummary(rest, stdout, stderr, now)
 	case "session-start":
 		return runSessionStart(rest, stdout, now)
+	case "mcp":
+		return runMCP(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -187,6 +189,7 @@ Usage:
   memorai sync
   memorai summary [--since 24h]
   memorai session-start
+  memorai mcp
 `)
 }
 
@@ -636,7 +639,25 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if err != nil || len(pos) != 1 {
 		return usageErr(stderr, "usage: memorai approve <id>")
 	}
-	if err := propagate.Approve(store.Home(), pos[0], now); err != nil {
+	home := store.Home()
+	if strings.HasPrefix(pos[0], "fact-") {
+		// A queued fact proposal from the MCP server: the user
+		// approves the value itself, and the copies are handled by
+		// the plan (the ledger and its hard floors decide each one).
+		applied, queued, err := propagate.ApproveFact(home, pos[0], now)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintf(stdout, "approved: %s\n", pos[0])
+		for _, c := range applied {
+			fmt.Fprintf(stdout, "applied: %s %s\n", c.ID, targetLabel(c))
+		}
+		for _, c := range queued {
+			fmt.Fprintf(stdout, "queued: %s %s (%s)\n", c.ID, targetLabel(c), c.Why)
+		}
+		return 0
+	}
+	if err := propagate.Approve(home, pos[0], now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "approved: %s\n", pos[0])
@@ -761,6 +782,33 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 			}
 			fmt.Fprintf(stdout, "  %s %s %s\n", o.ChangeID, commit, o.At.Format("2006-01-02 15:04"))
 		}
+	}
+	return 0
+}
+
+// RunMCP runs the MCP server on stdin/stdout for the data home home.
+// It is set by the main command: this package cannot import
+// internal/mcpserver directly (the import would cycle — mcpserver
+// calls SessionStart for its session-start tool). While nil the
+// command reports the server as unavailable.
+var RunMCP func(home string) error
+
+// --- mcp ---
+
+// runMCP runs the MCP server on stdin/stdout: the agent host starts
+// the process, speaks MCP on the standard streams and reads nothing
+// else from them.
+func runMCP(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("mcp", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai mcp")
+	}
+	if RunMCP == nil {
+		return fail(fmt.Errorf("MCP server not available"), stderr)
+	}
+	if err := RunMCP(store.Home()); err != nil {
+		return fail(err, stderr)
 	}
 	return 0
 }
