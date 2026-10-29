@@ -59,13 +59,28 @@ type Change struct {
 
 var changeIDRe = regexp.MustCompile(`^[a-f0-9]{12}$`)
 
-// changeID derives the stable ID of a change: the first 12 hex chars
+// ChangeID derives the stable ID of a change: the first 12 hex chars
 // of the sha256 of the fact ID, repo ID, file and new value
-// concatenated.
-func changeID(factID, repo, file, newValue string) string {
+// concatenated. It is exported so internal/rules derives rule change
+// IDs with this exact function; the same change must map to the same
+// ID whether it was planned for facts or for rules.
+func ChangeID(factID, repo, file, newValue string) string {
 	sum := sha256.Sum256([]byte(factID + repo + file + newValue))
 	return hex.EncodeToString(sum[:])[:12]
 }
+
+// changeID is the unexported spelling used inside this package.
+func changeID(factID, repo, file, newValue string) string {
+	return ChangeID(factID, repo, file, newValue)
+}
+
+// RulePlan is the hook internal/rules sets (from its init) to the
+// function that plans rule changes: rules returns []Change, so this
+// package must not import rules directly (the import would cycle).
+// Apply and Approve use it for the fresh-plan check of changes whose
+// Labels.Kind is "rule"; while it is nil, such changes are refused
+// with the reason "rules not available".
+var RulePlan func(home string) ([]Change, error)
 
 // pendingPath is the queue file of change id in the data home.
 func pendingPath(home, id string) string {
@@ -175,6 +190,48 @@ func Apply(home string, cs []Change, now time.Time) (applied, queued []Change, e
 	applied, queued = []Change{}, []Change{}
 	for i := range cs {
 		c := cs[i]
+		if c.Labels.Kind == "rule" {
+			// Rule changes carry the whole file content in one edit,
+			// so they have their own path: the fresh plan comes from
+			// the RulePlan hook (this package cannot import rules),
+			// global files are written without a repo and without a
+			// commit, and the trust ledger decides as usual. Every
+			// doubt still queues instead of writing.
+			queuedRule, sha, rerr := ruleStep(home, &c, rs, outs, cfg, quiet, now)
+			if rerr != nil {
+				return nil, nil, rerr
+			}
+			if queuedRule {
+				if err := queueHeld(home, &c, c.Why); err != nil {
+					return nil, nil, err
+				}
+				queued = append(queued, c)
+				continue
+			}
+			o := ledger.Outcome{
+				ChangeID: c.ID,
+				Labels:   c.Labels,
+				Decision: "auto",
+				By:       "policy",
+				At:       now,
+				Repo:     c.Repo,
+				Commit:   sha,
+			}
+			if err := ledger.AppendHeld(home, o); err != nil {
+				// The global file (or repo file) already changed;
+				// name the change so a human can record the outcome
+				// by hand.
+				return nil, nil, fmt.Errorf("memorai: change %s: rule file %s was written but the ledger record failed: %v; record the outcome by hand",
+					c.ID, c.File, err)
+			}
+			// Later changes in this run see the fresh streak.
+			outs = append(outs, o)
+			if err := os.Remove(pendingPath(home, c.ID)); err != nil && !os.IsNotExist(err) {
+				return nil, nil, err
+			}
+			applied = append(applied, c)
+			continue
+		}
 		// A pending file can be edited by hand; a change whose repo
 		// is no longer tracked (or moved) is a doubt, so it queues.
 		re, tracked := rs[c.Repo]
@@ -333,6 +390,79 @@ func Approve(home, id string, now time.Time) error {
 	rs, err := repos.Load(home)
 	if err != nil {
 		return err
+	}
+	if c.Labels.Kind == "rule" {
+		// A human-approved rule change: the fresh plan comes from
+		// the RulePlan hook, and the write skips the repo machinery
+		// entirely for global files (no CanWrite, no commit, the
+		// outcome records an empty commit).
+		if RulePlan == nil {
+			return fmt.Errorf("memorai: %s: rules not available", id)
+		}
+		fresh, perr := RulePlan(home)
+		if perr != nil {
+			return fmt.Errorf("memorai: %s: %v", id, perr)
+		}
+		fc, ok := findChange(fresh, id)
+		if !ok || fc.RepoPath != c.RepoPath || fc.File != c.File || !editsEqual(fc.Edits, c.Edits) {
+			return fmt.Errorf("memorai: %s: stale: the rule sources changed since this was queued; run the plan again", id)
+		}
+		c = fc
+		if c.RepoPath != "" {
+			re, tracked := rs[c.Repo]
+			if !tracked || re.Path != c.RepoPath {
+				return fmt.Errorf("memorai: %s: repo not tracked at the recorded path", id)
+			}
+			if reason := checkRepoIdentity(c.Repo, c.RepoPath); reason != "" {
+				return fmt.Errorf("memorai: %s: %s", id, reason)
+			}
+			if ok, reason := gitx.CanWrite(c.RepoPath, c.File, time.Duration(cfg.QuietMinutes)*time.Minute, now); !ok {
+				return fmt.Errorf("memorai: %s: %s", id, reason)
+			}
+		}
+		orig, reason := writeRuleFile(c)
+		if reason != "" {
+			return fmt.Errorf("memorai: %s: %s", id, reason)
+		}
+		sha := ""
+		if c.RepoPath != "" {
+			var cerr error
+			sha, cerr = gitx.CommitFile(c.RepoPath, c.File, commitMessage(c))
+			if cerr != nil {
+				// The file was rewritten but the commit failed:
+				// restore the ORIGINAL bytes and unstage what
+				// CommitFile staged. A failure of either is joined
+				// into the returned error, never ignored.
+				fails := []error{cerr}
+				if werr := restore(c, orig); werr != nil {
+					fails = append(fails, werr)
+				}
+				if uerr := gitx.Unstage(c.RepoPath, c.File); uerr != nil {
+					fails = append(fails, uerr)
+				}
+				return fmt.Errorf("memorai: %s: commit failed: %w", id, errors.Join(fails...))
+			}
+		}
+		if err := ledger.AppendHeld(home, ledger.Outcome{
+			ChangeID: c.ID,
+			Labels:   c.Labels,
+			Decision: "approved",
+			By:       "human",
+			At:       now,
+			Repo:     c.Repo,
+			Commit:   sha,
+		}); err != nil {
+			if c.RepoPath != "" {
+				return fmt.Errorf("memorai: %s: commit %s in repo %s succeeded but the ledger record failed: %v; record the outcome by hand",
+					id, sha, c.RepoPath, err)
+			}
+			return fmt.Errorf("memorai: %s: rule file %s was written but the ledger record failed: %v; record the outcome by hand",
+				id, c.File, err)
+		}
+		if err := os.Remove(pendingPath(home, id)); err != nil {
+			return fmt.Errorf("memorai: remove pending %s: %w", id, err)
+		}
+		return store.Commit(home, fmt.Sprintf("propagate: approve %s", id))
 	}
 	re, tracked := rs[c.Repo]
 	if !tracked || re.Path != c.RepoPath {
@@ -558,6 +688,130 @@ func Pending(home string) ([]Change, error) {
 	return out, nil
 }
 
+// ruleStep processes one rule change under the home lock: the
+// fresh-plan check through the RulePlan hook (this package cannot
+// import rules), the repo identity and write checks for per-repo
+// files, the trust-ledger decision, and the whole-file rewrite
+// (with an original backup for global files, which are not
+// committed). On a doubt it sets c.Why and returns queued=true: like
+// the fact path, every doubt queues instead of erroring. On success
+// it returns the new commit SHA, or "" for a global file. outs is the
+// ledger as loaded before the loop, so a streak earned earlier in
+// this run counts.
+func ruleStep(home string, c *Change, rs map[string]repos.Repo, outs []ledger.Outcome, cfg store.Config, quiet time.Duration, now time.Time) (queued bool, sha string, err error) {
+	if RulePlan == nil {
+		c.Why = "rules not available"
+		return true, "", nil
+	}
+	fresh, perr := RulePlan(home)
+	fc, ok := findChange(fresh, c.ID)
+	if !ok || fc.RepoPath != c.RepoPath || fc.File != c.File || !editsEqual(fc.Edits, c.Edits) {
+		c.Why = "stale: plan changed"
+		if perr != nil {
+			c.Why = perr.Error()
+		}
+		return true, "", nil
+	}
+	*c = fc
+	if len(c.Edits) != 1 {
+		c.Why = "no edits"
+		return true, "", nil
+	}
+	if c.RepoPath != "" {
+		// Per-repo rule file: the repo must still be the registered
+		// one and the target must allow a write, exactly like a fact
+		// change.
+		re, tracked := rs[c.Repo]
+		if !tracked || re.Path != c.RepoPath {
+			c.Why = "repo not tracked at the recorded path"
+			return true, "", nil
+		}
+		if reason := checkRepoIdentity(c.Repo, c.RepoPath); reason != "" {
+			c.Why = reason
+			return true, "", nil
+		}
+		if ok, reason := gitx.CanWrite(c.RepoPath, c.File, quiet, now); !ok {
+			c.Why = reason
+			return true, "", nil
+		}
+	}
+	// Global files are live_config, so the hard floor queues them
+	// before any streak counts; per-repo rule files graduate like any
+	// other change of their target class.
+	auto, why := ledger.Decide(outs, c.Labels, c.Edits[0].New, c.File, cfg.GraduationThreshold)
+	if !auto {
+		c.Why = why
+		return true, "", nil
+	}
+	orig, reason := writeRuleFile(*c)
+	if reason != "" {
+		c.Why = reason
+		return true, "", nil
+	}
+	if c.RepoPath != "" {
+		newSHA, cerr := gitx.CommitFile(c.RepoPath, c.File, commitMessage(*c))
+		if cerr != nil {
+			// The file was rewritten but the commit failed: restore
+			// the ORIGINAL bytes and unstage what CommitFile staged;
+			// a failure of either is joined into the reason.
+			fails := []error{cerr}
+			if werr := restore(*c, orig); werr != nil {
+				fails = append(fails, werr)
+			}
+			if uerr := gitx.Unstage(c.RepoPath, c.File); uerr != nil {
+				fails = append(fails, uerr)
+			}
+			c.Why = "commit failed: " + fails[0].Error()
+			for _, f := range fails[1:] {
+				c.Why += "; " + f.Error()
+			}
+			return true, "", nil
+		}
+		return false, newSHA, nil
+	}
+	// Global file: written, no commit.
+	return false, "", nil
+}
+
+// writeRuleFile verifies the whole target file still holds exactly
+// c.Edits[0].Old and, when it does, writes c.Edits[0].New: for a
+// global file (RepoPath == "") the original bytes are first copied to
+// <file>.memorai-bak (overwriting an older backup), and the new
+// content is written with the file's existing permissions (0644 when
+// the file did not exist). It returns the original bytes and a
+// non-empty reason on refusal; on a reason the target is left
+// untouched.
+func writeRuleFile(c Change) (orig []byte, reason string) {
+	path := c.File
+	if c.RepoPath != "" {
+		path = filepath.Join(c.RepoPath, c.File)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) && c.Edits[0].Old == "" {
+			data = nil // creating the file is the change
+		} else {
+			return nil, fmt.Sprintf("cannot read target file: %v", err)
+		}
+	}
+	if !bytes.Equal(data, []byte(c.Edits[0].Old)) {
+		return data, "file changed"
+	}
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+	}
+	if c.RepoPath == "" {
+		if err := os.WriteFile(path+".memorai-bak", data, 0o644); err != nil {
+			return data, fmt.Sprintf("cannot write backup: %v", err)
+		}
+	}
+	if err := atomicWrite(path, []byte(c.Edits[0].New), perm); err != nil {
+		return data, fmt.Sprintf("cannot write target file: %v", err)
+	}
+	return data, ""
+}
+
 // queueHeld sets c.Why and writes c to pending/<id>.json, unless that
 // file already exists: the same ID is the same change, and an existing
 // file may carry a human's decision-in-progress, so it is kept
@@ -704,8 +958,13 @@ func restore(c Change, orig []byte) error {
 
 // commitMessage is the target repo commit: "memorai: <fact> <old> ->
 // <new>" plus the change ID as a trailer, so the commit can be linked
-// back to the memorAI change.
+// back to the memorAI change. A rule change carries the whole file in
+// its single edit, so quoting old and new would flood the log; the
+// message names the file instead.
 func commitMessage(c Change) string {
+	if c.Labels.Kind == "rule" {
+		return fmt.Sprintf("memorai: rules %s\n\nMemorai-Change: %s", c.File, c.ID)
+	}
 	return fmt.Sprintf("memorai: %s %s -> %s\n\nMemorai-Change: %s",
 		c.FactID, c.Edits[0].Old, c.Edits[0].New, c.ID)
 }
