@@ -258,6 +258,95 @@ func TestGlobalRulesAlwaysAsk(t *testing.T) {
 	}
 }
 
+func TestPlanResolvesGlobalRulePaths(t *testing.T) {
+	setTestIdentity(t)
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	mustWrite(t, filepath.Join(home, "rules", "a.md"), "- One.\n")
+
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	tildeFile := filepath.Join(userHome, "x.md")
+	mustWrite(t, tildeFile, "# Tilde\n")
+	absFile := filepath.Join(t.TempDir(), "abs.md")
+	mustWrite(t, absFile, "# Abs\n")
+	writeConfig(t, home, store.Config{
+		GraduationThreshold: 10,
+		QuietMinutes:        10,
+		GlobalRuleFiles:     []string{"~/x.md", absFile, "rel/x.md"},
+		RepoRuleFiles:       []string{},
+	})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cs, err := Plan(home, cfg)
+	if err == nil {
+		t.Fatal("Plan accepted a relative global rule path; want an error")
+	}
+	if !strings.Contains(err.Error(), "rel/x.md") {
+		t.Errorf("error %q does not name the offending path", err)
+	}
+	if len(cs) != 2 {
+		t.Fatalf("Plan returned %d changes, want 2 (tilde and absolute only):\n%v", len(cs), cs)
+	}
+	got := map[string]bool{}
+	for _, c := range cs {
+		got[c.File] = true
+	}
+	if !got[tildeFile] {
+		t.Errorf("Plan did not resolve ~/x.md to %s; changes: %v", tildeFile, cs)
+	}
+	if !got[absFile] {
+		t.Errorf("Plan dropped the absolute path %s; changes: %v", absFile, cs)
+	}
+}
+
+func TestPlanEmptyBody(t *testing.T) {
+	setTestIdentity(t)
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	// No rules/*.md files: the body renders empty.
+
+	unmarked := filepath.Join(t.TempDir(), "unmarked.md")
+	mustWrite(t, unmarked, "# Agent rules\n")
+	marked := filepath.Join(t.TempDir(), "marked.md")
+	mustWrite(t, marked, "# Global\n\n"+beginMarker+"\n- Old body\n"+endMarker+"\n")
+	writeConfig(t, home, store.Config{
+		GraduationThreshold: 10,
+		QuietMinutes:        10,
+		GlobalRuleFiles:     []string{unmarked, marked},
+		RepoRuleFiles:       []string{},
+	})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cs, err := Plan(home, cfg)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	byFile := map[string]propagate.Change{}
+	for _, c := range cs {
+		byFile[c.File] = c
+	}
+	if _, ok := byFile[unmarked]; ok {
+		t.Errorf("Plan proposes appending an empty section to a file without markers:\n%+v", byFile[unmarked])
+	}
+	c, ok := byFile[marked]
+	if !ok {
+		t.Fatalf("Plan produced no change for the marked file; want the section emptied:\n%v", cs)
+	}
+	want := "# Global\n\n" + beginMarker + "\n\n" + endMarker + "\n"
+	if len(c.Edits) != 1 || c.Edits[0].New != want {
+		t.Errorf("emptyed section edit = %+v, want New %q", c.Edits, want)
+	}
+}
+
 func TestApproveRefusesStaleRuleChange(t *testing.T) {
 	home, globalFile, repoPath, _ := newRulesEnv(t)
 	now := time.Now()

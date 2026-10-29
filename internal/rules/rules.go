@@ -126,8 +126,9 @@ func Upsert(content, body string) (string, error) {
 // content); Kind is "rule", Origin "stated", Shape "new" when the
 // file has no markers yet, "exact" when it does. A file with damaged
 // markers produces no change and its error is joined into the
-// returned error. Relative GlobalRuleFiles entries are resolved
-// against the data home.
+// returned error. A GlobalRuleFiles entry must be absolute or start
+// with ~/ (expanded to the user's home directory); any other relative
+// path is an error and is never resolved against the data home.
 func Plan(home string, cfg store.Config) ([]propagate.Change, error) {
 	rs, err := repos.Load(home)
 	if err != nil {
@@ -155,9 +156,10 @@ func Plan(home string, cfg store.Config) ([]propagate.Change, error) {
 	}
 
 	for _, gf := range cfg.GlobalRuleFiles {
-		path := gf
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(home, path)
+		path, perr := resolveGlobalPath(gf)
+		if perr != nil {
+			errs = append(errs, perr)
+			continue
 		}
 		current := ""
 		if data, rerr := os.ReadFile(path); rerr == nil {
@@ -208,11 +210,35 @@ func Plan(home string, cfg store.Config) ([]propagate.Change, error) {
 	return out, errors.Join(errs...)
 }
 
+// resolveGlobalPath resolves a GlobalRuleFiles entry: a leading ~/ is
+// expanded to the user's home directory, an absolute path is used as
+// is, and any other relative path is refused — resolving it against
+// the data home would silently manage the wrong file.
+func resolveGlobalPath(gf string) (string, error) {
+	if strings.HasPrefix(gf, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("memorai: cannot expand %q: %v", gf, err)
+		}
+		return filepath.Join(home, gf[2:]), nil
+	}
+	if filepath.IsAbs(gf) {
+		return gf, nil
+	}
+	return "", fmt.Errorf("memorai: global rule file %q must be an absolute path or start with ~/", gf)
+}
+
 // ruleChange renders one rule file: current + body through Upsert.
 // When the rendered content equals the current content it returns an
 // empty change (ID ""); a damaged section returns the error. rel is
 // the file name the outcome and commit message will show.
 func ruleChange(repo, repoPath, file, current, body, target, role, rel string, now time.Time) (propagate.Change, error) {
+	if body == "" && !strings.Contains(current, BeginMarker) {
+		// An empty body never adds a section to a file that has none
+		// (an empty marked section is noise); a file that already
+		// carries the section is still updated to the empty body.
+		return propagate.Change{}, nil
+	}
 	rendered, err := Upsert(current, body)
 	if err != nil {
 		return propagate.Change{}, fmt.Errorf("memorai: %s: %v", rel, err)
