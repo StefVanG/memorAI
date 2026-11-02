@@ -10,3 +10,5 @@
 .DS_Store
 CLAUDE.local.md
 .qwen/QWEN.local.md
+bin/
+.agents/wsp/personal.md

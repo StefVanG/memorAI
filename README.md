@@ -1,5 +1,11 @@
 # memorAI
 
+> **Design changed (2026-11-02).** The current direction is in
+> [`docs/design.md`](docs/design.md): memorAI no longer writes or commits
+> in your repos, it reports stale copies for your agent to fix, and its
+> store moves to SQLite. The text below describes the phase-1 code as it
+> is today; §10 of the design lists what changes.
+
 A local memory and awareness layer for coding agents (Claude Code, Codex, Qwen Code).
 Facts have one owner and propagate to every registered copy across your repos;
 shared "how we work" rules are rendered into each agent's instruction files;
