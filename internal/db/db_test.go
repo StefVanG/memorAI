@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestOpenCreatesFileWithMode0600(t *testing.T) {
@@ -257,5 +259,191 @@ func TestConcurrentWritersAllSucceed(t *testing.T) {
 	}
 	if n != writers*perWriter {
 		t.Errorf("audit rows = %d, want %d", n, writers*perWriter)
+	}
+}
+
+func TestSQLHandleIsReadOnly(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	if _, err := d.SQL().Exec(`INSERT INTO repos(id, name) VALUES('a', 'a')`); err == nil {
+		t.Fatal("SQL().Exec(INSERT) succeeded; the exposed handle must be query-only")
+	}
+
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM repos`).Scan(&n); err != nil {
+		t.Fatalf("count repos: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("repos rows = %d, want 0", n)
+	}
+}
+
+func TestWriteWithoutEventIsRefused(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	err = d.Write(ctx, func(tx *sql.Tx) ([]Event, error) {
+		if _, err := tx.Exec(`INSERT INTO repos(id, name) VALUES (?, ?)`, "repo-x", "x"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "write changed rows without an audit event") {
+		t.Fatalf("Write error = %v, want refusal of changed rows without an audit event", err)
+	}
+
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM repos`).Scan(&n); err != nil {
+		t.Fatalf("count repos: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("repos rows = %d, want 0 after refusal", n)
+	}
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM audit`).Scan(&n); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("audit rows = %d, want 0 after refusal", n)
+	}
+}
+
+func TestOpenPathWithQuestionMark(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a?b.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("no file named %q: %v", "a?b.db", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a")); err == nil {
+		t.Errorf("file %q exists: a ? in the path must not start a DSN query", "a")
+	}
+
+	// The migrated schema must be in the file whose name carries the ?,
+	// proving the open targeted it and not some other database.
+	var version int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Errorf("user_version = %d, want %d (len(migrations))", version, len(migrations))
+	}
+}
+
+func TestOpenTightensExistingMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open again: %v", err)
+	}
+	defer d2.Close()
+
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Errorf("file mode = %o, want 0600 after reopen", perm)
+	}
+}
+
+func TestOpenRefusesNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// A plain connection, as a newer memorai binary would leave behind.
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := sqlDB.Exec("PRAGMA user_version=99"); err != nil {
+		sqlDB.Close()
+		t.Fatalf("set user_version: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	_, err = Open(path)
+	if err == nil {
+		t.Fatal("Open succeeded on a newer schema; it must be refused")
+	}
+	want := fmt.Sprintf("memorai: %s: schema version 99 is newer than this memorai (%d); upgrade memorai", path, len(migrations))
+	if err.Error() != want {
+		t.Fatalf("Open error = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestOpenDoesNotWaitForWriter(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "m.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- d.Write(ctx, func(tx *sql.Tx) ([]Event, error) {
+			close(started)
+			<-release
+			if _, err := tx.Exec(`INSERT INTO repos(id, name) VALUES (?, ?)`, "w", "synthetic"); err != nil {
+				return nil, err
+			}
+			return []Event{{Actor: "cli", Op: "insert", Table: "repos", RecordID: "w"}}, nil
+		})
+	}()
+	<-started
+
+	// An up-to-date database must not need the writer lock, so the second
+	// Open must not wait for the open Write (busy_timeout is 5s; anything
+	// under 1s proves no waiting happened).
+	begin := time.Now()
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open with a writer active: %v", err)
+	}
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Errorf("Open took %v with a writer active, want < 1s", elapsed)
+	}
+	if err := d2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Write: %v", err)
 	}
 }

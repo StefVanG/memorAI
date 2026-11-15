@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"time"
 
@@ -29,9 +30,32 @@ const dsnQuery = "_pragma=busy_timeout(5000)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_txlock=immediate"
 
+// readOnlySuffix extends dsnQuery for the handle that SQL() exposes.
+// query_only makes every statement that would modify the database fail with
+// SQLITE_READONLY, so a package that only holds the read handle cannot
+// commit a change that bypasses Write and its audit event (design §3).
+const readOnlySuffix = "&_pragma=query_only(1)"
+
+// dsnFor builds the DSN that opens the file at path.
+//
+// The path goes into a file: URI percent-escaped (url.URL.String does that)
+// so that a ? or # in a file name stays part of the file name instead of
+// starting the DSN query or fragment: the driver splits the DSN at the first
+// raw ? to find its parameters, and a raw ? in the path would make it open
+// a different, shorter-named database. With the file: form the whole string
+// is passed to SQLite as a URI (SQLITE_OPEN_URI), which decodes the escape
+// sequences back to the real file name.
+func dsnFor(path, extra string) string {
+	u := url.URL{Scheme: "file", Path: path}
+	u.RawQuery = dsnQuery + extra
+	return u.String()
+}
+
 // DB wraps an open SQLite database.
 type DB struct {
-	sql *sql.DB
+	path string
+	sql  *sql.DB // writable handle; only Write may use it
+	ro   *sql.DB // query-only handle, exposed through SQL()
 }
 
 // Open opens the SQLite file at path, creating it with mode 0600 when
@@ -51,6 +75,25 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("memorai: %s: %w", path, err)
 	}
 
+	// A database that already exists (restored, copied, or opened by an
+	// earlier run) may carry broader permissions than the 0600 we create
+	// with; tighten the file and its WAL sidecars on every open so private
+	// memory stays private after such a round trip.
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		st, err := os.Stat(p)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("memorai: %s: %w", p, err)
+			}
+			continue
+		}
+		if perm := st.Mode().Perm(); perm&^0o600 != 0 {
+			if err := os.Chmod(p, 0o600); err != nil {
+				return nil, fmt.Errorf("memorai: %s: %w", p, err)
+			}
+		}
+	}
+
 	// Several processes can reach this point with a fresh, uninitialised
 	// file: creating the connection initialises the empty database and
 	// switches it to WAL, which needs an exclusive lock that SQLite never
@@ -66,11 +109,11 @@ func Open(path string) (*DB, error) {
 	)
 	deadline := time.Now().Add(initRetryBudget)
 	for {
-		sqlDB, err := sql.Open("sqlite", path+"?"+dsnQuery)
+		sqlDB, err := sql.Open("sqlite", dsnFor(path, ""))
 		if err != nil {
 			return nil, fmt.Errorf("memorai: %s: %w", path, err)
 		}
-		d := &DB{sql: sqlDB}
+		d := &DB{path: path, sql: sqlDB}
 		if err := d.migrate(); err != nil {
 			sqlDB.Close()
 			var busy *sqlite.Error
@@ -81,6 +124,20 @@ func Open(path string) (*DB, error) {
 			time.Sleep(initRetryPause)
 			continue
 		}
+		// The read-only handle gets its own DSN so the pool's connections
+		// carry query_only; Ping forces one connection to open now, so a
+		// broken DSN fails here rather than on the caller's first query.
+		roDB, err := sql.Open("sqlite", dsnFor(path, readOnlySuffix))
+		if err != nil {
+			sqlDB.Close()
+			return nil, fmt.Errorf("memorai: %s: %w", path, err)
+		}
+		if err := roDB.Ping(); err != nil {
+			roDB.Close()
+			sqlDB.Close()
+			return nil, fmt.Errorf("memorai: %s: %w", path, err)
+		}
+		d.ro = roDB
 		return d, nil
 	}
 }
@@ -88,23 +145,41 @@ func Open(path string) (*DB, error) {
 // migrate applies every pending migration, each in its own transaction, and
 // records the applied count in PRAGMA user_version.
 //
-// The version is read inside the IMMEDIATE transaction, not before: two
-// processes opening the same fresh database would otherwise both see
-// version 0 and both run the same migration, and the second would fail on
-// CREATE TABLE. Holding the write lock makes the read-then-apply atomic,
-// and a migration another process already applied is skipped.
+// The version is first read outside any transaction: an already current
+// database then needs no write lock at all, so opening it never waits on a
+// writer that holds the transaction lock beyond busy_timeout (WAL permits a
+// read alongside a writer). The read is repeated inside the IMMEDIATE
+// transaction below for the migration path: two processes opening the same
+// fresh database would otherwise both see version 0 and both run the same
+// migration, and the second would fail on CREATE TABLE. Holding the write
+// lock makes the read-then-apply atomic, and a migration another process
+// already applied is skipped.
 func (d *DB) migrate() error {
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version > len(migrations) {
+		// A newer memorai may have added tables this binary does not know;
+		// writing to such a database half-understood risks corrupting it,
+		// so refuse the handle rather than guess.
+		return fmt.Errorf("schema version %d is newer than this memorai (%d); upgrade memorai",
+			version, len(migrations))
+	}
+	if version == len(migrations) {
+		return nil
+	}
 	for i := 0; i < len(migrations); i++ {
 		tx, err := d.sql.Begin()
 		if err != nil {
 			return err
 		}
-		var version int
-		if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		var v int
+		if err := tx.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 			tx.Rollback()
 			return err
 		}
-		if version > i {
+		if v > i {
 			// Already applied by another process while we waited for the
 			// lock (or this database predates migration i).
 			if err := tx.Rollback(); err != nil {
@@ -149,6 +224,11 @@ type AuditRow struct {
 // returns into the audit table with at set to now (UTC, RFC3339Nano), and
 // commits the change and its audit rows together. Any error rolls the whole
 // transaction back; errors returned from fn are passed through unwrapped.
+//
+// A callback that changes rows but returns no event is refused and rolled
+// back: that would commit a change with no audit row and break the
+// one-transaction guarantee of design §3. Zero changes and zero events is
+// a legal no-op.
 func (d *DB) Write(ctx context.Context, fn func(tx *sql.Tx) ([]Event, error)) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -161,9 +241,26 @@ func (d *DB) Write(ctx context.Context, fn func(tx *sql.Tx) ([]Event, error)) er
 		}
 	}()
 
+	// total_changes() counts the rows this connection has inserted,
+	// updated or deleted; a transaction pins its connection, so both reads
+	// and fn run on the same connection and the difference is exactly the
+	// rows fn changed.
+	var before int64
+	if err := tx.QueryRow("SELECT total_changes()").Scan(&before); err != nil {
+		return err
+	}
+
 	events, err := fn(tx)
 	if err != nil {
 		return err
+	}
+
+	var after int64
+	if err := tx.QueryRow("SELECT total_changes()").Scan(&after); err != nil {
+		return err
+	}
+	if after > before && len(events) == 0 {
+		return errors.New("memorai: write changed rows without an audit event")
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -204,9 +301,15 @@ func (d *DB) Audit(ctx context.Context, limit int) ([]AuditRow, error) {
 	return out, rows.Err()
 }
 
-// SQL exposes the underlying handle for read-only queries by other packages.
+// SQL exposes a query-only handle for reads by other packages: any
+// statement that would modify the database fails with SQLITE_READONLY.
 // Writes must go through Write.
-func (d *DB) SQL() *sql.DB { return d.sql }
+func (d *DB) SQL() *sql.DB { return d.ro }
 
-// Close closes the database.
-func (d *DB) Close() error { return d.sql.Close() }
+// Close closes both the writable and the read-only handle.
+func (d *DB) Close() error {
+	if err := d.sql.Close(); err != nil {
+		return err
+	}
+	return d.ro.Close()
+}
