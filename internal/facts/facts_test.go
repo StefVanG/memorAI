@@ -8,10 +8,12 @@ package facts
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,6 +188,77 @@ func TestSetSameValueIsNoop(t *testing.T) {
 	}
 	if n := tableCount(t, d, "audit"); n != auditBefore {
 		t.Errorf("audit has %d rows, want %d (the no-op adds no audit event)", n, auditBefore)
+	}
+}
+
+// TestConcurrentSetSameKeySerializes: two processes setting the same
+// key at once must serialize, not fail. Set reads the current row
+// inside its write transaction (BEGIN IMMEDIATE), so each writer sees
+// the row the previous one committed and supersedes it; with the read
+// outside the transaction, two writers see the same "current" and the
+// second insert hits the facts_current unique index (constraint
+// failed).
+func TestConcurrentSetSameKeySerializes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memorai.db")
+	// Two handles on the same file, like two memorai processes.
+	var ds [2]*db.DB
+	for i := range ds {
+		d, err := db.Open(path)
+		if err != nil {
+			t.Fatalf("db.Open %d: %v", i, err)
+		}
+		ds[i] = d
+	}
+	for _, d := range ds {
+		t.Cleanup(func() { d.Close() })
+	}
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			f := Fact{Key: "k", Kind: "service", Value: fmt.Sprintf("v%d", i),
+				SourceClass: "S1", Evidence: statement(fmt.Sprintf("concurrent set %d", i))}
+			if _, err := Set(ds[i%2], "cli", f, time.Now()); err != nil {
+				errs[i] = err
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent Set %d failed (want all %d serialized, none failing): %v", i, n, err)
+		}
+	}
+
+	h, err := History(ds[0], "k")
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(h) != n {
+		t.Fatalf("History has %d rows, want %d (every concurrent Set must land): %+v", len(h), n, h)
+	}
+	current := 0
+	rows := make(map[int64]bool, len(h))
+	for _, f := range h {
+		rows[f.Row] = true
+		if f.Status != "superseded" {
+			current++
+		}
+	}
+	if current != 1 {
+		t.Errorf("History has %d current rows, want exactly 1 (one current row per key)", current)
+	}
+	for _, f := range h {
+		if f.Supersedes == 0 {
+			continue // the first-ever row supersedes nothing
+		}
+		if !rows[f.Supersedes] {
+			t.Errorf("row %d supersedes %d, which is not a row of k: %+v", f.Row, f.Supersedes, h)
+		}
 	}
 }
 

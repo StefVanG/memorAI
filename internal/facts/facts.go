@@ -131,6 +131,14 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// querier is the read surface currentRow and loadEvidence need from a
+// handle. Both *sql.DB and *sql.Tx satisfy it: Set reads the current
+// row inside its own write transaction, through the tx.
+type querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 func scanFact(rows rowScanner) (Fact, error) {
 	var f Fact
 	err := rows.Scan(&f.Row, &f.Key, &f.Value, &f.Kind, &f.Scope, &f.SourceClass,
@@ -140,8 +148,8 @@ func scanFact(rows rowScanner) (Fact, error) {
 
 // loadEvidence returns every evidence row recorded for the facts row
 // row, in storage order.
-func loadEvidence(sqlDB *sql.DB, row int64) ([]Evidence, error) {
-	rows, err := sqlDB.Query(`SELECT source_class, kind, COALESCE(repo_id, ''), COALESCE(rel_path, ''), `+
+func loadEvidence(q querier, row int64) ([]Evidence, error) {
+	rows, err := q.Query(`SELECT source_class, kind, COALESCE(repo_id, ''), COALESCE(rel_path, ''), `+
 		`COALESCE(adapter, ''), COALESCE(session_fp, ''), COALESCE(fingerprint, ''), observed_at, `+
 		`summary, COALESCE(quote, ''), COALESCE(line_start, 0), COALESCE(line_end, 0), agents_account `+
 		`FROM evidence WHERE record_tbl='facts' AND record_row=? ORDER BY id`, row)
@@ -166,8 +174,8 @@ func loadEvidence(sqlDB *sql.DB, row int64) ([]Evidence, error) {
 
 // currentRow returns the current row of key with its evidence, or a
 // zero Fact when the key has none.
-func currentRow(sqlDB *sql.DB, key string) (Fact, error) {
-	f, err := scanFact(sqlDB.QueryRow(
+func currentRow(q querier, key string) (Fact, error) {
+	f, err := scanFact(q.QueryRow(
 		`SELECT `+factColumns+` FROM facts WHERE key=? AND status NOT IN ('superseded','retracted')`, key))
 	if err == sql.ErrNoRows {
 		return Fact{}, nil
@@ -175,7 +183,7 @@ func currentRow(sqlDB *sql.DB, key string) (Fact, error) {
 	if err != nil {
 		return Fact{}, fmt.Errorf("memorai: read fact %s: %w", key, err)
 	}
-	f.Evidence, err = loadEvidence(sqlDB, f.Row)
+	f.Evidence, err = loadEvidence(q, f.Row)
 	return f, err
 }
 
@@ -301,8 +309,8 @@ func rowJSON(f Fact) string {
 // The stored status is always stated-unverified: phase 0 has no
 // verifier, and only a check verifies (design §4, phase 2). A Set
 // with the same value as the current row is a no-op returning the
-// current fact: it changes nothing, so it takes no write and adds no
-// audit event.
+// current fact: it changes nothing, so it commits zero changes and
+// adds no audit event.
 func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 	if err := validateID(f.Key); err != nil {
 		return old, err
@@ -340,15 +348,6 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 		return old, fmt.Errorf("memorai: a fact needs evidence with a summary")
 	}
 
-	cur, err := currentRow(d.SQL(), f.Key)
-	if err != nil {
-		return old, err
-	}
-	if cur.Key != "" && cur.Value == f.Value {
-		// Same value as current: a no-op, not a write.
-		return cur, nil
-	}
-
 	nowStr := now.UTC().Format(time.RFC3339)
 	validFrom := f.ValidFrom
 	if validFrom == "" {
@@ -360,7 +359,25 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 	}
 	const status = "stated-unverified"
 
+	// The current row is read inside the write transaction, not
+	// before it: Write begins IMMEDIATE, so concurrent Sets of the
+	// same key serialize on the write lock and each one sees the row
+	// the previous one committed. A read before the write let two
+	// concurrent Sets see the same "current"; the second then
+	// inserted a second current row and hit the facts_current unique
+	// index (constraint failed).
+	var current Fact
 	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		cur, err := currentRow(tx, f.Key)
+		if err != nil {
+			return nil, err
+		}
+		current = cur
+		if cur.Key != "" && cur.Value == f.Value {
+			// Same value as current: a no-op — zero changes, zero
+			// events.
+			return nil, nil
+		}
 		var events []db.Event
 		supersedes := int64(0)
 		var superseded any // NULL for a first row: the FK only holds for existing rows
@@ -434,7 +451,7 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 	if err != nil {
 		return old, err
 	}
-	return cur, nil
+	return current, nil
 }
 
 // agentsAccount renders a bool for the evidence.agents_account column.

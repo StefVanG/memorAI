@@ -196,6 +196,41 @@ func TestApproveFactProposal(t *testing.T) {
 	}
 }
 
+// TestFactSetSameValueReportsUnchanged: setting a fact to the value it
+// already has changes nothing, so the CLI must say "unchanged" — not
+// "changed: port 8080 -> 8080", which is what a re-run of the same set
+// printed.
+func TestFactSetSameValueReportsUnchanged(t *testing.T) {
+	_, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	args := []string{"fact", "set", "app.port", "8080",
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8080"}
+	if rc := cli.Run(args, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set (first) exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "set: app.port = 8080") {
+		t.Fatalf("first set output %q does not confirm the set", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run(args, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set (second) exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "unchanged: app.port = 8080") {
+		t.Errorf("second set output %q lacks unchanged: app.port = 8080", s)
+	}
+	// Line-prefix check: "unchanged:" contains the substring
+	// "changed:", so a plain Contains would be wrong.
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(line, "changed:") {
+			t.Errorf("second set output reports a change for the same value: %q", line)
+		}
+	}
+}
+
 // TestPendingListsAndRejectsFactProposal: a queued fact proposal from
 // the MCP server shows up in `memorai pending`, `memorai show` and
 // `memorai session-start`, and `memorai reject fact-<id>` removes it.

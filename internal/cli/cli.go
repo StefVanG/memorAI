@@ -314,6 +314,10 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 	if old.Value == "" {
 		fmt.Fprintf(stdout, "set: %s = %s\n", pos[0], pos[1])
+	} else if old.Value == pos[1] {
+		// Set the value a fact already has: a no-op. Say so — a
+		// "changed: X -> X" line for an identical value is wrong.
+		fmt.Fprintf(stdout, "unchanged: %s = %s\n", pos[0], pos[1])
 	} else {
 		fmt.Fprintf(stdout, "changed: %s %s -> %s\n", pos[0], secrets.Redact(old.Value), pos[1])
 	}
