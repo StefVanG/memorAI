@@ -1,0 +1,194 @@
+// Package history reads agent history sessions (Claude Code, Codex CLI,
+// Qwen Code) into one normalized form: sessions of typed turns (design
+// §2, §7). It is read-only over the world: adapters only open files for
+// reading. Discovery never follows symlinks, and a session whose shape
+// the adapter does not know fails visibly with the offending entry,
+// instead of being indexed half (design §7, §8). Turn text never
+// reaches errors: failures name only the entry type or line number.
+package history
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// maxLineBytes is the per-line size cap at the ingest boundary
+// (design §8): a longer line fails the session as "line too long".
+const maxLineBytes = 64 << 20
+
+// Kind classifies one normalized turn (docs/history-formats.md).
+type Kind string
+
+const (
+	User       Kind = "user"
+	Meta       Kind = "meta"
+	Assistant  Kind = "assistant"
+	ToolCall   Kind = "tool_call"
+	ToolResult Kind = "tool_result"
+	Summary    Kind = "summary"
+)
+
+// Turn is one normalized turn of a session. Text is set for user,
+// meta, assistant and summary turns; Tool for tool_call turns;
+// IsError for tool_result turns. One entry line can yield several
+// turns (for example a user entry carrying a tool_result block).
+type Turn struct {
+	Line    int
+	Time    string
+	Kind    Kind
+	Text    string
+	Tool    string
+	IsError bool
+}
+
+// Session is one agent's normalized session. ID is the session's
+// identity (stable across machines); Digest is the hex SHA-256 over
+// the decoded bytes of every accepted line (each line plus "\n", a
+// dropped incomplete tail not included), so a copy of the same
+// content — compressed or not — has the same Digest, and a session
+// that grew is told from one already covered.
+type Session struct {
+	Adapter      string
+	ID           string
+	Path         string
+	CWD          string
+	GitBranch    string
+	AgentVersion string
+	Started      string
+	Digest       string
+	Turns        []Turn
+	Ignored      map[string]int
+	Incomplete   bool
+}
+
+// Fingerprint is the session's identity for mining coverage (design
+// §4): stable across machines, unlike Path.
+func (s Session) Fingerprint() string { return s.Adapter + ":" + s.ID }
+
+// Adapter reads one agent's history.
+type Adapter interface {
+	// Name is the adapter's config name (e.g. "claude-code").
+	Name() string
+	// IsSession reports whether a regular file at path is a session.
+	IsSession(path string) bool
+	// Parse reads one session file. Turn text never reaches the
+	// returned error.
+	Parse(path string) (Session, error)
+}
+
+// Found is the result of Discover under one root.
+type Found struct {
+	Sessions []string
+	// Skipped counts entries that were not sessions, by reason
+	// (currently only "symlink").
+	Skipped map[string]int
+}
+
+// Discover walks root with filepath.WalkDir and reports the regular
+// files the adapter recognizes as sessions. Symlinks are never
+// followed (a symlinked file or dir counts as Skipped["symlink"],
+// design §8). A missing root is an error naming it.
+func Discover(a Adapter, root string) (Found, error) {
+	f := Found{Skipped: map[string]int{}}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			f.Skipped["symlink"]++
+		case d.Type().IsRegular() && a.IsSession(path):
+			f.Sessions = append(f.Sessions, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return Found{}, err
+	}
+	return f, nil
+}
+
+// openSession opens a session file for reading without following
+// symlinks: O_NOFOLLOW on the open, then a regular-file requirement
+// on the opened file (design §8). A symlink or non-regular file
+// fails with "not a regular file".
+func openSession(path string) (*os.File, error) {
+	notRegular := fmt.Errorf("history: %s: not a regular file", path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		// O_NOFOLLOW fails a symlink with ELOOP; name it properly.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			return nil, notRegular
+		}
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		f.Close()
+		return nil, notRegular
+	}
+	return f, nil
+}
+
+// readLines invokes fn for each newline-terminated line of r (line
+// without its "\n", numbered from 1), with the 64 MiB per-line cap.
+// A final line without a trailing newline is a session still being
+// written: if it is not valid JSON it is dropped and readLines
+// reports incomplete = true; if it is valid JSON it is passed to fn
+// and the session is complete. Invalid newline-terminated lines are
+// not readLines' job: they are handed to fn, whose parse reports
+// "invalid JSON at line n".
+func readLines(r io.Reader, fn func(n int, line []byte) error) (incomplete bool, err error) {
+	br := bufio.NewReaderSize(r, 1<<20)
+	var line []byte
+	lineNo := 0
+	for {
+		c, err := br.ReadByte()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return false, err
+		}
+		if c == '\n' {
+			lineNo++
+			if e := fn(lineNo, line); e != nil {
+				return false, e
+			}
+			line = line[:0]
+			continue
+		}
+		line = append(line, c)
+		if len(line) > maxLineBytes {
+			return false, fmt.Errorf("line too long at line %d", lineNo+1)
+		}
+	}
+	if len(line) == 0 {
+		return false, nil
+	}
+	if len(line) > maxLineBytes {
+		return false, fmt.Errorf("line too long at line %d", lineNo+1)
+	}
+	if !json.Valid(line) {
+		return true, nil
+	}
+	lineNo++
+	if e := fn(lineNo, line); e != nil {
+		return false, e
+	}
+	return false, nil
+}
+
+// errNoSessionID fails a session whose entries carry no identity.
+var errNoSessionID = errors.New("no session id")

@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"c8f1a2b4-3d5e-4f6a-8b7c-9d0e1f2a3b4c","uuid":"33333333-0000-4000-8000-000000000001","parentUuid":"","timestamp":"2026-01-02T10:00:00.000Z","cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325","message":{"role":"user","content":"hello"}}
+{"type":"brand-new-type","sessionId":"c8f1a2b4-3d5e-4f6a-8b7c-9d0e1f2a3b4c","uuid":"33333333-0000-4000-8000-000000000002","parentUuid":"33333333-0000-4000-8000-000000000001","timestamp":"2026-01-02T10:00:05.000Z","cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325"}
