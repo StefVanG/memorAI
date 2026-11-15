@@ -1,0 +1,202 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func TestOpenCreatesFileWithMode0600(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", path, err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Errorf("file mode = %o, want 0600", perm)
+	}
+
+	var mode string
+	if err := d.SQL().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Errorf("journal_mode = %q, want %q", mode, "wal")
+	}
+
+	var version int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Errorf("user_version = %d, want %d (len(migrations))", version, len(migrations))
+	}
+}
+
+func TestOpenIsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var v1 int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&v1); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open again: %v", err)
+	}
+	defer d2.Close()
+	var v2 int
+	if err := d2.SQL().QueryRow("PRAGMA user_version").Scan(&v2); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if v2 != v1 {
+		t.Errorf("user_version changed after reopen: %d -> %d", v1, v2)
+	}
+}
+
+func TestWriteCommitsChangeAndAuditTogether(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	const recordID = "repo-1"
+	err = d.Write(ctx, func(tx *sql.Tx) ([]Event, error) {
+		if _, err := tx.Exec(`INSERT INTO repos(id, name) VALUES (?, ?)`, recordID, "notes"); err != nil {
+			return nil, err
+		}
+		return []Event{{Actor: "cli", Op: "insert", Table: "repos", RecordID: recordID, After: `{"name":"notes"}`}}, nil
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM repos`).Scan(&n); err != nil {
+		t.Fatalf("count repos: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("repos rows = %d, want 1", n)
+	}
+
+	rows, err := d.Audit(ctx, 10)
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("audit rows = %d, want 1", len(rows))
+	}
+	if rows[0].Table != "repos" || rows[0].RecordID != recordID {
+		t.Errorf("audit row = %+v, want Table=%q RecordID=%q", rows[0], "repos", recordID)
+	}
+	if rows[0].Actor != "cli" || rows[0].Op != "insert" || rows[0].After == "" {
+		t.Errorf("audit row = %+v, want Actor=cli Op=insert non-empty After", rows[0])
+	}
+}
+
+func TestWriteRollsBackOnError(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	boom := errors.New("boom")
+	err = d.Write(ctx, func(tx *sql.Tx) ([]Event, error) {
+		if _, err := tx.Exec(`INSERT INTO repos(id, name) VALUES (?, ?)`, "repo-x", "x"); err != nil {
+			return nil, err
+		}
+		return []Event{{Actor: "cli", Op: "insert", Table: "repos", RecordID: "repo-x"}}, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("Write error = %v, want it to wrap %v", err, boom)
+	}
+
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM repos`).Scan(&n); err != nil {
+		t.Fatalf("count repos: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("repos rows = %d, want 0 after rollback", n)
+	}
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM audit`).Scan(&n); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("audit rows = %d, want 0 after rollback", n)
+	}
+}
+
+func TestConcurrentWritersAllSucceed(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "m.db")
+
+	const writers = 3
+	const perWriter = 20
+
+	dbs := make([]*DB, writers)
+	for i := range dbs {
+		d, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open %d: %v", i, err)
+		}
+		t.Cleanup(func() { d.Close() })
+		dbs[i] = d
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*perWriter)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				id := fmt.Sprintf("w%d-%d", w, i)
+				err := dbs[w].Write(ctx, func(tx *sql.Tx) ([]Event, error) {
+					if _, err := tx.Exec(`INSERT INTO repos(id, name) VALUES (?, ?)`, id, "synthetic"); err != nil {
+						return nil, err
+					}
+					return []Event{{Actor: fmt.Sprintf("writer-%d", w), Op: "insert", Table: "repos", RecordID: id}}, nil
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Write: %v", err)
+	}
+
+	var n int
+	if err := dbs[0].SQL().QueryRow(`SELECT COUNT(*) FROM audit`).Scan(&n); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if n != writers*perWriter {
+		t.Errorf("audit rows = %d, want %d", n, writers*perWriter)
+	}
+}
