@@ -6,7 +6,6 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +16,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/StefVanG/memorai/internal/facts"
-	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/mcpserver"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
@@ -183,11 +181,11 @@ func TestListsExactlySixTools(t *testing.T) {
 	}
 }
 
-// TestProposeStatedPropagates: an origin stated proposal stores the
-// fact immediately and runs the plan; with no approval streak the
-// ledger keeps the copy for a human, so a pending change appears for
-// the registered copy.
-func TestProposeStatedPropagates(t *testing.T) {
+// TestProposeStatedReportsStaleCopies: an origin stated proposal
+// stores the fact immediately and reports the registered copy as
+// stale: memorAI never edits the repo, so the file keeps the old
+// value and the report points at it.
+func TestProposeStatedReportsStaleCopies(t *testing.T) {
 	home, _ := newEnv(t)
 	cs, ctx := connect(t, home)
 
@@ -205,67 +203,21 @@ func TestProposeStatedPropagates(t *testing.T) {
 	if f.Value != "9090" {
 		t.Fatalf("fact value = %q, want 9090", f.Value)
 	}
-	// No approval streak: the ledger queues the copy for a human.
-	if !strings.Contains(text, "queued:") {
-		t.Fatalf("propose output has no queued line: %q", text)
+	// The registered copy is reported as stale, old -> new.
+	if !strings.Contains(text, "stale: app:notes.txt:1: 8080 -> 9090") {
+		t.Fatalf("propose output has no stale line for the registered copy: %q", text)
 	}
-	ps, err := propagate.Pending(home)
-	if err != nil {
-		t.Fatalf("propagate.Pending: %v", err)
-	}
-	if len(ps) != 1 {
-		t.Fatalf("pending changes = %d, want 1", len(ps))
-	}
-	if ps[0].FactID != "app.port" || ps[0].File != "notes.txt" {
-		t.Fatalf("pending change = %+v, want the registered copy", ps[0])
+	if strings.Contains(text, "queued:") || strings.Contains(text, "applied:") {
+		t.Fatalf("propose output mentions a queued or applied change: %q", text)
 	}
 }
 
 // TestStatedProposalNeverAutoApplies: an agent can label its own
-// guess "stated". Even with a graduated label key (ten prior clean
-// human approvals), a stated MCP proposal only stores the fact and
-// queues the copies: the target file is never written automatically.
+// guess "stated". Storing it never writes the target repo: the copy
+// is only reported as stale, the file keeps the old value.
 func TestStatedProposalNeverAutoApplies(t *testing.T) {
 	home, repoPath := newEnv(t)
-	now := time.Now()
 	cs, ctx := connect(t, home)
-
-	// Graduate the label key the next change will carry (the same
-	// class as TestSessionStartReportsAndCaps: doc target, stated
-	// origin, site repo role, exact shape).
-	labels := ledger.Labels{Kind: "service", Origin: "stated", Target: "doc", Shape: "exact", RepoRole: "site"}
-	rs, err := repos.Load(home)
-	if err != nil {
-		t.Fatalf("repos.Load: %v", err)
-	}
-	var repoID string
-	for id, r := range rs {
-		if filepath.Base(r.Path) == "app" {
-			repoID = id
-		}
-	}
-	if repoID == "" {
-		t.Fatal("no tracked repo with base name app")
-	}
-	for i := 0; i < 10; i++ {
-		if err := ledger.Append(home, ledger.Outcome{
-			ChangeID: fmt.Sprintf("seed-%02d", i),
-			Labels:   labels,
-			Decision: "approved",
-			By:       "human",
-			At:       now.Add(-time.Duration(i+1) * time.Hour),
-			Repo:     repoID,
-		}); err != nil {
-			t.Fatalf("ledger.Append: %v", err)
-		}
-	}
-	// Age the target file past the quiet window, so the automatic
-	// path would be able to write it — the only thing that may stop
-	// the write is the queue, not the window.
-	ts := now.Add(-time.Hour)
-	if err := os.Chtimes(filepath.Join(repoPath, "notes.txt"), ts, ts); err != nil {
-		t.Fatalf("chtimes: %v", err)
-	}
 
 	text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "stated",
@@ -276,32 +228,21 @@ func TestStatedProposalNeverAutoApplies(t *testing.T) {
 	if strings.Contains(text, "applied:") {
 		t.Fatalf("propose output auto-applied a copy: %q", text)
 	}
-	if !strings.Contains(text, "queued:") {
-		t.Fatalf("propose output has no queued line: %q", text)
+	if !strings.Contains(text, "stale:") {
+		t.Fatalf("propose output does not report the stale copy: %q", text)
 	}
 	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
 	if err != nil {
 		t.Fatalf("read notes.txt: %v", err)
 	}
 	if string(data) != "the port is 8080\n" {
-		t.Fatalf("notes.txt = %q, want it unchanged (agent changes never auto-apply)", string(data))
-	}
-	ps, err := propagate.Pending(home)
-	if err != nil {
-		t.Fatalf("propagate.Pending: %v", err)
-	}
-	if len(ps) != 1 {
-		t.Fatalf("pending changes = %d, want 1", len(ps))
-	}
-	if ps[0].Why != "proposed by an agent: needs approval" {
-		t.Fatalf("pending Why = %q, want the agent-queue reason", ps[0].Why)
+		t.Fatalf("notes.txt = %q, want it unchanged (storing a fact never writes the repo)", string(data))
 	}
 }
 
 // TestProposeInferredDoesNotChangeFact: an origin inferred proposal
-// only queues the proposed fact; the fact, the target file and the
-// pending change queue are all untouched, and the reply points the
-// user at the CLI approval command.
+// only queues the proposed fact; the fact and the target file are
+// untouched, and the reply points the user at the CLI approval command.
 func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 	home, repoPath := newEnv(t)
 	cs, ctx := connect(t, home)
@@ -333,20 +274,13 @@ func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 	if f.Value != "8080" {
 		t.Fatalf("fact value = %q, want the unchanged 8080", f.Value)
 	}
-	// The target file is untouched and nothing is in the change queue.
+	// The target file is untouched.
 	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
 	if err != nil {
 		t.Fatalf("read notes.txt: %v", err)
 	}
 	if string(data) != "the port is 8080\n" {
 		t.Fatalf("notes.txt = %q, want it unchanged", string(data))
-	}
-	ps, err := propagate.Pending(home)
-	if err != nil {
-		t.Fatalf("propagate.Pending: %v", err)
-	}
-	if len(ps) != 0 {
-		t.Fatalf("pending changes = %d, want none", len(ps))
 	}
 	// The proposal is queued for a human.
 	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); err != nil {
@@ -513,7 +447,7 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 		t.Fatalf("facts.Set: %v", err)
 	}
 	// Approving the stale proposal must be refused.
-	if _, _, err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
+	if err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
 		t.Fatal("ApproveFact accepted a proposal whose base value is stale, want a refusal")
 	} else if want := "stale: fact-app.port changed from 8080 to 8081 since the proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
 		t.Fatalf("ApproveFact error = %q, want it to carry %q", err, want)
@@ -532,7 +466,7 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 // TestSessionStartRedactsSecret: a hand-edited fact whose value
 // matches a secret pattern must not reach the session-start or pending
 // output: those surfaces feed agent context, so the secret would be
-// leaked into it. The queued change's new text is hidden instead.
+// leaked into it.
 func TestSessionStartRedactsSecret(t *testing.T) {
 	home, _ := newEnv(t)
 	cs, ctx := connect(t, home)
@@ -547,18 +481,6 @@ func TestSessionStartRedactsSecret(t *testing.T) {
 	if err := store.WriteJSON(filepath.Join(home, "facts", "app.port.json"), cur); err != nil {
 		t.Fatalf("WriteJSON: %v", err)
 	}
-	// Plan + Apply for the hand-edited fact: the inferred origin is a
-	// hard floor, so the copy is queued for a human and the queue
-	// holds the secret as its new text.
-	changes, perr := propagate.Plan(home, "app.port")
-	if perr != nil {
-		t.Fatalf("propagate.Plan: %v", perr)
-	}
-	if _, queued, aerr := propagate.Apply(home, changes, time.Now()); aerr != nil {
-		t.Fatalf("propagate.Apply: %v", aerr)
-	} else if len(queued) != 1 {
-		t.Fatalf("queued changes = %d, want 1", len(queued))
-	}
 	for _, name := range []string{"memorai_session_start", "memorai_pending"} {
 		got, isErr := callTool(t, ctx, cs, name, nil)
 		if isErr {
@@ -566,9 +488,6 @@ func TestSessionStartRedactsSecret(t *testing.T) {
 		}
 		if strings.Contains(got, secret) {
 			t.Fatalf("%s leaked the secret value: %s", name, got)
-		}
-		if !strings.Contains(got, "[hidden]") {
-			t.Fatalf("%s did not hide the secret value: %s", name, got)
 		}
 	}
 }
@@ -606,8 +525,8 @@ func TestProposeRedactsOldValue(t *testing.T) {
 
 // TestApproveFactAppliesProposal is the human side of an inferred
 // proposal: memorai approve fact-<id> stores the proposed fact with
-// origin inferred, queues every copy (inferred never auto-applies)
-// and removes the proposal.
+// origin inferred and removes the proposal. It never writes the
+// target repo.
 func TestApproveFactAppliesProposal(t *testing.T) {
 	home, repoPath := newEnv(t)
 	cs, ctx := connect(t, home)
@@ -618,8 +537,7 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
 	now := time.Now()
-	applied, queued, err := propagate.ApproveFact(home, "fact-app.port", now)
-	if err != nil {
+	if err := propagate.ApproveFact(home, "fact-app.port", now); err != nil {
 		t.Fatalf("ApproveFact: %v", err)
 	}
 	f, err := facts.Get(home, "app.port")
@@ -632,10 +550,6 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 	if f.Origin != "inferred" {
 		t.Fatalf("fact origin = %q, want inferred", f.Origin)
 	}
-	// Inferred never auto-applies: the copy is queued for a human.
-	if len(applied) != 0 || len(queued) != 1 {
-		t.Fatalf("applied = %d, queued = %d, want 0 and 1", len(applied), len(queued))
-	}
 	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
 		t.Fatalf("the approved proposal was not removed (stat err = %v)", err)
 	}
@@ -644,10 +558,10 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 		t.Fatalf("read notes.txt: %v", err)
 	}
 	if string(data) != "the port is 8080\n" {
-		t.Fatalf("notes.txt = %q, want it unchanged until the copy is approved", string(data))
+		t.Fatalf("notes.txt = %q, want it unchanged (approval never writes the repo)", string(data))
 	}
 	// Approving again must fail: the proposal is gone.
-	if _, _, err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
+	if err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
 		t.Fatal("second ApproveFact succeeded, want an error")
 	}
 }

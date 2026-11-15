@@ -1,11 +1,11 @@
-// Package cli implements the memorai command-line interface: every
-// phase-1 command, driven by one Run. Exit codes: 0 success, 1 failure
-// or findings, 2 usage error. Commands that own their locking (facts,
-// propagate, ledger) are called without holding the home lock; the CLI
-// takes the lock itself only for the writes those packages do not
-// lock: repos.Save, repos.SetRole and the session-start timestamp.
-// session-start alone never fails the session: its errors are one
-// line on stdout and the exit code stays 0.
+// Package cli implements the memorai command-line interface. Exit
+// codes: 0 success, 1 failure or findings, 2 usage error. Commands
+// that own their locking (facts, propagate) are called without
+// holding the home lock; the CLI takes the lock itself only for the
+// writes those packages do not lock: repos.Save and repos.SetRole.
+// memorAI is read-only over the world: every write goes to the data
+// home, never to a target repo. session-start alone never fails the
+// session: its errors are one line on stdout and the exit code stays 0.
 package cli
 
 import (
@@ -15,24 +15,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
-	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
-	"github.com/StefVanG/memorai/internal/rules"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
 // Run executes args against the data home in store.Home() and returns
 // the process exit code. stdout and stderr are the process streams;
-// now is the time commands record and compare against (the quiet
-// window, --since, the session-start stamp).
+// now is the time the commands that store it record (fact set,
+// approve).
 func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 	if len(args) == 0 {
 		usage(stderr)
@@ -60,14 +57,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runApprove(rest, stdout, stderr, now)
 	case "reject":
 		return runReject(rest, stdout, stderr)
-	case "edited":
-		return runEdited(rest, stdout, stderr)
-	case "rules":
-		return runRules(rest, stdout, stderr, now)
-	case "sync":
-		return runSync(rest, stdout, stderr)
-	case "summary":
-		return runSummary(rest, stdout, stderr, now)
+	case "edited", "rules", "sync", "summary":
+		return removedCommand(cmd, stderr)
 	case "session-start":
 		return runSessionStart(rest, stdout, now)
 	case "mcp":
@@ -127,49 +118,12 @@ func usageErr(stderr io.Writer, format string, args ...any) int {
 	return 2
 }
 
-// hiddenLine replaces any line that matches a secret pattern: show
-// output is read by agents, so raw secret text never leaves the tool.
-const hiddenLine = "[line hidden: matches a secret pattern]"
-
-// secretLine hides s when it matches a secret pattern.
-func secretLine(s string) string {
-	if secrets.Contains(s) {
-		return hiddenLine
-	}
-	return s
-}
-
-// repoBase is the display name of a change's repo: the base name of
-// its path, the repo ID when there is none (a global rule file).
-func repoBase(c propagate.Change) string {
-	if c.RepoPath != "" {
-		if b := filepath.Base(c.RepoPath); b != "." && b != string(filepath.Separator) {
-			return b
-		}
-	}
-	return c.Repo
-}
-
-// targetLabel is where a change writes: <repo base>/<file> for a repo
-// file, the absolute file itself for a global rule file.
-func targetLabel(c propagate.Change) string {
-	if c.RepoPath == "" {
-		return c.File
-	}
-	return filepath.Join(repoBase(c), c.File)
-}
-
-// pendingLine is the one-line summary of a queued change: the ID, the
-// fact, the first edit's old and new value, the location and the
-// reason it waits for a human. Values go through secrets.Redact: the
-// pending report is also what session-start (and the MCP session-start
-// tool) shows an agent, so raw secret text never leaves the tool.
-func pendingLine(p propagate.Change) string {
-	old, fresh := "", ""
-	if len(p.Edits) > 0 {
-		old, fresh = secrets.Redact(p.Edits[0].Old), secrets.Redact(p.Edits[0].New)
-	}
-	return fmt.Sprintf("%s %s %s -> %s in %s (%s)", p.ID, p.FactID, old, fresh, targetLabel(p), p.Why)
+// removedCommand reports a command the phase-0 rework removed:
+// memorAI no longer writes in repos, so there is nothing left for it
+// to do (docs/design.md).
+func removedCommand(cmd string, stderr io.Writer) int {
+	fmt.Fprintf(stderr, "memorai: %q was removed: memorAI no longer writes in repos (see docs/design.md)\n", cmd)
+	return 1
 }
 
 // factProposalLine is the one-line summary of a queued fact proposal:
@@ -183,7 +137,9 @@ func factProposalLine(f facts.Fact) string {
 
 // usage prints the command reference.
 func usage(w io.Writer) {
-	fmt.Fprint(w, `memorai keeps versioned values in sync across your repos.
+	fmt.Fprint(w, `memorai keeps versioned values and reports where they drifted. It
+never writes in your repos: a changed value is stored in the data
+home and its stale copies are reported.
 
 Usage:
   memorai init
@@ -196,13 +152,9 @@ Usage:
   memorai find <literal>
   memorai check
   memorai pending
-  memorai show <id>
-  memorai approve <id>
-  memorai reject <id>
-  memorai edited <id>
-  memorai rules render
-  memorai sync
-  memorai summary [--since 24h]
+  memorai show fact-<id>
+  memorai approve fact-<id>
+  memorai reject fact-<id>
   memorai session-start
   memorai mcp
   memorai guard <repo>
@@ -313,8 +265,10 @@ func runFact(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 }
 
-// runFactSet stores the value and immediately propagates it: the
-// applied and queued changes are printed, one line each.
+// runFactSet stores the value and reports the fact's stale copies:
+// one "stale: <repo>:<path>:<line>: <old> -> <new>" line per copy
+// whose value differs, and exits 0. It never writes a target repo:
+// memorAI reports drift, the owner decides what to do with it.
 func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("fact set", stderr)
 	var kind, origin, evidence string
@@ -336,19 +290,20 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	} else {
 		fmt.Fprintf(stdout, "changed: %s %s -> %s\n", pos[0], secrets.Redact(old.Value), pos[1])
 	}
-	cs, perr := propagate.Plan(home, pos[0])
-	if perr != nil {
-		fmt.Fprintf(stderr, "memorai: %v\n", perr)
+	// The stored fact carries the merged where-used list; report the
+	// copies that drifted from the new value, one line each. Copy
+	// errors (lost patterns, untracked repos) go to stderr; the set
+	// itself succeeded, so the exit code stays 0.
+	cur, err := facts.Get(home, pos[0])
+	if err != nil {
+		return fail(err, stderr)
 	}
-	applied, queued, aerr := propagate.Apply(home, cs, now)
-	if aerr != nil {
-		return fail(aerr, stderr)
+	lines, errs := propagate.StaleCopies(home, cur)
+	for _, e := range errs {
+		fmt.Fprintf(stderr, "memorai: %v\n", e)
 	}
-	for _, c := range applied {
-		fmt.Fprintf(stdout, "applied: %s %s\n", c.ID, targetLabel(c))
-	}
-	for _, c := range queued {
-		fmt.Fprintf(stdout, "queued: %s %s (%s)\n", c.ID, targetLabel(c), c.Why)
+	for _, l := range lines {
+		fmt.Fprintln(stdout, l)
 	}
 	return 0
 }
@@ -508,23 +463,16 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// --- pending / show / approve / reject / edited ---
+// --- pending / show / approve / reject ---
 
-// runPending lists the queued changes and the queued fact proposals,
-// one line each: the user must be able to see every item that awaits a
-// decision, including proposals the agent made.
+// runPending lists the queued fact proposals, one line each: the user
+// must be able to see every item that awaits a decision, including
+// proposals the agent made.
 func runPending(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("pending", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 0 {
 		return usageErr(stderr, "usage: memorai pending")
-	}
-	ps, err := propagate.Pending(store.Home())
-	if err != nil {
-		return fail(err, stderr)
-	}
-	for _, p := range ps {
-		fmt.Fprintln(stdout, pendingLine(p))
 	}
 	fps, err := propagate.FactProposals(store.Home())
 	if err != nil {
@@ -536,298 +484,60 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func pendingByID(home, id string) (*propagate.Change, error) {
-	ps, err := propagate.Pending(home)
-	if err != nil {
-		return nil, err
-	}
-	for i := range ps {
-		if ps[i].ID == id {
-			return &ps[i], nil
-		}
-	}
-	return nil, fmt.Errorf("no pending change %s", id)
-}
-
-// runShow prints a queued change diff-style: the file, then each
-// edit's old and new lines. A line that matches a secret pattern is
-// never printed; the hidden placeholder takes its place. A fact
-// proposal ID (fact-<id>) prints the queued proposal's line instead.
+// runShow prints a queued fact proposal's line. There are no queued
+// changes anymore: memorAI never writes in repos, so the only thing a
+// human reviews is a fact proposal (fact-<id>).
 func runShow(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("show", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai show <id>")
+		return usageErr(stderr, "usage: memorai show fact-<id>")
 	}
-	if strings.HasPrefix(pos[0], "fact-") {
-		f, err := propagate.GetFactProposal(store.Home(), strings.TrimPrefix(pos[0], "fact-"))
-		if err != nil {
-			return fail(err, stderr)
-		}
-		fmt.Fprintln(stdout, factProposalLine(f.Fact))
-		return 0
+	if !strings.HasPrefix(pos[0], "fact-") {
+		return removedCommand("show", stderr)
 	}
-	c, err := pendingByID(store.Home(), pos[0])
+	f, err := propagate.GetFactProposal(store.Home(), strings.TrimPrefix(pos[0], "fact-"))
 	if err != nil {
 		return fail(err, stderr)
 	}
-	showChange(stdout, *c)
+	fmt.Fprintln(stdout, factProposalLine(f.Fact))
 	return 0
 }
 
-// showChange renders one queued change.
-func showChange(w io.Writer, c propagate.Change) {
-	fmt.Fprintf(w, "%s\n", c.File)
-	for _, e := range c.Edits {
-		if e.Line == 0 {
-			// A whole-file edit (a rule change): the lines the edit
-			// removes and adds, diff-style.
-			for _, d := range diffLines(e.Old, e.New) {
-				fmt.Fprintf(w, "%s%s\n", d.op, secretLine(d.text))
-			}
-			continue
-		}
-		oldLine, newLine := lineAround(c, e)
-		fmt.Fprintf(w, "-%d: %s\n", e.Line, secretLine(oldLine))
-		fmt.Fprintf(w, "+%d: %s\n", e.Line, secretLine(newLine))
-	}
-}
-
-// lineAround returns the old line and the new line of a span edit:
-// the file's current line e.Line and that line with the edit applied.
-// When the file cannot be read (or the line is gone), the edit's own
-// span text is shown.
-func lineAround(c propagate.Change, e propagate.Edit) (string, string) {
-	path := c.File
-	if c.RepoPath != "" {
-		path = filepath.Join(c.RepoPath, c.File)
-	}
-	if data, err := os.ReadFile(path); err == nil {
-		lines := strings.Split(string(data), "\n")
-		if e.Line >= 1 && e.Line <= len(lines) {
-			line := lines[e.Line-1]
-			if e.Start >= 0 && e.End <= len(line) {
-				return line, line[:e.Start] + e.New + line[e.End:]
-			}
-			return line, e.New
-		}
-	}
-	return e.Old, e.New
-}
-
-// diffLine is one line of a whole-file diff.
-type diffLine struct {
-	op   string // "-", "+" or " "
-	text string
-}
-
-// diffLines returns the line diff of old and new: removed lines with
-// "-", added lines with "+", unchanged lines with " ".
-func diffLines(old, new string) []diffLine {
-	a := strings.Split(old, "\n")
-	b := strings.Split(new, "\n")
-	n, m := len(a), len(b)
-	// LCS table, filled bottom-up.
-	lcs := make([][]int, n+1)
-	for i := range lcs {
-		lcs[i] = make([]int, m+1)
-	}
-	for i := n - 1; i >= 0; i-- {
-		for j := m - 1; j >= 0; j-- {
-			if a[i] == b[j] {
-				lcs[i][j] = lcs[i+1][j+1] + 1
-			} else if lcs[i+1][j] >= lcs[i][j+1] {
-				lcs[i][j] = lcs[i+1][j]
-			} else {
-				lcs[i][j] = lcs[i][j+1]
-			}
-		}
-	}
-	var out []diffLine
-	i, j := 0, 0
-	for i < n && j < m {
-		switch {
-		case a[i] == b[j]:
-			out = append(out, diffLine{" ", a[i]})
-			i++
-			j++
-		case lcs[i+1][j] >= lcs[i][j+1]:
-			out = append(out, diffLine{"-", a[i]})
-			i++
-		default:
-			out = append(out, diffLine{"+", b[j]})
-			j++
-		}
-	}
-	for ; i < n; i++ {
-		out = append(out, diffLine{"-", a[i]})
-	}
-	for ; j < m; j++ {
-		out = append(out, diffLine{"+", b[j]})
-	}
-	return out
-}
-
+// runApprove stores the queued fact proposal fact-<id> as the human
+// decided: the fact is set (origin inferred) and the proposal is
+// removed. Nothing in a target repo is touched.
 func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("approve", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai approve <id>")
+		return usageErr(stderr, "usage: memorai approve fact-<id>")
 	}
-	home := store.Home()
-	if strings.HasPrefix(pos[0], "fact-") {
-		// A queued fact proposal from the MCP server: the user
-		// approves the value itself, and the copies are handled by
-		// the plan (the ledger and its hard floors decide each one).
-		applied, queued, err := propagate.ApproveFact(home, pos[0], now)
-		if err != nil {
-			return fail(err, stderr)
-		}
-		fmt.Fprintf(stdout, "approved: %s\n", pos[0])
-		for _, c := range applied {
-			fmt.Fprintf(stdout, "applied: %s %s\n", c.ID, targetLabel(c))
-		}
-		for _, c := range queued {
-			fmt.Fprintf(stdout, "queued: %s %s (%s)\n", c.ID, targetLabel(c), c.Why)
-		}
-		return 0
+	if !strings.HasPrefix(pos[0], "fact-") {
+		return removedCommand("approve", stderr)
 	}
-	if err := propagate.Approve(home, pos[0], now); err != nil {
+	if err := propagate.ApproveFact(store.Home(), pos[0], now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "approved: %s\n", pos[0])
 	return 0
 }
 
+// runReject removes the queued fact proposal fact-<id> so the value is
+// never stored. Nothing in a target repo is touched.
 func runReject(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("reject", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai reject <id>")
+		return usageErr(stderr, "usage: memorai reject fact-<id>")
 	}
-	if strings.HasPrefix(pos[0], "fact-") {
-		// A queued fact proposal from the MCP server: reject it so
-		// the value is never stored. No change is involved, so no
-		// ledger outcome is recorded.
-		if err := propagate.RejectFact(store.Home(), pos[0]); err != nil {
-			return fail(err, stderr)
-		}
-		fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
-		return 0
+	if !strings.HasPrefix(pos[0], "fact-") {
+		return removedCommand("reject", stderr)
 	}
-	if err := propagate.Reject(store.Home(), pos[0]); err != nil {
+	if err := propagate.RejectFact(store.Home(), pos[0]); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
-	return 0
-}
-
-func runEdited(rest []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("edited", stderr)
-	pos, err := parseArgs(fs, rest)
-	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai edited <id>")
-	}
-	if err := propagate.MarkEdited(store.Home(), pos[0]); err != nil {
-		return fail(err, stderr)
-	}
-	fmt.Fprintf(stdout, "edited: %s\n", pos[0])
-	return 0
-}
-
-// --- rules ---
-
-func runRules(rest []string, stdout, stderr io.Writer, now time.Time) int {
-	if len(rest) == 0 || rest[0] != "render" {
-		return usageErr(stderr, "usage: memorai rules render")
-	}
-	fs := newFlagSet("rules render", stderr)
-	pos, err := parseArgs(fs, rest[1:])
-	if err != nil || len(pos) != 0 {
-		return usageErr(stderr, "usage: memorai rules render")
-	}
-	home := store.Home()
-	cfg, err := store.LoadConfig(home)
-	if err != nil {
-		return fail(err, stderr)
-	}
-	cs, perr := rules.Plan(home, cfg)
-	if perr != nil {
-		// A damaged section refuses its own file; the other planned
-		// files still go through.
-		fmt.Fprintf(stderr, "memorai: %v\n", perr)
-	}
-	applied, queued, aerr := propagate.Apply(home, cs, now)
-	if aerr != nil {
-		return fail(aerr, stderr)
-	}
-	for _, c := range applied {
-		fmt.Fprintf(stdout, "applied: %s %s\n", c.ID, targetLabel(c))
-	}
-	for _, c := range queued {
-		fmt.Fprintf(stdout, "queued: %s %s (%s)\n", c.ID, targetLabel(c), c.Why)
-	}
-	return 0
-}
-
-// --- sync ---
-
-func runSync(rest []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("sync", stderr)
-	pos, err := parseArgs(fs, rest)
-	if err != nil || len(pos) != 0 {
-		return usageErr(stderr, "usage: memorai sync")
-	}
-	n, err := propagate.SyncReverts(store.Home())
-	if err != nil {
-		return fail(err, stderr)
-	}
-	fmt.Fprintf(stdout, "reverts: %d\n", n)
-	return 0
-}
-
-// --- summary ---
-
-// runSummary lists the auto outcomes since now-since, grouped by repo.
-func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
-	fs := newFlagSet("summary", stderr)
-	sinceStr := fs.String("since", "24h", "report auto outcomes from this long ago")
-	pos, err := parseArgs(fs, rest)
-	if err != nil || len(pos) != 0 {
-		return usageErr(stderr, "usage: memorai summary [--since 24h]")
-	}
-	d, err := time.ParseDuration(*sinceStr)
-	if err != nil || d <= 0 {
-		return usageErr(stderr, "invalid --since %q (want a duration like 24h)", *sinceStr)
-	}
-	outs, err := ledger.Load(store.Home())
-	if err != nil {
-		return fail(err, stderr)
-	}
-	since := now.Add(-d)
-	byRepo := map[string][]ledger.Outcome{}
-	for _, o := range outs {
-		if o.Decision != "auto" || o.At.Before(since) {
-			continue
-		}
-		byRepo[o.Repo] = append(byRepo[o.Repo], o)
-	}
-	repoIDs := make([]string, 0, len(byRepo))
-	for r := range byRepo {
-		repoIDs = append(repoIDs, r)
-	}
-	sort.Strings(repoIDs)
-	for _, r := range repoIDs {
-		list := byRepo[r]
-		fmt.Fprintf(stdout, "%s: %d auto\n", r, len(list))
-		for _, o := range list {
-			commit := o.Commit
-			if len(commit) > 12 {
-				commit = commit[:12]
-			}
-			fmt.Fprintf(stdout, "  %s %s %s\n", o.ChangeID, commit, o.At.Format("2006-01-02 15:04"))
-		}
-	}
 	return 0
 }
 

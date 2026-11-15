@@ -5,9 +5,9 @@
 //
 // The server has no approve, reject or edited tool: approvals are
 // human-only, through the CLI (memorai approve|reject), so an agent
-// can never approve its own proposal. Writes to target repos happen
-// only through facts.Set + propagate.Plan + propagate.Apply for origin
-// stated, where the trust ledger and its hard floors decide each copy.
+// can never approve its own proposal. The server never writes a
+// target repo either: a stated proposal stores the fact and reports
+// its stale copies, an inferred proposal is queued for the user.
 package mcpserver
 
 import (
@@ -67,7 +67,7 @@ func New(home string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "memorai", Version: Version}, nil)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_session_start",
-		Description: "Report auto-applied changes, pending changes and drift since the last session start.",
+		Description: "Report the open fact proposals and the drift. memorAI reports stale copies and never edits repos.",
 	}, sessionStartHandler(home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_get",
@@ -79,7 +79,7 @@ func New(home string) *mcp.Server {
 	}, factSearchHandler(home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_propose",
-		Description: "Propose a fact value. Origin stated stores and propagates it now (the trust ledger decides each copy); origin inferred only queues it for the user's approval.",
+		Description: "Propose a fact value. Origin stated stores the fact now and reports its stale copies; origin inferred queues it for the user's approval. memorAI reports stale copies and never edits repos.",
 	}, factProposeHandler(home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_find",
@@ -87,7 +87,7 @@ func New(home string) *mcp.Server {
 	}, findHandler(home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_pending",
-		Description: "List the changes queued for a human, with the reminder that only the user can approve or reject them.",
+		Description: "List the fact proposals queued for a human, with the reminder that only the user can approve or reject them. memorAI reports stale copies and never edits repos.",
 	}, pendingHandler(home))
 	return s
 }
@@ -212,11 +212,11 @@ type factProposeIn struct {
 }
 
 // factProposeHandler is the only tool that can change a fact. Origin
-// stated runs the same flow as the CLI's fact set — Set + Plan +
-// Apply, the trust ledger and its hard floors decide each copy. Origin
-// inferred never writes a target: the proposed fact is queued for the
-// user's approval (memorai approve fact-<id>). Values matching a
-// secret pattern are refused for both origins.
+// stated stores the fact now and reports its stale copies; origin
+// inferred never stores anything: the proposed fact is queued for the
+// user's approval (memorai approve fact-<id>). Neither origin writes
+// a target repo: memorAI reports stale copies, it never edits them.
+// Values matching a secret pattern are refused for both origins.
 func factProposeHandler(home string) mcp.ToolHandlerFor[factProposeIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in factProposeIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" || in.Value == "" || in.Kind == "" || in.Origin == "" {
@@ -240,7 +240,6 @@ func factProposeHandler(home string) mcp.ToolHandlerFor[factProposeIn, any] {
 				return nil, nil, fmt.Errorf("memorai: %s for fact %s matches a secret pattern", field, in.ID)
 			}
 		}
-		now := time.Now()
 		if in.Origin == "inferred" {
 			if err := queueProposedFact(home, in.ID, in.Kind, in.Value, in.Evidence); err != nil {
 				return nil, nil, err
@@ -249,7 +248,7 @@ func factProposeHandler(home string) mcp.ToolHandlerFor[factProposeIn, any] {
 			return textResult(msg), nil, nil
 		}
 		f := facts.Fact{ID: in.ID, Kind: in.Kind, Value: in.Value, Origin: "stated", Evidence: in.Evidence}
-		old, err := facts.Set(home, f, now)
+		old, err := facts.Set(home, f, time.Now())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -261,19 +260,18 @@ func factProposeHandler(home string) mcp.ToolHandlerFor[factProposeIn, any] {
 			// hand-edited secret old value must be hidden there.
 			lines = append(lines, fmt.Sprintf("changed: %s %s -> %s", in.ID, secrets.Redact(old.Value), in.Value))
 		}
-		cs, perr := propagate.Plan(home, in.ID)
-		if perr != nil {
-			lines = append(lines, "plan: "+perr.Error())
+		// Report the copies that drifted from the new value; a copy
+		// error (lost pattern, untracked repo) goes into the reply,
+		// never hidden.
+		cur, err := facts.Get(home, in.ID)
+		if err != nil {
+			return nil, nil, err
 		}
-		// Agent-stated is never trusted to auto-apply: the copies go
-		// to the human queue no matter how clean the approval streak.
-		queued, qerr := propagate.QueueAll(home, cs)
-		if qerr != nil {
-			return nil, nil, qerr
+		stale, errs := propagate.StaleCopies(home, cur)
+		for _, e := range errs {
+			lines = append(lines, e.Error())
 		}
-		for _, c := range queued {
-			lines = append(lines, fmt.Sprintf("queued: %s %s (%s)", c.ID, changeTarget(c), c.Why))
-		}
+		lines = append(lines, stale...)
 		return textResult(strings.Join(lines, "\n")), nil, nil
 	}
 }
@@ -282,10 +280,7 @@ func factProposeHandler(home string) mcp.ToolHandlerFor[factProposeIn, any] {
 // and commits the data home, under the home lock. A proposal that is
 // already pending is refused: overwriting it would let a second call
 // change the value a human is about to approve, so the proposal must
-// be approved or rejected first. The proposals live in a separate
-// directory, not in pending/: propagate.Pending reads every
-// pending/*.json as a queued change, and a fact JSON there would show
-// up as a corrupt change in the human's queue.
+// be approved or rejected first.
 func queueProposedFact(home, id, kind, value, evidence string) error {
 	unlock, err := store.Lock(home)
 	if err != nil {
@@ -347,45 +342,24 @@ func findHandler(home string) mcp.ToolHandlerFor[findIn, any] {
 	}
 }
 
-// pendingHandler lists the queued changes and the queued fact
-// proposals with their IDs — and ends with the reminder: the server
-// has no approval tool, the user decides through the CLI.
+// pendingHandler lists the queued fact proposals with their IDs — and
+// ends with the reminder: the server has no approval tool, the user
+// decides through the CLI.
 func pendingHandler(home string) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-		ps, err := propagate.Pending(home)
-		if err != nil {
-			return nil, nil, err
-		}
 		fps, err := propagate.FactProposals(home)
 		if err != nil {
 			return nil, nil, err
 		}
 		var lines []string
-		for _, p := range ps {
-			old, fresh := "", ""
-			if len(p.Edits) > 0 {
-				old, fresh = secrets.Redact(p.Edits[0].Old), secrets.Redact(p.Edits[0].New)
-			}
-			lines = append(lines, fmt.Sprintf("%s %s %s -> %s in %s (%s)",
-				p.ID, p.FactID, old, fresh, changeTarget(p), p.Why))
-		}
 		for _, f := range fps {
 			lines = append(lines, fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)",
 				f.Fact.ID, f.Fact.ID, secrets.Redact(f.Fact.Value), secrets.Redact(f.Fact.Evidence)))
 		}
 		if len(lines) == 0 {
-			lines = append(lines, "no pending changes")
+			lines = append(lines, "no pending proposals")
 		}
 		lines = append(lines, "", reminder)
 		return textResult(strings.Join(lines, "\n")), nil, nil
 	}
-}
-
-// changeTarget is where a change writes: <repo base>/<file> for a repo
-// file, the file itself for a global rule file.
-func changeTarget(c propagate.Change) string {
-	if c.RepoPath != "" {
-		return filepath.Base(c.RepoPath) + "/" + c.File
-	}
-	return c.File
 }

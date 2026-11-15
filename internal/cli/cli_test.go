@@ -15,9 +15,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/facts"
-	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/propagate"
-	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -78,20 +76,10 @@ func mustWrite(t *testing.T, path, content string) {
 	}
 }
 
-// ageFile sets the mtime of path to now-1h, past the 10-minute quiet
-// window, so the target repo accepts a write.
-func ageFile(t *testing.T, path string, now time.Time) {
-	t.Helper()
-	ts := now.Add(-time.Hour)
-	if err := os.Chtimes(path, ts, ts); err != nil {
-		t.Fatalf("chtimes %s: %v", path, err)
-	}
-}
-
 // mainEnv creates the full CLI environment: a data home initialized
 // through the CLI, a root containing one repo (base name "app") whose
-// notes.txt holds "the port is 8080", the repo tracked with role
-// "site", and the file aged past the quiet window.
+// notes.txt holds "the port is 8080", and the repo tracked with role
+// "site".
 func mainEnv(t *testing.T) (home, repoPath string, now time.Time) {
 	t.Helper()
 	setTestIdentity(t)
@@ -106,7 +94,6 @@ func mainEnv(t *testing.T) (home, repoPath string, now time.Time) {
 	root := t.TempDir()
 	repoPath = filepath.Join(root, "app")
 	newRepo(t, repoPath, map[string]string{"notes.txt": "the port is 8080\n"})
-	ageFile(t, filepath.Join(repoPath, "notes.txt"), now)
 
 	cfg, err := store.LoadConfig(home)
 	if err != nil {
@@ -125,90 +112,10 @@ func mainEnv(t *testing.T) (home, repoPath string, now time.Time) {
 	return home, repoPath, now
 }
 
-// queuedID extracts the change ID from the first "queued: <id> ..."
-// line of s.
-func queuedID(t *testing.T, s string) string {
-	t.Helper()
-	for _, line := range strings.Split(s, "\n") {
-		if strings.HasPrefix(line, "queued: ") {
-			return strings.Fields(line)[1]
-		}
-	}
-	t.Fatalf("no queued line in %q", s)
-	return ""
-}
-
-// TestFactSetQueuesAndApprove is the end-to-end flow: init, repos
-// scan, repos role, use add, fact set (queues the change), pending,
-// approve — and the target file must hold the new value. The fact set
-// calls put their flags AFTER the positionals, as the interface
-// documents.
-func TestFactSetQueuesAndApprove(t *testing.T) {
-	_, repoPath, now := mainEnv(t)
-	var out, errOut bytes.Buffer
-
-	// The fact exists with the current value: no copies registered
-	// yet, so nothing is planned.
-	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
-		"--kind", "service", "--origin", "stated", "--evidence", "notes.txt"},
-		&out, &errOut, now); rc != 0 {
-		t.Fatalf("fact set (initial) exited %d: %s", rc, errOut.String())
-	}
-	// Register the copy where the value is written.
-	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
-		`port is (?P<v>\d+)`}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("use add exited %d: %s", rc, errOut.String())
-	}
-	// In sync: check passes quietly.
-	out.Reset()
-	errOut.Reset()
-	if rc := cli.Run([]string{"check"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("check (in sync) exited %d: %s", rc, out.String()+errOut.String())
-	}
-	// The value changes: with no approval streak the change must be
-	// queued, not applied.
-	if rc := cli.Run([]string{"fact", "set", "app.port", "9090",
-		"--kind", "service", "--origin", "stated", "--evidence", "notes.txt"},
-		&out, &errOut, now); rc != 0 {
-		t.Fatalf("fact set (change) exited %d: %s", rc, errOut.String())
-	}
-	if !strings.Contains(out.String(), "queued:") {
-		t.Fatalf("fact set printed no queued line: %q", out.String())
-	}
-	id := queuedID(t, out.String())
-
-	// The queue holds exactly this change.
-	out.Reset()
-	errOut.Reset()
-	if rc := cli.Run([]string{"pending"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("pending exited %d: %s", rc, errOut.String())
-	}
-	if !strings.Contains(out.String(), id) {
-		t.Fatalf("pending output missing the change id: %q", out.String())
-	}
-
-	// Approve: the target file must change.
-	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("approve exited %d: %s", rc, errOut.String())
-	}
-	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
-	if err != nil {
-		t.Fatalf("read notes.txt: %v", err)
-	}
-	if string(data) != "the port is 9090\n" {
-		t.Fatalf("notes.txt = %q, want the approved value 9090", string(data))
-	}
-	// Nothing is queued anymore: approving again must fail.
-	errOut.Reset()
-	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc == 0 {
-		t.Fatal("second approve succeeded; the change was already applied")
-	}
-}
-
 // TestApproveFactProposal is the human side of an MCP inferred
 // proposal: the server queues it in pending-facts/<id>.json, and
-// `memorai approve fact-<id>` stores the fact with origin inferred
-// and queues every copy (inferred never auto-applies).
+// `memorai approve fact-<id>` stores the fact with origin inferred and
+// removes the proposal — it never writes the target repo.
 func TestApproveFactProposal(t *testing.T) {
 	home, repoPath, now := mainEnv(t)
 	var out, errOut bytes.Buffer
@@ -244,9 +151,6 @@ func TestApproveFactProposal(t *testing.T) {
 	if !strings.Contains(s, "approved: fact-app.port") {
 		t.Fatalf("approve output %q does not confirm the approval", s)
 	}
-	if !strings.Contains(s, "queued:") {
-		t.Fatalf("approve output %q: the inferred copy must be queued, not auto-applied", s)
-	}
 	f, err := facts.Get(home, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
@@ -259,7 +163,7 @@ func TestApproveFactProposal(t *testing.T) {
 		t.Fatalf("read notes.txt: %v", err)
 	}
 	if string(data) != "the port is 8080\n" {
-		t.Fatalf("notes.txt = %q, want it unchanged until the copy is approved", string(data))
+		t.Fatalf("notes.txt = %q, want it unchanged (approval stores the fact, it never writes the repo)", string(data))
 	}
 	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
 		t.Fatalf("the approved proposal was not removed (stat err = %v)", err)
@@ -455,8 +359,8 @@ func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
 	}
 }
 
-// TestSessionStartQuietWhenNothing: an initialized home with no repos
-// activity prints nothing and exits 0, and stamps its run.
+// TestSessionStartQuietWhenNothing: an initialized home with no
+// proposals and no drift prints nothing and exits 0.
 func TestSessionStartQuietWhenNothing(t *testing.T) {
 	setTestIdentity(t)
 	now := time.Now()
@@ -474,10 +378,7 @@ func TestSessionStartQuietWhenNothing(t *testing.T) {
 	if out.String() != "" {
 		t.Fatalf("session-start printed %q, want nothing", out.String())
 	}
-	if _, err := os.Stat(filepath.Join(home, "ledger", "last-session-start")); err != nil {
-		t.Fatalf("the run was not stamped: %v", err)
-	}
-	// A second run is quiet as well: the baseline is now this run.
+	// A second run is quiet as well.
 	out.Reset()
 	errOut.Reset()
 	if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
@@ -508,95 +409,25 @@ func TestSessionStartNeverFails(t *testing.T) {
 	}
 }
 
-// TestSessionStartReportsAndCaps: a real auto-apply (seeded with ten
-// approvals so the ledger lets it run) is reported as an auto commit;
-// a queue of 45 changes caps the report at 40 lines ending with the
-// "… more" line.
+// TestSessionStartReportsAndCaps: the open fact proposals are
+// reported with a count, and a queue of 45 proposals caps the report
+// at 40 lines ending with the "… more" line.
 func TestSessionStartReportsAndCaps(t *testing.T) {
-	home, repoPath, now := mainEnv(t)
+	home, _, now := mainEnv(t)
 	var out, errOut bytes.Buffer
 
-	// The fact exists with the current value and the copy is
-	// registered, so the next value change has something to drift.
-	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("fact set (initial) exited %d: %s", rc, errOut.String())
+	// Queue 45 proposals by hand: the report caps at 40 lines.
+	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
+		t.Fatalf("mkdir pending-facts: %v", err)
 	}
-	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
-		`port is (?P<v>\d+)`}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("use add exited %d: %s", rc, errOut.String())
-	}
-
-	// Seed ten clean approvals for the label key the next change
-	// will carry, so the ledger applies it automatically.
-	rs, err := repos.Load(home)
-	if err != nil {
-		t.Fatalf("repos.Load: %v", err)
-	}
-	var repoID string
-	for id, r := range rs {
-		if filepath.Base(r.Path) == "app" {
-			repoID = id
-		}
-	}
-	if repoID == "" {
-		t.Fatalf("no tracked repo with base name app")
-	}
-	labels := ledger.Labels{Kind: "service", Origin: "stated", Target: "doc", Shape: "exact", RepoRole: "site"}
-	for i := 0; i < 10; i++ {
-		if err := ledger.Append(home, ledger.Outcome{
-			ChangeID: fmt.Sprintf("seed-%02d", i),
-			Labels:   labels,
-			Decision: "approved",
-			By:       "human",
-			At:       now.Add(-time.Duration(i+1) * time.Hour),
-			Repo:     repoID,
-		}); err != nil {
-			t.Fatalf("ledger.Append: %v", err)
-		}
-	}
-
-	// fact set 8081, one minute before the session runs: the copy
-	// drifts and the streak applies it, so the auto commit lands
-	// strictly before the session-start baseline.
-	nowAuto := now.Add(-time.Minute)
-	if rc := cli.Run([]string{"fact", "set", "app.port", "8081",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, nowAuto); rc != 0 {
-		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
-	}
-	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
-	if err != nil {
-		t.Fatalf("read notes.txt: %v", err)
-	}
-	if string(data) != "the port is 8081\n" {
-		t.Fatalf("notes.txt = %q, want the auto-applied value 8081", string(data))
-	}
-
-	// First session-start (no timestamp yet): it reports the auto
-	// commit from the last 24 h.
-	out.Reset()
-	errOut.Reset()
-	if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("session-start exited %d: %s", rc, out.String())
-	}
-	if !strings.Contains(out.String(), "auto:") {
-		t.Fatalf("session-start reported no auto commit: %q", out.String())
-	}
-	if strings.Contains(out.String(), "pending:") {
-		t.Fatalf("session-start reported a pending change, want none: %q", out.String())
-	}
-
-	// Queue 45 changes by hand: the report caps at 40 lines.
 	for i := 0; i < 45; i++ {
-		id := fmt.Sprintf("%012x", i)
-		c := propagate.Change{
-			ID: id, FactID: fmt.Sprintf("f%d", i), Repo: repoID,
-			RepoPath: repoPath, File: "f.txt",
-			Edits:   []propagate.Edit{{Line: 1, Start: 0, End: 1, Old: "a", New: "b"}},
-			Created: now, Why: "queued by test",
+		id := fmt.Sprintf("f%02d", i)
+		p := propagate.FactProposal{
+			Fact:      facts.Fact{ID: id, Kind: "service", Value: "1", Origin: "inferred"},
+			BaseValue: "",
 		}
-		if err := store.WriteJSON(filepath.Join(home, "pending", id+".json"), c); err != nil {
-			t.Fatalf("WriteJSON pending: %v", err)
+		if err := store.WriteJSON(filepath.Join(home, "pending-facts", id+".json"), p); err != nil {
+			t.Fatalf("WriteJSON proposal: %v", err)
 		}
 	}
 	out.Reset()
@@ -608,65 +439,13 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 	if len(lines) != 40 {
 		t.Fatalf("session-start printed %d lines, want 40:\n%s", len(lines), out.String())
 	}
-	// 46 report lines (the pending header plus 45 changes) collapse
+	// 46 report lines (the pending header plus 45 proposals) collapse
 	// to 39 content lines and the cap line: 46-39 = 7 more.
 	if want := "… 7 more: run memorai pending"; lines[39] != want {
 		t.Fatalf("line 40 = %q, want %q", lines[39], want)
 	}
 	if !strings.Contains(lines[0], "pending: 45") {
 		t.Fatalf("first line %q does not carry the pending count", lines[0])
-	}
-}
-
-// TestShowHidesSecrets: a queued rule change whose rendered section
-// contains a secret-matching line is shown with that line replaced by
-// the hidden placeholder. Plan now refuses to plan a secret body, so
-// the pending change is written directly: it stands for a hand-edited
-// queue entry, which show must still redact.
-func TestShowHidesSecrets(t *testing.T) {
-	setTestIdentity(t)
-	now := time.Now()
-	home := t.TempDir()
-	t.Setenv("MEMORAI_HOME", home)
-	var out, errOut bytes.Buffer
-	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("init exited %d: %s", rc, errOut.String())
-	}
-	target := filepath.Join(t.TempDir(), "CLAUDE.md")
-	mustWrite(t, target, "# Agent\n")
-
-	// Built at runtime so the source line itself matches no rule.
-	id := "deadbeefcafe"
-	c := propagate.Change{
-		ID:     id,
-		File:   target,
-		Edits:  []propagate.Edit{{Old: "# Agent\n", New: "# Agent\n\ntoken = abcdef" + "123456\nplain rule\n"}},
-		Labels: ledger.Labels{Kind: "rule", Origin: "stated", Target: "live_config", Shape: "new", RepoRole: "global"},
-	}
-	if err := os.MkdirAll(filepath.Join(home, "pending"), 0o755); err != nil {
-		t.Fatalf("mkdir pending: %v", err)
-	}
-	if err := store.WriteJSON(filepath.Join(home, "pending", id+".json"), c); err != nil {
-		t.Fatalf("write pending: %v", err)
-	}
-
-	out.Reset()
-	errOut.Reset()
-	if rc := cli.Run([]string{"show", id}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("show exited %d: %s", rc, errOut.String())
-	}
-	s := out.String()
-	if strings.Contains(s, "abcdef123456") {
-		t.Fatalf("show printed a secret-matching line: %s", s)
-	}
-	if !strings.Contains(s, "[line hidden: matches a secret pattern]") {
-		t.Fatalf("show did not hide the secret line: %s", s)
-	}
-	if !strings.Contains(s, target) {
-		t.Fatalf("show did not print the file: %s", s)
-	}
-	if !strings.Contains(s, "plain rule") {
-		t.Fatalf("show dropped the non-secret line: %s", s)
 	}
 }
 

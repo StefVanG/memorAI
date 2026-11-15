@@ -17,24 +17,13 @@ import (
 type Config struct {
 	Roots               []string `json:"roots"`
 	LiveConfigDirs      []string `json:"live_config_dirs"`
-	QuietMinutes        int      `json:"quiet_minutes"`
 	GraduationThreshold int      `json:"graduation_threshold"`
-	GlobalRuleFiles     []string `json:"global_rule_files"`
-	RepoRuleFiles       []string `json:"repo_rule_files"`
 	PrivateTerms        []string `json:"private_terms"`
 }
 
 func defaultConfig() Config {
 	return Config{
-		QuietMinutes:        10,
 		GraduationThreshold: 10,
-		RepoRuleFiles: []string{
-			"CLAUDE.md",
-			".claude/CLAUDE.md",
-			"AGENTS.md",
-			"QWEN.md",
-			".qwen/QWEN.md",
-		},
 	}
 }
 

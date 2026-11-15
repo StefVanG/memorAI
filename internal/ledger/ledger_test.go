@@ -1,15 +1,12 @@
 package ledger
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/StefVanG/memorai/internal/store"
 )
 
 func labelsWith(role string) Labels {
@@ -162,94 +159,6 @@ func TestIsCredentialPath(t *testing.T) {
 			t.Errorf("IsCredentialPath(%q) = true, want false", want)
 		}
 	}
-}
-
-func TestAppendLoadRoundTrip(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
-	}
-	if got, err := Load(home); err != nil || len(got) != 0 {
-		t.Fatalf("Load on fresh home = %d outcomes, err %v; want 0, nil", len(got), err)
-	}
-	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
-	a := Outcome{ChangeID: "c1", Labels: labelsWith("site"), Decision: "approved", By: "human", At: base, Repo: "r1", Commit: "abc"}
-	b := Outcome{ChangeID: "c2", Labels: labelsWith("docs"), Decision: "reverted", By: "human", At: base.Add(time.Hour), Repo: "r1", Commit: "def"}
-	if err := Append(home, a); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	if err := Append(home, b); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	got, err := Load(home)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("Load returned %d outcomes, want 2", len(got))
-	}
-	if got[0].ChangeID != "c1" || got[1].ChangeID != "c2" {
-		t.Fatalf("Load order = %q, %q; want append order c1, c2", got[0].ChangeID, got[1].ChangeID)
-	}
-	if got[0].At != a.At || got[1].Decision != "reverted" {
-		t.Errorf("Load round trip lost data: %+v %+v", got[0], got[1])
-	}
-}
-
-func TestAppendHeldDoesNotLock(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
-	}
-	// The caller of AppendHeld holds the home lock already; if
-	// AppendHeld took it again it would deadlock (flock is per open
-	// file), so it must return quickly.
-	unlock, err := store.Lock(home)
-	if err != nil {
-		t.Fatalf("store.Lock: %v", err)
-	}
-	defer unlock()
-	done := make(chan error, 1)
-	go func() {
-		done <- AppendHeld(home, Outcome{ChangeID: "c1", Labels: labelsWith("site"), Decision: "auto", By: "policy"})
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("AppendHeld: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("AppendHeld did not return within 1 s while the lock was held; it must not lock")
-	}
-	got, err := Load(home)
-	if err != nil || len(got) != 1 || got[0].ChangeID != "c1" {
-		t.Fatalf("Load after AppendHeld = %d outcomes, err %v; want the one outcome c1", len(got), err)
-	}
-}
-
-func TestLoadNamesCorruptLine(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
-	}
-	path := filepath.Join(home, "ledger", "outcomes.jsonl")
-	line1, _ := jsonLine(t, Outcome{ChangeID: "c1", Labels: labelsWith("site"), Decision: "approved", By: "human", Repo: "r1"})
-	// jsonLine ends its line with "\n", so the corrupt line is line 2.
-	if err := os.WriteFile(path, []byte(line1+"{not json}\n"), 0o644); err != nil {
-		t.Fatalf("write ledger: %v", err)
-	}
-	if _, err := Load(home); err == nil || !strings.Contains(err.Error(), "2") {
-		t.Fatalf("Load err = %v, want an error naming line 2", err)
-	}
-}
-
-func jsonLine(t *testing.T, o Outcome) (string, error) {
-	t.Helper()
-	var b strings.Builder
-	if err := json.NewEncoder(&b).Encode(o); err != nil {
-		return "", err
-	}
-	return b.String(), nil
 }
 
 func TestLabelsKey(t *testing.T) {

@@ -1,20 +1,15 @@
-// Package ledger implements the trust ledger: it records the outcome
-// of every change (approved, edited, rejected, reverted or applied
-// automatically) and decides, per label key, whether a new change in
-// the same class may be applied automatically. A hard floor keeps the
-// decision with a human no matter how long the approval streak is.
+// Package ledger implements the trust ledger: it decides, per label
+// key, whether a change in the same class may be applied automatically
+// given the recorded outcomes. A hard floor keeps the decision with a
+// human no matter how long the approval streak is. This package holds
+// only the decision logic (design §10 reuses it in phase 4); the
+// outcomes it decides on are recorded and stored by the caller.
 package ledger
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/StefVanG/memorai/internal/store"
 )
 
 // Labels describe one class of change. Two changes with the same five
@@ -43,76 +38,6 @@ type Outcome struct {
 	At       time.Time `json:"at"`
 	Repo     string    `json:"repo"`
 	Commit   string    `json:"commit"`
-}
-
-// Append adds o as one JSON line to ledger/outcomes.jsonl while
-// holding the home lock. It syncs the file but does not commit: the
-// calling command commits the data home. Callers that hold the lock
-// already (to commit the ledger line together with other files) must
-// use AppendHeld: flock is per open file, so taking the lock a second
-// time from the same process would deadlock.
-func Append(home string, o Outcome) error {
-	unlock, err := store.Lock(home)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return AppendHeld(home, o)
-}
-
-// AppendHeld writes o as one JSON line to ledger/outcomes.jsonl
-// without taking the home lock: the caller must already hold
-// store.Lock for the duration covering the ledger line and the other
-// files it is committing together. It syncs the file but does not
-// commit.
-func AppendHeld(home string, o Outcome) error {
-	path := filepath.Join(home, "ledger", "outcomes.jsonl")
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("memorai: open ledger: %w", err)
-	}
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(o); err != nil {
-		f.Close()
-		return fmt.Errorf("memorai: encode outcome: %w", err)
-	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		f.Close()
-		return fmt.Errorf("memorai: write ledger: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("memorai: sync ledger: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("memorai: close ledger: %w", err)
-	}
-	return nil
-}
-
-// Load reads every outcome in append order. A missing ledger file is
-// not an error; a corrupt line is, and names its line number.
-func Load(home string) ([]Outcome, error) {
-	path := filepath.Join(home, "ledger", "outcomes.jsonl")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []Outcome{}, nil
-		}
-		return nil, fmt.Errorf("memorai: read ledger: %w", err)
-	}
-	out := []Outcome{}
-	for i, line := range strings.Split(string(data), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var o Outcome
-		if err := json.Unmarshal([]byte(line), &o); err != nil {
-			return nil, fmt.Errorf("memorai: ledger line %d: %w", i+1, err)
-		}
-		out = append(out, o)
-	}
-	return out, nil
 }
 
 // Decide reports whether a change with labels l, new text newText and

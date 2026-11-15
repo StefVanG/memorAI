@@ -51,9 +51,6 @@ func TestInitCreatesLayoutAndGitRepo(t *testing.T) {
 	if cfg.GraduationThreshold != 10 {
 		t.Errorf("GraduationThreshold = %d, want 10", cfg.GraduationThreshold)
 	}
-	if cfg.QuietMinutes != 10 {
-		t.Errorf("QuietMinutes = %d, want 10", cfg.QuietMinutes)
-	}
 	gitRevParse(t, tmp)
 }
 
@@ -66,7 +63,7 @@ func TestInitIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	cfg.QuietMinutes = 42
+	cfg.GraduationThreshold = 42
 	if err := WriteJSON(filepath.Join(tmp, "config.json"), cfg); err != nil {
 		t.Fatalf("WriteJSON: %v", err)
 	}
@@ -77,11 +74,8 @@ func TestInitIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig after second Init: %v", err)
 	}
-	if cfg2.QuietMinutes != 42 {
-		t.Errorf("QuietMinutes = %d after second Init, want 42 (edited config must be preserved)", cfg2.QuietMinutes)
-	}
-	if len(cfg2.RepoRuleFiles) != 5 {
-		t.Errorf("RepoRuleFiles = %v after second Init, want the 5 defaults", cfg2.RepoRuleFiles)
+	if cfg2.GraduationThreshold != 42 {
+		t.Errorf("GraduationThreshold = %d after second Init, want 42 (edited config must be preserved)", cfg2.GraduationThreshold)
 	}
 }
 
