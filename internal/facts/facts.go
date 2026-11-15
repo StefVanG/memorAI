@@ -131,10 +131,11 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-// querier is the read surface currentRow and loadEvidence need from a
+// Querier is the read surface CurrentRow and loadEvidence need from a
 // handle. Both *sql.DB and *sql.Tx satisfy it: Set reads the current
-// row inside its own write transaction, through the tx.
-type querier interface {
+// row inside its own write transaction, through the tx; review reads
+// it through the tx of its own decision write.
+type Querier interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 	QueryRow(query string, args ...any) *sql.Row
 }
@@ -148,7 +149,7 @@ func scanFact(rows rowScanner) (Fact, error) {
 
 // loadEvidence returns every evidence row recorded for the facts row
 // row, in storage order.
-func loadEvidence(q querier, row int64) ([]Evidence, error) {
+func loadEvidence(q Querier, row int64) ([]Evidence, error) {
 	rows, err := q.Query(`SELECT source_class, kind, COALESCE(repo_id, ''), COALESCE(rel_path, ''), `+
 		`COALESCE(adapter, ''), COALESCE(session_fp, ''), COALESCE(fingerprint, ''), observed_at, `+
 		`summary, COALESCE(quote, ''), COALESCE(line_start, 0), COALESCE(line_end, 0), agents_account `+
@@ -172,9 +173,12 @@ func loadEvidence(q querier, row int64) ([]Evidence, error) {
 	return out, rows.Err()
 }
 
-// currentRow returns the current row of key with its evidence, or a
-// zero Fact when the key has none.
-func currentRow(q querier, key string) (Fact, error) {
+// CurrentRow returns the current row of key with its evidence, or a
+// zero Fact when the key has none. The read goes through q (the
+// database handle or a write transaction), so a caller that changes
+// the same key inside its own transaction reads the row as it stands
+// in that transaction (design §3).
+func CurrentRow(q Querier, key string) (Fact, error) {
 	f, err := scanFact(q.QueryRow(
 		`SELECT `+factColumns+` FROM facts WHERE key=? AND status NOT IN ('superseded','retracted')`, key))
 	if err == sql.ErrNoRows {
@@ -193,7 +197,7 @@ func Get(d *db.DB, key string) (Fact, error) {
 	if err := validateID(key); err != nil {
 		return Fact{}, err
 	}
-	f, err := currentRow(d.SQL(), key)
+	f, err := CurrentRow(d.SQL(), key)
 	if err != nil {
 		return Fact{}, err
 	}
@@ -298,25 +302,19 @@ func rowJSON(f Fact) string {
 	return string(b)
 }
 
-// Set stores f as the current row of its key. It validates the key
-// and the source class, refuses secrets in the value, the kind and
-// every evidence summary and quote (the error names the field only,
-// never the value), and requires at least one evidence with a
+// Validate checks f the way Set checks it before the write: the key
+// shape, the source class, secrets in the value, the kind and every
+// evidence summary and quote (the error names the field only, never
+// the value), the evidence kinds, and at least one evidence with a
 // non-empty summary: the record must answer from the store alone
-// (design §2). A changed fact is a new row; the current row becomes
-// superseded with valid_to = now (design §4) — all in one write, so
-// the change and its audit events commit together (design §3).
-// The stored status is always stated-unverified: phase 0 has no
-// verifier, and only a check verifies (design §4, phase 2). A Set
-// with the same value as the current row is a no-op returning the
-// current fact: it changes nothing, so it commits zero changes and
-// adds no audit event.
-func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
+// (design §2). Exported so review can run the same checks on a
+// proposed fact before it becomes a review item.
+func Validate(f Fact) error {
 	if err := validateID(f.Key); err != nil {
-		return old, err
+		return err
 	}
 	if f.SourceClass != "S1" && f.SourceClass != "S2" && f.SourceClass != "S3" {
-		return old, fmt.Errorf("memorai: invalid source class %q for fact %s", f.SourceClass, f.Key)
+		return fmt.Errorf("memorai: invalid source class %q for fact %s", f.SourceClass, f.Key)
 	}
 	// Every string field that will be stored is checked, not only
 	// the value: a fact row is agent-facing storage, and a
@@ -324,30 +322,45 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 	// past the Set boundary. The checks run in a fixed order so the
 	// reported field is deterministic.
 	if secrets.Contains(f.Value) {
-		return old, fmt.Errorf("memorai: value matches a secret pattern; not stored")
+		return fmt.Errorf("memorai: value matches a secret pattern; not stored")
 	}
 	if secrets.Contains(f.Kind) {
-		return old, fmt.Errorf("memorai: kind matches a secret pattern; not stored")
+		return fmt.Errorf("memorai: kind matches a secret pattern; not stored")
 	}
 	summarised := false
 	for i := range f.Evidence {
 		if !evidenceKinds[f.Evidence[i].Kind] {
-			return old, fmt.Errorf("memorai: invalid evidence kind %q", f.Evidence[i].Kind)
+			return fmt.Errorf("memorai: invalid evidence kind %q", f.Evidence[i].Kind)
 		}
 		if secrets.Contains(f.Evidence[i].Summary) {
-			return old, fmt.Errorf("memorai: summary matches a secret pattern; not stored")
+			return fmt.Errorf("memorai: summary matches a secret pattern; not stored")
 		}
 		if secrets.Contains(f.Evidence[i].Quote) {
-			return old, fmt.Errorf("memorai: quote matches a secret pattern; not stored")
+			return fmt.Errorf("memorai: quote matches a secret pattern; not stored")
 		}
 		if strings.TrimSpace(f.Evidence[i].Summary) != "" {
 			summarised = true
 		}
 	}
 	if !summarised {
-		return old, fmt.Errorf("memorai: a fact needs evidence with a summary")
+		return fmt.Errorf("memorai: a fact needs evidence with a summary")
 	}
+	return nil
+}
 
+// SetTx stores f as the current row of its key, inside the already
+// open write transaction tx, and returns the change's audit events:
+// it reads the current row through tx, marks it superseded with
+// valid_to = now when the value changed (design §4), and inserts the
+// new row with its supersedes link and every evidence row. The stored
+// status is always stated-unverified: phase 0 has no verifier, and
+// only a check verifies (design §4, phase 2). A Set with the same
+// value as the current row is a no-op: zero changes, zero events.
+// The caller validates f with Validate and commits the transaction;
+// the events it returns commit the change and its audit rows
+// together (design §3). Exported so review can set the fact inside
+// its own decision write, item close and fact set in one transaction.
+func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []db.Event, err error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	validFrom := f.ValidFrom
 	if validFrom == "" {
@@ -366,92 +379,103 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 	// concurrent Sets see the same "current"; the second then
 	// inserted a second current row and hit the facts_current unique
 	// index (constraint failed).
-	var current Fact
-	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
-		cur, err := currentRow(tx, f.Key)
-		if err != nil {
-			return nil, err
+	cur, err := CurrentRow(tx, f.Key)
+	if err != nil {
+		return old, nil, err
+	}
+	if cur.Key != "" && cur.Value == f.Value {
+		// Same value as current: a no-op — zero changes, zero
+		// events.
+		return cur, nil, nil
+	}
+	supersedes := int64(0)
+	var superseded any // NULL for a first row: the FK only holds for existing rows
+	if cur.Key != "" {
+		supersedes = cur.Row
+		superseded = cur.Row
+		before := rowJSON(cur)
+		if _, err := tx.Exec(`UPDATE facts SET status='superseded', valid_to=? WHERE row=?`,
+			nowStr, cur.Row); err != nil {
+			return old, nil, err
 		}
-		current = cur
-		if cur.Key != "" && cur.Value == f.Value {
-			// Same value as current: a no-op — zero changes, zero
-			// events.
-			return nil, nil
+		after := cur
+		after.Status = "superseded"
+		after.ValidTo = nowStr
+		events = append(events, db.Event{
+			Actor: actor, Op: "supersede", Table: "facts",
+			RecordID: strconv.FormatInt(cur.Row, 10),
+			Before:   before, After: rowJSON(after),
+		})
+	}
+	res, err := tx.Exec(
+		`INSERT INTO facts(key, value, kind, scope, source_class, status, valid_from, supersedes) `+
+			`VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.Key, f.Value, f.Kind, scope, f.SourceClass, status, validFrom, superseded)
+	if err != nil {
+		return old, nil, err
+	}
+	newRow, err := res.LastInsertId()
+	if err != nil {
+		return old, nil, err
+	}
+	newFact := Fact{
+		Key: f.Key, Value: f.Value, Kind: f.Kind, Scope: scope,
+		SourceClass: f.SourceClass, Status: status, ValidFrom: validFrom,
+		Row: newRow, Supersedes: supersedes,
+	}
+	events = append(events, db.Event{
+		Actor: actor, Op: "set", Table: "facts",
+		RecordID: strconv.FormatInt(newRow, 10), After: rowJSON(newFact),
+	})
+	for i := range f.Evidence {
+		e := f.Evidence[i]
+		if e.SourceClass == "" {
+			e.SourceClass = f.SourceClass
 		}
-		var events []db.Event
-		supersedes := int64(0)
-		var superseded any // NULL for a first row: the FK only holds for existing rows
-		if cur.Key != "" {
-			supersedes = cur.Row
-			superseded = cur.Row
-			before := rowJSON(cur)
-			if _, err := tx.Exec(`UPDATE facts SET status='superseded', valid_to=? WHERE row=?`,
-				nowStr, cur.Row); err != nil {
-				return nil, err
-			}
-			after := cur
-			after.Status = "superseded"
-			after.ValidTo = nowStr
-			events = append(events, db.Event{
-				Actor: actor, Op: "supersede", Table: "facts",
-				RecordID: strconv.FormatInt(cur.Row, 10),
-				Before:   before, After: rowJSON(after),
-			})
+		if e.ObservedAt == "" {
+			e.ObservedAt = nowStr
 		}
 		res, err := tx.Exec(
-			`INSERT INTO facts(key, value, kind, scope, source_class, status, valid_from, supersedes) `+
-				`VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			f.Key, f.Value, f.Kind, scope, f.SourceClass, status, validFrom, superseded)
+			`INSERT INTO evidence(record_tbl, record_row, source_class, kind, repo_id, rel_path, `+
+				`adapter, session_fp, line_start, line_end, fingerprint, observed_at, summary, quote, agents_account) `+
+				`VALUES ('facts', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			newRow, e.SourceClass, e.Kind, e.RepoID, e.RelPath, e.Adapter,
+			e.SessionFP, e.LineStart, e.LineEnd, e.Fingerprint, e.ObservedAt,
+			e.Summary, e.Quote, agentsAccount(e.AgentsAccount))
 		if err != nil {
-			return nil, err
+			return old, nil, err
 		}
-		newRow, err := res.LastInsertId()
+		evID, err := res.LastInsertId()
 		if err != nil {
-			return nil, err
+			return old, nil, err
 		}
-		newFact := Fact{
-			Key: f.Key, Value: f.Value, Kind: f.Kind, Scope: scope,
-			SourceClass: f.SourceClass, Status: status, ValidFrom: validFrom,
-			Row: newRow, Supersedes: supersedes,
-		}
+		b, _ := json.Marshal(e)
 		events = append(events, db.Event{
-			Actor: actor, Op: "set", Table: "facts",
-			RecordID: strconv.FormatInt(newRow, 10), After: rowJSON(newFact),
+			Actor: actor, Op: "evidence", Table: "evidence",
+			RecordID: strconv.FormatInt(evID, 10), After: string(b),
 		})
-		for i := range f.Evidence {
-			e := f.Evidence[i]
-			if e.SourceClass == "" {
-				e.SourceClass = f.SourceClass
-			}
-			if e.ObservedAt == "" {
-				e.ObservedAt = nowStr
-			}
-			res, err := tx.Exec(
-				`INSERT INTO evidence(record_tbl, record_row, source_class, kind, repo_id, rel_path, `+
-					`adapter, session_fp, line_start, line_end, fingerprint, observed_at, summary, quote, agents_account) `+
-					`VALUES ('facts', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				newRow, e.SourceClass, e.Kind, e.RepoID, e.RelPath, e.Adapter,
-				e.SessionFP, e.LineStart, e.LineEnd, e.Fingerprint, e.ObservedAt,
-				e.Summary, e.Quote, agentsAccount(e.AgentsAccount))
-			if err != nil {
-				return nil, err
-			}
-			evID, err := res.LastInsertId()
-			if err != nil {
-				return nil, err
-			}
-			b, _ := json.Marshal(e)
-			events = append(events, db.Event{
-				Actor: actor, Op: "evidence", Table: "evidence",
-				RecordID: strconv.FormatInt(evID, 10), After: string(b),
-			})
-		}
-		return events, nil
-	})
-	if err != nil {
+	}
+	return cur, events, nil
+}
+
+// Set stores f as the current row of its key. It validates f with
+// Validate, then in one Write runs SetTx: the current row becomes
+// superseded with valid_to = now (design §4), the new row and its
+// evidence are inserted, and the change and its audit events commit
+// together (design §3). A Set with the same value as the current row
+// is a no-op returning the current fact: it changes nothing, so it
+// commits zero changes and adds no audit event.
+func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
+	if err := Validate(f); err != nil {
 		return old, err
 	}
-	return current, nil
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var ev []db.Event
+		var werr error
+		old, ev, werr = SetTx(tx, actor, f, now)
+		return ev, werr
+	})
+	return old, err
 }
 
 // agentsAccount renders a bool for the evidence.agents_account column.
@@ -641,4 +665,33 @@ func Drift(d *db.DB) ([]Copy, []error) {
 		}
 	}
 	return out, errs
+}
+
+// StaleCopies reports every copy of f whose value on disk differs from
+// f.Value: one line per copy,
+// "stale: <repo-name>:<rel-path>:<line>: <old> -> <new>", the repo
+// name being the tracked repo's logical name (the repo ID when the
+// name is unknown) and the path the repo-relative file. old and new
+// go through secrets.Redact: the report is agent-facing.
+// Errors (lost patterns, untracked repos) are returned alongside the
+// lines, never hidden.
+func StaleCopies(d *db.DB, f Fact) ([]string, []error) {
+	rs, err := repos.Load(d)
+	if err != nil {
+		return nil, []error{err}
+	}
+	copies, errs := Copies(d, f)
+	var lines []string
+	for _, c := range copies {
+		if c.Value == f.Value {
+			continue // in sync; nothing to report
+		}
+		name := c.Use.Repo
+		if re, ok := rs[c.Use.Repo]; ok && re.Name != "" {
+			name = re.Name
+		}
+		lines = append(lines, fmt.Sprintf("stale: %s:%s:%d: %s -> %s",
+			name, c.Use.Path, c.Line, secrets.Redact(c.Value), secrets.Redact(f.Value)))
+	}
+	return lines, errs
 }

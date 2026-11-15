@@ -21,8 +21,8 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/mcpserver"
-	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -142,6 +142,45 @@ func handEditFact(t *testing.T, d *db.DB, key, value string) {
 	})
 	if err != nil {
 		t.Fatalf("handEditFact: %v", err)
+	}
+}
+
+// handEditProposal simulates a hand edit of the store: it replaces the
+// stored proposal of the open item for key with one whose evidence
+// summary is summary, outside review.Propose's secret checks, so the
+// tests can verify the redaction guard on agent-facing surfaces.
+func handEditProposal(t *testing.T, d *db.DB, key, summary string) {
+	t.Helper()
+	f := facts.Fact{
+		Key:         key,
+		Kind:        "service",
+		Value:       "9090",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: summary}},
+	}
+	proposal, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal proposal: %v", err)
+	}
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		res, err := tx.Exec(`UPDATE review_items SET proposal=? WHERE fact_key=? AND state='open'`, proposal, key)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("no open item for %s", key)
+		}
+		return []db.Event{{
+			Actor: "test", Op: "hand-edit", Table: "review_items", RecordID: key,
+			After: string(proposal),
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("handEditProposal: %v", err)
 	}
 }
 
@@ -287,8 +326,9 @@ func TestStatedProposalNeverAutoApplies(t *testing.T) {
 }
 
 // TestProposeInferredDoesNotChangeFact: an origin inferred proposal
-// only queues the proposed fact; the fact and the target file are
-// untouched, and the reply points the user at the CLI approval command.
+// only queues the proposed fact as an open review item; the fact and
+// the target file are untouched, and the reply points the user at the
+// CLI approval command.
 func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 	home, repoPath, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -300,10 +340,18 @@ func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 	if isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
+	items, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
+	}
+	wantID := "memorai approve fact-" + strconv.FormatInt(items[0].ID, 10)
 	if !strings.Contains(text, "queued for approval") {
 		t.Fatalf("propose output %q does not say it was queued", text)
 	}
-	if !strings.Contains(text, "memorai approve fact-app.port") {
+	if !strings.Contains(text, wantID) {
 		t.Fatalf("propose output %q does not name the approval command", text)
 	}
 	// fact get still returns the old value.
@@ -329,10 +377,6 @@ func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 	if string(data) != "the port is 8080\n" {
 		t.Fatalf("notes.txt = %q, want it unchanged", string(data))
 	}
-	// The proposal is queued for a human.
-	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); err != nil {
-		t.Fatalf("the proposed fact is not queued: %v", err)
-	}
 }
 
 // TestInferredProposalCannotBeReplaced: a second inferred proposal for
@@ -350,7 +394,16 @@ func TestInferredProposalCannotBeReplaced(t *testing.T) {
 	if isErr {
 		t.Fatalf("first propose failed: %s", first)
 	}
-	if !strings.Contains(first, "queued for approval: app.port = 9090; ask the user to run: memorai approve fact-app.port") {
+	items, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
+	}
+	wantFirst := "queued for approval: app.port = 9090; ask the user to run: memorai approve fact-" +
+		strconv.FormatInt(items[0].ID, 10)
+	if !strings.Contains(first, wantFirst) {
 		t.Fatalf("first propose reply %q does not carry the value and the approval command", first)
 	}
 
@@ -363,16 +416,16 @@ func TestInferredProposalCannotBeReplaced(t *testing.T) {
 	if !strings.Contains(text, "already pending") {
 		t.Fatalf("second propose error %q does not name the pending proposal", text)
 	}
-	data, err := os.ReadFile(filepath.Join(home, "pending-facts", "app.port.json"))
+	items, err = review.Open(d)
 	if err != nil {
-		t.Fatalf("read proposal: %v", err)
+		t.Fatalf("review.Open: %v", err)
 	}
-	var p propagate.FactProposal
-	if err := json.Unmarshal(data, &p); err != nil {
-		t.Fatalf("parse proposal: %v", err)
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want the first proposal only", len(items))
 	}
-	if p.Fact.Value != "9090" || p.Fact.Evidence[0].Summary != "first guess" {
-		t.Fatalf("proposal = %q / %q, want the first proposal (9090 / first guess)", p.Fact.Value, p.Fact.Evidence[0].Summary)
+	if items[0].Proposal.Value != "9090" || items[0].Proposal.Evidence[0].Summary != "first guess" {
+		t.Fatalf("proposal = %q / %q, want the first proposal (9090 / first guess)",
+			items[0].Proposal.Value, items[0].Proposal.Evidence[0].Summary)
 	}
 }
 
@@ -388,11 +441,19 @@ func TestPendingListsFactProposals(t *testing.T) {
 	}); isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
+	items, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
+	}
+	want := "fact-" + strconv.FormatInt(items[0].ID, 10) + " app.port = 9090 (proposed by an agent, guessed in session)"
 	text, isErr := callTool(t, ctx, cs, "memorai_pending", nil)
 	if isErr {
 		t.Fatalf("pending failed: %s", text)
 	}
-	if !strings.Contains(text, "fact-app.port app.port = 9090 (proposed by an agent, guessed in session)") {
+	if !strings.Contains(text, want) {
 		t.Fatalf("pending did not list the fact proposal: %q", text)
 	}
 	if !strings.Contains(text, "memorai approve") {
@@ -426,15 +487,16 @@ func TestProposeRefusesSecretFields(t *testing.T) {
 	if f, err := facts.Get(d, "app.port"); err != nil || f.Value != "8080" {
 		t.Errorf("the stored fact changed (value %q, err %v), want it untouched at 8080", f.Value, err)
 	}
-	data, err := os.ReadFile(filepath.Join(home, "pending-facts", "app.port.json"))
-	if err == nil {
-		t.Errorf("a proposal was queued despite the refusals: %q", data)
+	if open, err := review.Open(d); err != nil {
+		t.Fatalf("review.Open: %v", err)
+	} else if len(open) != 0 {
+		t.Errorf("a proposal was queued despite the refusals: %d open items", len(open))
 	}
 }
 
-// TestPendingRedactsSecretEvidence: a queued proposal whose evidence
-// matches a secret pattern (the proposal JSON is editable by hand) is
-// listed with [hidden] evidence, never with the raw text.
+// TestPendingRedactsSecretEvidence: an open review item whose stored
+// evidence matches a secret pattern (the store is editable by hand)
+// is listed with [hidden] evidence, never with the raw text.
 func TestPendingRedactsSecretEvidence(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -444,20 +506,9 @@ func TestPendingRedactsSecretEvidence(t *testing.T) {
 	}); isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
-	// A hand edit puts a secret into the queued evidence.
+	// A hand edit puts a secret into the stored evidence.
 	secret := "sk-" + strings.Repeat("a", 24)
-	var p propagate.FactProposal
-	data, err := os.ReadFile(filepath.Join(home, "pending-facts", "app.port.json"))
-	if err != nil {
-		t.Fatalf("read proposal: %v", err)
-	}
-	if err := json.Unmarshal(data, &p); err != nil {
-		t.Fatalf("parse proposal: %v", err)
-	}
-	p.Fact.Evidence[0].Summary = "saw " + secret + " in session"
-	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), p); err != nil {
-		t.Fatalf("write proposal: %v", err)
-	}
+	handEditProposal(t, d, "app.port", "saw "+secret+" in session")
 	text, isErr := callTool(t, ctx, cs, "memorai_pending", nil)
 	if isErr {
 		t.Fatalf("pending failed: %s", text)
@@ -470,10 +521,10 @@ func TestPendingRedactsSecretEvidence(t *testing.T) {
 	}
 }
 
-// TestApproveFactRefusesStaleProposal: a proposal records the fact's
-// value at proposal time; when the fact changed since, the human
-// approval is refused with the stale message, and both the current
-// fact and the proposal are left for a fresh decision.
+// TestApproveFactRefusesStaleProposal: a review item records the
+// fact's value at proposal time; when the fact changed since, the
+// human approval is refused with the stale message, and both the
+// current fact and the open item are left for a fresh decision.
 func TestApproveFactRefusesStaleProposal(t *testing.T) {
 	home, _, d := newEnv(t) // fact app.port = 8080
 	cs, ctx := connect(t, home, d)
@@ -483,6 +534,13 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": "first guess",
 	}); isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
+	}
+	items, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
 	}
 	// The fact changes after the proposal.
 	f, err := facts.Get(d, "app.port")
@@ -494,10 +552,11 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 		t.Fatalf("facts.Set: %v", err)
 	}
 	// Approving the stale proposal must be refused.
-	if err := propagate.ApproveFact(d, home, "fact-app.port", now); err == nil {
-		t.Fatal("ApproveFact accepted a proposal whose base value is stale, want a refusal")
-	} else if want := "stale: fact-app.port changed from 8080 to 8081 since the proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
-		t.Fatalf("ApproveFact error = %q, want it to carry %q", err, want)
+	err = review.Approve(d, "user", "checked notes.txt", items[0].ID, now)
+	if err == nil {
+		t.Fatal("Approve accepted a proposal whose base value is stale, want a refusal")
+	} else if want := "the fact changed since this proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("Approve error = %q, want it to carry %q", err, want)
 	}
 	// The current fact is untouched...
 	f, err = facts.Get(d, "app.port")
@@ -505,8 +564,12 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 		t.Fatalf("fact = %q, err %v; want it still 8081", f.Value, err)
 	}
 	// ...and the stale proposal still waits for a human decision.
-	if _, err := propagate.GetFactProposal(home, "app.port"); err != nil {
-		t.Fatalf("the stale proposal was removed: %v", err)
+	got, err := review.Get(d, items[0].ID)
+	if err != nil {
+		t.Fatalf("the stale proposal is gone: %v", err)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open (a refused approval changes nothing)", got.State)
 	}
 }
 
@@ -556,9 +619,9 @@ func TestProposeRedactsOldValue(t *testing.T) {
 }
 
 // TestApproveFactAppliesProposal is the human side of an inferred
-// proposal: memorai approve fact-<id> stores the proposed fact with
-// source class S3 (mined, a candidate a human confirmed) and removes
-// the proposal. It never writes the target repo.
+// proposal: memorai approve fact-<n> stores the proposed fact with
+// source class S3 (mined, a candidate a human confirmed) and closes
+// the item. It never writes the target repo.
 func TestApproveFactAppliesProposal(t *testing.T) {
 	home, repoPath, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -569,9 +632,16 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 	}); isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
+	items, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
+	}
 	now := time.Now()
-	if err := propagate.ApproveFact(d, home, "fact-app.port", now); err != nil {
-		t.Fatalf("ApproveFact: %v", err)
+	if err := review.Approve(d, "user", "checked notes.txt", items[0].ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
 	}
 	f, err := facts.Get(d, "app.port")
 	if err != nil {
@@ -583,8 +653,13 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 	if f.SourceClass != "S3" {
 		t.Fatalf("fact source class = %q, want S3", f.SourceClass)
 	}
-	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
-		t.Fatalf("the approved proposal was not removed (stat err = %v)", err)
+	// The item closes with the decision, kept forever (design §4).
+	got, err := review.Get(d, items[0].ID)
+	if err != nil {
+		t.Fatalf("review.Get: %v", err)
+	}
+	if got.State != "approved" {
+		t.Fatalf("item state = %q, want approved (decided items are kept, not removed)", got.State)
 	}
 	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
 	if err != nil {
@@ -593,9 +668,9 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 	if string(data) != "the port is 8080\n" {
 		t.Fatalf("notes.txt = %q, want it unchanged (approval never writes the repo)", string(data))
 	}
-	// Approving again must fail: the proposal is gone.
-	if err := propagate.ApproveFact(d, home, "fact-app.port", now); err == nil {
-		t.Fatal("second ApproveFact succeeded, want an error")
+	// Approving again must fail: the item is no longer open.
+	if err := review.Approve(d, "user", "checked notes.txt", items[0].ID, now); err == nil {
+		t.Fatal("second Approve succeeded, want an error")
 	}
 }
 
@@ -633,8 +708,10 @@ func TestProposeRefusesSecret(t *testing.T) {
 	if string(data) != "the port is 8080\n" {
 		t.Fatalf("notes.txt = %q, want it unchanged", string(data))
 	}
-	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
-		t.Fatalf("a secret proposal was queued (stat err = %v)", err)
+	if open, err := review.Open(d); err != nil {
+		t.Fatalf("review.Open: %v", err)
+	} else if len(open) != 0 {
+		t.Fatalf("a secret proposal was queued: %d open items", len(open))
 	}
 }
 

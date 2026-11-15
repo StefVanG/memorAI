@@ -1,8 +1,8 @@
 // session.go implements the session-start hook: it reports the open
-// fact proposals and the drift — at most maxSessionStartLines lines
-// on stdout. It never fails the session: any error is one line on
-// stdout and the exit code stays 0, so a broken hook can never break
-// an agent's session.
+// review items and the drift — at most maxSessionStartLines lines on
+// stdout. It never fails the session: any error is one line on stdout
+// and the exit code stays 0, so a broken hook can never break an
+// agent's session.
 package cli
 
 import (
@@ -12,7 +12,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
-	"github.com/StefVanG/memorai/internal/propagate"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -48,16 +48,16 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		return err
 	}
 	var lines []string
-	fps, err := propagate.FactProposals(home)
+	items, err := review.Open(d)
 	if err != nil {
 		return err
 	}
-	if len(fps) > 0 {
-		// Fact proposals await a human decision; the count plus the
-		// lines give the session the full picture in one place.
-		lines = append(lines, fmt.Sprintf("pending: %d", len(fps)))
-		for _, f := range fps {
-			lines = append(lines, factProposalLine(f.Fact))
+	if len(items) > 0 {
+		// Open review items await a human decision; the count plus
+		// the lines give the session the full picture in one place.
+		lines = append(lines, fmt.Sprintf("pending: %d", len(items)))
+		for _, it := range items {
+			lines = append(lines, review.Line(it))
 		}
 	}
 	// Drift errors (lost patterns) do not change the count a session

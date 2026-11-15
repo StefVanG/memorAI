@@ -15,7 +15,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -26,7 +25,7 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
-	"github.com/StefVanG/memorai/internal/propagate"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
@@ -88,7 +87,7 @@ func New(d *db.DB, home string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_propose",
 		Description: "Propose a fact value. Origin stated stores the fact now and reports its stale copies; origin inferred queues it for the user's approval. memorAI reports stale copies and never edits repos.",
-	}, factProposeHandler(d, home))
+	}, factProposeHandler(d))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_find",
 		Description: "Find lines containing a literal under the configured roots (secret-matching lines are hidden).",
@@ -96,7 +95,7 @@ func New(d *db.DB, home string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_pending",
 		Description: "List the fact proposals queued for a human, with the reminder that only the user can approve or reject them. memorAI reports stale copies and never edits repos.",
-	}, pendingHandler(home))
+	}, pendingHandler(d))
 	return s
 }
 
@@ -223,13 +222,13 @@ type factProposeIn struct {
 
 // factProposeHandler is the only tool that can change a fact. Origin
 // stated stores the fact now and reports its stale copies; origin
-// inferred never stores anything: the proposed fact is queued for the
-// user's approval (memorai approve fact-<id>). Neither origin writes
-// a target repo: memorAI reports stale copies, it never edits them.
-// Values matching a secret pattern are refused for both origins, and
-// every proposal needs an evidence summary: the fact must be able to
-// answer from the store alone (design §2).
-func factProposeHandler(d *db.DB, home string) mcp.ToolHandlerFor[factProposeIn, any] {
+// inferred never stores the fact: it becomes an open review item the
+// user decides through the CLI (memorai approve fact-<n>). Neither
+// origin writes a target repo: memorAI reports stale copies, it never
+// edits them. Values matching a secret pattern are refused for both
+// origins, and every proposal needs an evidence summary: the fact
+// must be able to answer from the store alone (design §2).
+func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in factProposeIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" || in.Value == "" || in.Kind == "" || in.Origin == "" {
 			return nil, nil, fmt.Errorf("memorai: propose: id, value, kind and origin are required")
@@ -245,7 +244,7 @@ func factProposeHandler(d *db.DB, home string) mcp.ToolHandlerFor[factProposeIn,
 		}
 		// Every field is checked, not just the value: the proposed
 		// fact becomes agent-facing storage (stored, or queued as a
-		// hand-editable proposal JSON).
+		// review item).
 		for field, s := range map[string]string{
 			"evidence": in.Evidence,
 			"kind":     in.Kind,
@@ -256,10 +255,18 @@ func factProposeHandler(d *db.DB, home string) mcp.ToolHandlerFor[factProposeIn,
 			}
 		}
 		if in.Origin == "inferred" {
-			if err := queueProposedFact(d, home, in.ID, in.Kind, in.Value, in.Evidence); err != nil {
+			f := facts.Fact{
+				Key:         in.ID,
+				Kind:        in.Kind,
+				Value:       in.Value,
+				SourceClass: "S3",
+				Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: in.Evidence}},
+			}
+			it, err := review.Propose(d, "mcp", f, time.Now())
+			if err != nil {
 				return nil, nil, err
 			}
-			msg := fmt.Sprintf("queued for approval: %s = %s; ask the user to run: memorai approve fact-%s", in.ID, in.Value, in.ID)
+			msg := fmt.Sprintf("queued for approval: %s = %s; ask the user to run: memorai approve fact-%d", in.ID, in.Value, it.ID)
 			return textResult(msg), nil, nil
 		}
 		f := facts.Fact{
@@ -288,55 +295,13 @@ func factProposeHandler(d *db.DB, home string) mcp.ToolHandlerFor[factProposeIn,
 		if err != nil {
 			return nil, nil, err
 		}
-		stale, errs := propagate.StaleCopies(d, cur)
+		stale, errs := facts.StaleCopies(d, cur)
 		for _, e := range errs {
 			lines = append(lines, e.Error())
 		}
 		lines = append(lines, stale...)
 		return textResult(strings.Join(lines, "\n")), nil, nil
 	}
-}
-
-// queueProposedFact writes the proposed fact to pending-facts/<id>.json
-// and commits the data home (the home stays git-backed until the
-// review package moves proposals into the database). A proposal that
-// is already pending is refused: overwriting it would let a second
-// call change the value a human is about to approve, so the proposal
-// must be approved or rejected first.
-func queueProposedFact(d *db.DB, home, id, kind, value, evidence string) error {
-	path := filepath.Join(home, "pending-facts", id+".json")
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("a proposal for %s is already pending; ask the user to approve or reject it first", id)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	dir := filepath.Join(home, "pending-facts")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("memorai: mkdir pending-facts: %w", err)
-	}
-	// base_value freezes the current fact value at proposal time
-	// (empty for a new fact): approving is refused when the fact has
-	// moved on, so the human approves the value they were shown.
-	base := ""
-	if cur, gerr := facts.Get(d, id); gerr == nil {
-		base = cur.Value
-	} else if !facts.IsNoFact(gerr) {
-		return gerr
-	}
-	p := propagate.FactProposal{
-		Fact: facts.Fact{
-			Key:         id,
-			Kind:        kind,
-			Value:       value,
-			SourceClass: "S3",
-			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: evidence}},
-		},
-		BaseValue: base,
-	}
-	if err := store.WriteJSON(path, p); err != nil {
-		return err
-	}
-	return store.Commit(home, "propose: fact-"+id, filepath.Join("pending-facts", id+".json"))
 }
 
 type findIn struct {
@@ -365,23 +330,18 @@ func findHandler(home string) mcp.ToolHandlerFor[findIn, any] {
 	}
 }
 
-// pendingHandler lists the queued fact proposals with their IDs — and
+// pendingHandler lists the open review items with their IDs — and
 // ends with the reminder: the server has no approval tool, the user
 // decides through the CLI.
-func pendingHandler(home string) mcp.ToolHandlerFor[any, any] {
+func pendingHandler(d *db.DB) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-		fps, err := propagate.FactProposals(home)
+		items, err := review.Open(d)
 		if err != nil {
 			return nil, nil, err
 		}
 		var lines []string
-		for _, f := range fps {
-			summary := ""
-			if len(f.Fact.Evidence) > 0 {
-				summary = f.Fact.Evidence[0].Summary
-			}
-			lines = append(lines, fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)",
-				f.Fact.Key, f.Fact.Key, secrets.Redact(f.Fact.Value), secrets.Redact(summary)))
+		for _, it := range items {
+			lines = append(lines, review.Line(it))
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "no pending proposals")

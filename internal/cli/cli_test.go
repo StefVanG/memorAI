@@ -5,10 +5,14 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +20,7 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
-	"github.com/StefVanG/memorai/internal/propagate"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -29,6 +33,45 @@ func openDB(t *testing.T, home string) *db.DB {
 	}
 	t.Cleanup(func() { d.Close() })
 	return d
+}
+
+// handEditProposal simulates a hand edit of the store: it replaces the
+// stored proposal of the open item for key with one whose evidence
+// summary is summary, outside review.Propose's secret checks, so the
+// tests can verify the redaction guard on agent-facing surfaces.
+func handEditProposal(t *testing.T, d *db.DB, key, summary string) {
+	t.Helper()
+	f := facts.Fact{
+		Key:         key,
+		Kind:        "service",
+		Value:       "9090",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: summary}},
+	}
+	proposal, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal proposal: %v", err)
+	}
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		res, err := tx.Exec(`UPDATE review_items SET proposal=? WHERE fact_key=? AND state='open'`, proposal, key)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("no open item for %s", key)
+		}
+		return []db.Event{{
+			Actor: "test", Op: "hand-edit", Table: "review_items", RecordID: key,
+			After: string(proposal),
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("handEditProposal: %v", err)
+	}
 }
 
 // setTestIdentity pins the git identity and disables commit signing
@@ -125,9 +168,9 @@ func mainEnv(t *testing.T) (home, repoPath string, now time.Time) {
 }
 
 // TestApproveFactProposal is the human side of an MCP inferred
-// proposal: the server queues it in pending-facts/<id>.json, and
-// `memorai approve fact-<id>` stores the fact with origin inferred and
-// removes the proposal — it never writes the target repo.
+// proposal: the server queues it as an open review item, and
+// `memorai approve fact-<n>` stores the fact with source class S3 and
+// closes the item — it never writes the target repo.
 func TestApproveFactProposal(t *testing.T) {
 	home, repoPath, now := mainEnv(t)
 	var out, errOut bytes.Buffer
@@ -141,35 +184,34 @@ func TestApproveFactProposal(t *testing.T) {
 		t.Fatalf("use add exited %d: %s", rc, errOut.String())
 	}
 
-	// The queued proposal, as the MCP server writes it: the fact plus
-	// the fact's value at proposal time (8080, set above).
-	proposal := propagate.FactProposal{
-		Fact: facts.Fact{
-			Key:         "app.port",
-			Kind:        "service",
-			Value:       "9090",
-			SourceClass: "S3",
-			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
-		},
-		BaseValue: "8080",
+	// The queued proposal, as the MCP server writes it: source class
+	// S3, with the fact's value at proposal time frozen as the item's
+	// base value (8080, set above).
+	d := openDB(t, home)
+	it, err := review.Propose(d, "mcp", facts.Fact{
+		Key:         "app.port",
+		Kind:        "service",
+		Value:       "9090",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("review.Propose: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
-		t.Fatalf("mkdir pending-facts: %v", err)
+	if it.BaseValue != "8080" {
+		t.Fatalf("item base value = %q, want 8080 (the value at proposal time)", it.BaseValue)
 	}
-	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
-		t.Fatalf("WriteJSON proposal: %v", err)
-	}
+	id := "fact-" + strconv.FormatInt(it.ID, 10)
 
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"approve", "fact-app.port"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("approve fact-app.port exited %d: %s", rc, errOut.String())
+	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve %s exited %d: %s", id, rc, errOut.String())
 	}
 	s := out.String()
-	if !strings.Contains(s, "approved: fact-app.port") {
+	if !strings.Contains(s, "approved: "+id) {
 		t.Fatalf("approve output %q does not confirm the approval", s)
 	}
-	d := openDB(t, home)
 	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
@@ -184,15 +226,20 @@ func TestApproveFactProposal(t *testing.T) {
 	if string(data) != "the port is 8080\n" {
 		t.Fatalf("notes.txt = %q, want it unchanged (approval stores the fact, it never writes the repo)", string(data))
 	}
-	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
-		t.Fatalf("the approved proposal was not removed (stat err = %v)", err)
+	// The item closes with the decision, kept forever (design §4).
+	got, err := review.Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("review.Get: %v", err)
+	}
+	if got.State != "approved" {
+		t.Fatalf("item state = %q, want approved (decided items are kept, not removed)", got.State)
 	}
 
-	// Approving again must fail: the proposal is consumed.
+	// Approving again must fail: the item is no longer open.
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"approve", "fact-app.port"}, &out, &errOut, now); rc == 0 {
-		t.Fatal("second approve fact-app.port succeeded; the proposal was already consumed")
+	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc == 0 {
+		t.Fatal("second approve succeeded; the item was already decided")
 	}
 }
 
@@ -231,11 +278,11 @@ func TestFactSetSameValueReportsUnchanged(t *testing.T) {
 	}
 }
 
-// TestPendingListsAndRejectsFactProposal: a queued fact proposal from
+// TestPendingListsAndRejectsFactProposal: an open review item from
 // the MCP server shows up in `memorai pending`, `memorai show` and
-// `memorai session-start`, and `memorai reject fact-<id>` removes it.
-// A user who missed the proposal's initial reply can still review and
-// reject it in the queue.
+// `memorai session-start`, and `memorai reject fact-<n>` closes it as
+// rejected. A user who missed the proposal's initial reply can still
+// review and reject it in the queue.
 func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 	home, repoPath, now := mainEnv(t)
 	var out, errOut bytes.Buffer
@@ -250,23 +297,19 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 	}
 
 	// The queued proposal, as the MCP server writes it.
-	proposal := propagate.FactProposal{
-		Fact: facts.Fact{
-			Key:         "app.port",
-			Kind:        "service",
-			Value:       "9090",
-			SourceClass: "S3",
-			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
-		},
-		BaseValue: "8080",
+	d := openDB(t, home)
+	it, err := review.Propose(d, "mcp", facts.Fact{
+		Key:         "app.port",
+		Kind:        "service",
+		Value:       "9090",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("review.Propose: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
-		t.Fatalf("mkdir pending-facts: %v", err)
-	}
-	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
-		t.Fatalf("WriteJSON proposal: %v", err)
-	}
-	const want = "fact-app.port app.port = 9090 (proposed by an agent, guessed in session)"
+	id := "fact-" + strconv.FormatInt(it.ID, 10)
+	want := fmt.Sprintf("fact-%d app.port = 9090 (proposed by an agent, guessed in session)", it.ID)
 
 	out.Reset()
 	errOut.Reset()
@@ -279,8 +322,8 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"show", "fact-app.port"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("show fact-app.port exited %d: %s", rc, errOut.String())
+	if rc := cli.Run([]string{"show", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show %s exited %d: %s", id, rc, errOut.String())
 	}
 	if !strings.Contains(out.String(), want) {
 		t.Fatalf("show did not print the fact proposal:\n%s", out.String())
@@ -297,17 +340,22 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"reject", "fact-app.port"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("reject fact-app.port exited %d: %s", rc, errOut.String())
+	if rc := cli.Run([]string{"reject", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("reject %s exited %d: %s", id, rc, errOut.String())
 	}
-	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
-		t.Fatalf("the rejected proposal was not removed (stat err = %v)", err)
+	// The item closes as rejected, kept forever (design §4).
+	got, err := review.Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("review.Get: %v", err)
 	}
-	// Rejecting again must fail: the proposal is gone.
+	if got.State != "rejected" {
+		t.Fatalf("item state = %q, want rejected (decided items are kept, not removed)", got.State)
+	}
+	// Rejecting again must fail: the item is no longer open.
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"reject", "fact-app.port"}, &out, &errOut, now); rc == 0 {
-		t.Fatal("second reject fact-app.port succeeded; the proposal was already removed")
+	if rc := cli.Run([]string{"reject", id}, &out, &errOut, now); rc == 0 {
+		t.Fatal("second reject succeeded; the item was already decided")
 	}
 }
 
@@ -382,29 +430,27 @@ func TestCheckRedactsSecretDrift(t *testing.T) {
 	}
 }
 
-// TestPendingShowsRedactedProposalEvidence: a queued fact proposal
-// whose evidence matches a secret pattern (the proposal JSON is
-// editable by hand) is listed with [hidden] evidence in both
-// pending and show.
+// TestPendingShowsRedactedProposalEvidence: an open review item whose
+// stored evidence matches a secret pattern (the store is editable by
+// hand) is listed with [hidden] evidence in both pending and show.
 func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
 	home, _, now := mainEnv(t)
 	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+	it, err := review.Propose(d, "mcp", facts.Fact{
+		Key:         "app.port",
+		Kind:        "service",
+		Value:       "9090",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "clean guess"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("review.Propose: %v", err)
+	}
+	id := "fact-" + strconv.FormatInt(it.ID, 10)
+	// A hand edit puts a secret into the stored evidence.
 	secret := "-----BEGIN " + "RSA PRIVATE KEY-----"
-	proposal := propagate.FactProposal{
-		Fact: facts.Fact{
-			Key:         "app.port",
-			Kind:        "service",
-			Value:       "9090",
-			SourceClass: "S3",
-			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "saw " + secret + " in session"}},
-		},
-	}
-	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
-		t.Fatalf("mkdir pending-facts: %v", err)
-	}
-	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), proposal); err != nil {
-		t.Fatalf("write proposal: %v", err)
-	}
+	handEditProposal(t, d, "app.port", "saw "+secret+" in session")
 	if rc := cli.Run([]string{"pending"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("pending exited %d: %s", rc, errOut.String())
 	}
@@ -416,8 +462,8 @@ func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"show", "fact-app.port"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("show fact-app.port exited %d: %s", rc, errOut.String())
+	if rc := cli.Run([]string{"show", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show %s exited %d: %s", id, rc, errOut.String())
 	}
 	if strings.Contains(out.String(), secret) {
 		t.Errorf("show output carries the secret evidence:\n%s", out.String())
@@ -481,18 +527,18 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 	home, _, now := mainEnv(t)
 	var out, errOut bytes.Buffer
 
-	// Queue 45 proposals by hand: the report caps at 40 lines.
-	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
-		t.Fatalf("mkdir pending-facts: %v", err)
-	}
+	// Queue 45 review items: the report caps at 40 lines.
+	d := openDB(t, home)
 	for i := 0; i < 45; i++ {
 		id := fmt.Sprintf("f%02d", i)
-		p := propagate.FactProposal{
-			Fact:      facts.Fact{Key: id, Kind: "service", Value: "1", SourceClass: "S3"},
-			BaseValue: "",
-		}
-		if err := store.WriteJSON(filepath.Join(home, "pending-facts", id+".json"), p); err != nil {
-			t.Fatalf("WriteJSON proposal: %v", err)
+		if _, err := review.Propose(d, "mcp", facts.Fact{
+			Key:         id,
+			Kind:        "service",
+			Value:       "1",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed"}},
+		}, now); err != nil {
+			t.Fatalf("review.Propose %s: %v", id, err)
 		}
 	}
 	out.Reset()

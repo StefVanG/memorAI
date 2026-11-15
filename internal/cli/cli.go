@@ -16,14 +16,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
-	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
@@ -58,7 +59,7 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 	case "approve":
 		return runApprove(rest, stdout, stderr, now)
 	case "reject":
-		return runReject(rest, stdout, stderr)
+		return runReject(rest, stdout, stderr, now)
 	case "edited", "rules", "sync", "summary":
 		return removedCommand(cmd, stderr)
 	case "session-start":
@@ -135,17 +136,15 @@ func openDB(home string) (*db.DB, error) {
 	return db.Open(filepath.Join(home, "memorai.db"))
 }
 
-// factProposalLine is the one-line summary of a queued fact proposal:
-// the approval ID, the fact, its value and the evidence summary it was
-// queued with. The value and the summary go through secrets.Redact:
-// the line is shown to agents (pending, show, session-start) and the
-// proposal JSON is editable by hand.
-func factProposalLine(f facts.Fact) string {
-	summary := ""
-	if len(f.Evidence) > 0 {
-		summary = f.Evidence[0].Summary
+// reviewItemID parses the CLI form of a review item ID: "fact-" plus
+// the item's numeric ID. An ID that has the prefix but no number is
+// an error naming it.
+func reviewItemID(id string) (int64, error) {
+	n, err := strconv.ParseInt(strings.TrimPrefix(id, "fact-"), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>)", id)
 	}
-	return fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)", f.Key, f.Key, secrets.Redact(f.Value), secrets.Redact(summary))
+	return n, nil
 }
 
 // usage prints the command reference.
@@ -328,7 +327,7 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
-	lines, errs := propagate.StaleCopies(d, cur)
+	lines, errs := facts.StaleCopies(d, cur)
 	for _, e := range errs {
 		fmt.Fprintf(stderr, "memorai: %v\n", e)
 	}
@@ -581,7 +580,7 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 
 // --- pending / show / approve / reject ---
 
-// runPending lists the queued fact proposals, one line each: the user
+// runPending lists the open review items, one line each: the user
 // must be able to see every item that awaits a decision, including
 // proposals the agent made.
 func runPending(rest []string, stdout, stderr io.Writer) int {
@@ -590,19 +589,24 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 	if err != nil || len(pos) != 0 {
 		return usageErr(stderr, "usage: memorai pending")
 	}
-	fps, err := propagate.FactProposals(store.Home())
+	d, err := openDB(store.Home())
 	if err != nil {
 		return fail(err, stderr)
 	}
-	for _, f := range fps {
-		fmt.Fprintln(stdout, factProposalLine(f.Fact))
+	defer d.Close()
+	items, err := review.Open(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, it := range items {
+		fmt.Fprintln(stdout, review.Line(it))
 	}
 	return 0
 }
 
-// runShow prints a queued fact proposal's line. There are no queued
-// changes anymore: memorAI never writes in repos, so the only thing a
-// human reviews is a fact proposal (fact-<id>).
+// runShow prints a review item's line. There are no queued changes
+// anymore: memorAI never writes in repos, so the only thing a human
+// reviews is a fact proposal (fact-<n>, the item's ID).
 func runShow(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("show", stderr)
 	pos, err := parseArgs(fs, rest)
@@ -612,18 +616,27 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 	if !strings.HasPrefix(pos[0], "fact-") {
 		return removedCommand("show", stderr)
 	}
-	f, err := propagate.GetFactProposal(store.Home(), strings.TrimPrefix(pos[0], "fact-"))
+	n, err := reviewItemID(pos[0])
 	if err != nil {
 		return fail(err, stderr)
 	}
-	fmt.Fprintln(stdout, factProposalLine(f.Fact))
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	it, err := review.Get(d, n)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintln(stdout, review.Line(it))
 	return 0
 }
 
-// runApprove stores the queued fact proposal fact-<id> as the human
-// decided: the fact is set (source class S3: mined, a candidate a
-// human confirmed) and the proposal is removed. Nothing in a target
-// repo is touched.
+// runApprove stores the proposed fact as the human decided: the fact
+// is set (source class kept, status stated-unverified) and the item
+// closes — in one write, change and audit event together. Nothing in
+// a target repo is touched.
 func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("approve", stderr)
 	pos, err := parseArgs(fs, rest)
@@ -633,21 +646,26 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if !strings.HasPrefix(pos[0], "fact-") {
 		return removedCommand("approve", stderr)
 	}
+	n, err := reviewItemID(pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
 	d, err := openDB(store.Home())
 	if err != nil {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	if err := propagate.ApproveFact(d, store.Home(), pos[0], now); err != nil {
+	if err := review.Approve(d, "user", "approved at the CLI", n, now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "approved: %s\n", pos[0])
 	return 0
 }
 
-// runReject removes the queued fact proposal fact-<id> so the value is
-// never stored. Nothing in a target repo is touched.
-func runReject(rest []string, stdout, stderr io.Writer) int {
+// runReject closes the review item as rejected, with the decision
+// noted; the item is kept forever. Nothing in a target repo is
+// touched.
+func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("reject", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
@@ -656,7 +674,16 @@ func runReject(rest []string, stdout, stderr io.Writer) int {
 	if !strings.HasPrefix(pos[0], "fact-") {
 		return removedCommand("reject", stderr)
 	}
-	if err := propagate.RejectFact(store.Home(), pos[0]); err != nil {
+	n, err := reviewItemID(pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	if err := review.Reject(d, "user", "rejected at the CLI", n, now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
