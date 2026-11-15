@@ -144,7 +144,7 @@ func (p *qwenParse) line(n int, raw []byte) error {
 		p.session.Ignored[e.Type]++
 		return nil
 	}
-	return fmt.Errorf("unknown entry type %q at line %d", e.Type, n)
+	return fmt.Errorf("unknown entry type %q at line %d", safeValue(e.Type), n)
 }
 
 // envelope fills the session's identity and envelope fields from the
@@ -190,7 +190,7 @@ func (p *qwenParse) user(n int, e qwenEntry) error {
 		return err
 	}
 	if m.Role != "user" {
-		return fmt.Errorf("unknown role %q at line %d", m.Role, n)
+		return fmt.Errorf("unknown role %q at line %d", safeValue(m.Role), n)
 	}
 	var kind Kind
 	switch e.Provenance {
@@ -199,7 +199,7 @@ func (p *qwenParse) user(n int, e qwenEntry) error {
 	case "system":
 		kind = Meta
 	default:
-		return fmt.Errorf("unknown provenance %q at line %d", e.Provenance, n)
+		return fmt.Errorf("unknown provenance %q at line %d", safeValue(e.Provenance), n)
 	}
 	return p.parts(n, e.Timestamp, m, kind)
 }
@@ -210,29 +210,47 @@ func (p *qwenParse) assistant(n int, e qwenEntry) error {
 		return err
 	}
 	if m.Role != "model" {
-		return fmt.Errorf("unknown role %q at line %d", m.Role, n)
+		return fmt.Errorf("unknown role %q at line %d", safeValue(m.Role), n)
 	}
 	return p.parts(n, e.Timestamp, m, Assistant)
 }
 
-// toolResult reads the functionResponse parts (the doc names no role
-// for a tool_result entry, so none is required).
+// toolResult reads a tool_result entry's parts. Only functionResponse
+// parts are named in the doc; any other part kind (a text part
+// included) would record tool output as the user's words, so it
+// fails the session visibly (design §7).
 func (p *qwenParse) toolResult(n int, e qwenEntry) error {
 	m, err := decodeQwenMessage(e.Message, n)
 	if err != nil {
 		return err
 	}
-	return p.parts(n, e.Timestamp, m, User)
+	if m.Parts == nil {
+		return fmt.Errorf("missing parts at line %d", n)
+	}
+	for i := range m.Parts {
+		var part qwenPart
+		if err := json.Unmarshal(m.Parts[i], &part); err != nil {
+			return fmt.Errorf("invalid JSON at line %d", n)
+		}
+		if part.FunctionResponse == nil {
+			return fmt.Errorf("unknown part at line %d", n)
+		}
+		p.session.Turns = append(p.session.Turns, Turn{
+			Line: n, Time: e.Timestamp, Kind: ToolResult,
+		})
+	}
+	return nil
 }
 
 // parts normalizes one Qwen message's parts: a text part is a turn
 // of textKind (a part with thought: true is not what was said and is
 // skipped), a functionCall part a tool_call, a functionResponse part
 // a tool_result. A part with none of the three keys fails the
-// session (design §7). A text part in a tool_result entry is not
-// named in the doc; it has a recognized key, so it is kept as user
-// text rather than failing.
+// session (design §7).
 func (p *qwenParse) parts(n int, ts string, m qwenMessage, textKind Kind) error {
+	if m.Parts == nil {
+		return fmt.Errorf("missing parts at line %d", n)
+	}
 	for i := range m.Parts {
 		var part qwenPart
 		if err := json.Unmarshal(m.Parts[i], &part); err != nil {

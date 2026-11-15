@@ -1,6 +1,7 @@
 package history
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -135,6 +136,61 @@ func TestLineTooLong(t *testing.T) {
 	_, err := readLines(strings.NewReader(string(over)), func(n int, line []byte) error { return nil })
 	if err == nil || err.Error() != "line too long at line 1" {
 		t.Fatalf("err = %v, want 'line too long at line 1'", err)
+	}
+}
+
+func TestSessionSizeCap(t *testing.T) {
+	old := maxDecodedBytes
+	maxDecodedBytes = 1 << 20
+	t.Cleanup(func() { maxDecodedBytes = old })
+
+	// A plain, uncompressed session larger than the lowered 1 MiB
+	// cap: the cap applies to every session read, not just the
+	// compressed ones (design §8, oversized inputs rejected).
+	var b strings.Builder
+	pad := strings.Repeat("x", 100)
+	for i := 0; i < 30000; i++ {
+		fmt.Fprintf(&b, `{"type":"user","sessionId":"s","message":{"role":"user","content":%q}}`+"\n", pad)
+	}
+	sess := filepath.Join(t.TempDir(), "big.jsonl")
+	if err := os.WriteFile(sess, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ClaudeCode().Parse(sess)
+	if err == nil || err.Error() != "session over size limit" {
+		t.Fatalf("err = %v, want 'session over size limit'", err)
+	}
+}
+
+func TestParseErrorNeverPrintsContent(t *testing.T) {
+	// A quoted value in a parse error that is not a short
+	// identifier is file text: it becomes <unprintable> (design §7,
+	// never print content).
+	_, err := parseClaudeReader(strings.NewReader(`{"type":"x y\nz"}` + "\n"))
+	if err == nil || err.Error() != `unknown entry type "<unprintable>" at line 1` {
+		t.Fatalf("err = %v, want unknown entry type \"<unprintable>\" at line 1", err)
+	}
+	// A short identifier-shaped value is quoted as is.
+	_, err = parseClaudeReader(strings.NewReader(`{"type":"brand-new-type"}` + "\n"))
+	if err == nil || err.Error() != `unknown entry type "brand-new-type" at line 1` {
+		t.Fatalf("err = %v, want the type quoted as is", err)
+	}
+}
+
+func TestParseErrorNamesBaseNameOnly(t *testing.T) {
+	// An open failure names the session by its base name only,
+	// never the full path (design §7, never print content).
+	dir := t.TempDir()
+	_, err := ClaudeCode().Parse(filepath.Join(dir, "nosuch.jsonl"))
+	if err == nil {
+		t.Fatal("err = nil, want an open error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "nosuch.jsonl") {
+		t.Errorf("err = %q, want it to name the file base name", msg)
+	}
+	if strings.Contains(msg, dir) {
+		t.Errorf("err = %q, must not contain the full path %q", msg, dir)
 	}
 }
 

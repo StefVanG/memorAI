@@ -104,10 +104,13 @@ func TestQwenProvenance(t *testing.T) {
 		}
 	})
 	t.Run("missing fails", func(t *testing.T) {
+		// A missing provenance is an empty value: not identifier-
+		// shaped, so the error quotes <unprintable>, never file
+		// text.
 		_, err := parseQwenReader(strings.NewReader(
 			`{"type":"user","sessionId":"s","message":{"role":"user","parts":[{"text":"x"}]}}` + "\n"))
-		if err == nil || err.Error() != `unknown provenance "" at line 1` {
-			t.Fatalf("err = %v, want unknown provenance \"\" at line 1", err)
+		if err == nil || err.Error() != `unknown provenance "<unprintable>" at line 1` {
+			t.Fatalf("err = %v, want unknown provenance \"<unprintable>\" at line 1", err)
 		}
 	})
 }
@@ -123,6 +126,54 @@ func TestQwenUnknownPartFails(t *testing.T) {
 	_, err := QwenCode().Parse(qwenFixture(t, "qpart.jsonl"))
 	if err == nil || err.Error() != `unknown part at line 2` {
 		t.Fatalf("err = %v, want %q", err, `unknown part at line 2`)
+	}
+}
+
+func TestQwenToolResultOnlyFunctionResponse(t *testing.T) {
+	// A tool_result entry carries only functionResponse parts
+	// (docs/history-formats.md): a text part would record tool
+	// output as the user's words, so any other part kind fails
+	// visibly (design §7).
+	_, err := parseQwenReader(strings.NewReader(
+		`{"type":"tool_result","sessionId":"s","message":{"parts":[{"text":"the tool output"}]}}` + "\n"))
+	if err == nil || err.Error() != "unknown part at line 1" {
+		t.Fatalf("err = %v, want 'unknown part at line 1'", err)
+	}
+	// A functionResponse part parses as before.
+	s, err := parseQwenReader(strings.NewReader(
+		`{"type":"tool_result","sessionId":"s","message":{"parts":[{"functionResponse":{"id":"c1","name":"run","response":{"output":"ok"}}}]}}` + "\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(s.Turns) != 1 || s.Turns[0].Kind != ToolResult {
+		t.Fatalf("turns = %v, want one tool_result", kinds(s.Turns))
+	}
+}
+
+func TestQwenMissingPartsFails(t *testing.T) {
+	// A user/assistant/tool_result message whose parts are missing
+	// or null fails the session visibly: a release that moves the
+	// text to another field must not lose it silently (design §7).
+	_, err := parseQwenReader(strings.NewReader(
+		`{"type":"user","sessionId":"s","provenance":"real_user","message":{"role":"user"}}` + "\n"))
+	if err == nil || err.Error() != "missing parts at line 1" {
+		t.Fatalf("err = %v, want 'missing parts at line 1'", err)
+	}
+	_, err = parseQwenReader(strings.NewReader(
+		`{"type":"assistant","sessionId":"s","message":{"role":"model","parts":null}}` + "\n"))
+	if err == nil || err.Error() != "missing parts at line 1" {
+		t.Fatalf("err = %v, want 'missing parts at line 1'", err)
+	}
+	_, err = parseQwenReader(strings.NewReader(
+		`{"type":"tool_result","sessionId":"s","message":{"parts":null}}` + "\n"))
+	if err == nil || err.Error() != "missing parts at line 1" {
+		t.Fatalf("err = %v, want 'missing parts at line 1'", err)
+	}
+	// An explicitly empty parts array stays allowed: zero turns.
+	s, err := parseQwenReader(strings.NewReader(
+		`{"type":"user","sessionId":"s","provenance":"real_user","message":{"role":"user","parts":[]}}` + "\n"))
+	if err != nil || len(s.Turns) != 0 {
+		t.Fatalf("err = %v, turns = %d, want nil, 0", err, len(s.Turns))
 	}
 }
 

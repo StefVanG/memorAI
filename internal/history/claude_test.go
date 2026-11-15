@@ -1,6 +1,7 @@
 package history
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +78,54 @@ func TestClaudeSubagentIdentity(t *testing.T) {
 	}
 	if sub.Fingerprint() == parent.Fingerprint() {
 		t.Error("subagent fingerprint equals the parent's: coverage would treat them as one session")
+	}
+}
+
+func TestClaudeSubagentRequiresAgentID(t *testing.T) {
+	// A file under a subagents/ dir is a subagent session: without
+	// an agentId it would parse with the parent's identity and
+	// interactive origin, so it fails visibly.
+	data, err := os.ReadFile(claudeFixture(t, "s1/subagents/agent-a1.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped := bytes.ReplaceAll(data, []byte(`"agentId":"a1",`), nil)
+	if bytes.Equal(stripped, data) {
+		t.Fatal("fixture copy still carries agentId")
+	}
+	subdir := filepath.Join(t.TempDir(), "subagents")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subpath := filepath.Join(subdir, "agent-a1.jsonl")
+	if err := os.WriteFile(subpath, stripped, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ClaudeCode().Parse(subpath)
+	if err == nil || err.Error() != "missing agentId" {
+		t.Fatalf("err = %v, want 'missing agentId'", err)
+	}
+}
+
+func TestClaudeMissingContentFails(t *testing.T) {
+	// A user/assistant message whose content is missing or null
+	// fails the session visibly: a release that moves the text to
+	// another field must not lose it silently (design §7).
+	_, err := parseClaudeReader(strings.NewReader(
+		`{"type":"user","sessionId":"s","message":{"role":"user"}}` + "\n"))
+	if err == nil || err.Error() != "missing content at line 1" {
+		t.Fatalf("err = %v, want 'missing content at line 1'", err)
+	}
+	_, err = parseClaudeReader(strings.NewReader(
+		`{"type":"assistant","sessionId":"s","message":{"role":"assistant","content":null}}` + "\n"))
+	if err == nil || err.Error() != "missing content at line 1" {
+		t.Fatalf("err = %v, want 'missing content at line 1'", err)
+	}
+	// An explicitly empty content array stays allowed: zero turns.
+	s, err := parseClaudeReader(strings.NewReader(
+		`{"type":"assistant","sessionId":"s","message":{"role":"assistant","content":[]}}` + "\n"))
+	if err != nil || len(s.Turns) != 0 {
+		t.Fatalf("err = %v, turns = %d, want nil, 0", err, len(s.Turns))
 	}
 }
 

@@ -271,7 +271,7 @@ func TestCodexDecodedSizeCap(t *testing.T) {
 	var plain bytes.Buffer
 	pad := strings.Repeat("x", 400)
 	for i := 0; i < 3000; i++ {
-		fmt.Fprintf(&plain, `{"timestamp":"2026-01-02T08:00:00.000Z","type":"turn_context","payload":{"pad":%q}}\n`, pad)
+		fmt.Fprintf(&plain, `{"timestamp":"2026-01-02T08:00:00.000Z","type":"turn_context","payload":{"pad":%q}}`+"\n", pad)
 	}
 	var buf bytes.Buffer
 	w, err := zstd.NewWriter(&buf)
@@ -289,8 +289,31 @@ func TestCodexDecodedSizeCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = Codex().Parse(zst)
-	if err == nil || err.Error() != "decoded size over limit" {
-		t.Fatalf("err = %v, want 'decoded size over limit'", err)
+	if err == nil || err.Error() != "session over size limit" {
+		t.Fatalf("err = %v, want 'session over size limit'", err)
+	}
+}
+
+func TestCodexMissingContentFails(t *testing.T) {
+	// A message (or agent_message) whose content is missing or null
+	// fails the session visibly: a release that moves the text to
+	// another field must not lose it silently (design §7).
+	meta := `{"timestamp":"2026-01-02T08:00:00.000Z","type":"session_meta","payload":{"id":"c-missing"}}`
+	_, err := parseCodexReader(strings.NewReader(meta + "\n" +
+		`{"timestamp":"2026-01-02T08:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":null}}` + "\n"))
+	if err == nil || err.Error() != "missing content at line 2" {
+		t.Fatalf("err = %v, want 'missing content at line 2'", err)
+	}
+	_, err = parseCodexReader(strings.NewReader(meta + "\n" +
+		`{"timestamp":"2026-01-02T08:00:01.000Z","type":"response_item","payload":{"type":"agent_message","author":"a","recipient":"b"}}` + "\n"))
+	if err == nil || err.Error() != "missing content at line 2" {
+		t.Fatalf("err = %v, want 'missing content at line 2'", err)
+	}
+	// An explicitly empty content array stays allowed: zero turns.
+	s, err := parseCodexReader(strings.NewReader(meta + "\n" +
+		`{"timestamp":"2026-01-02T08:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[]}}` + "\n"))
+	if err != nil || len(s.Turns) != 0 {
+		t.Fatalf("err = %v, turns = %d, want nil, 0", err, len(s.Turns))
 	}
 }
 

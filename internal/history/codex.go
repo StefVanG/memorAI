@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -14,12 +13,6 @@ import (
 )
 
 const codexAdapterName = "codex"
-
-// maxDecodedBytes caps the decoded size of a zstd-compressed session
-// at the ingest boundary (design §8): a stream decoding more fails
-// the session as "decoded size over limit". Tests lower it and
-// restore it with t.Cleanup.
-var maxDecodedBytes int64 = 1 << 30
 
 // codexIgnored are the entry types Codex CLI writes as metadata,
 // carried verbatim from docs/history-formats.md. A release that adds
@@ -78,28 +71,11 @@ func (codexAdapter) Parse(path string) (Session, error) {
 			return Session{}, err
 		}
 		defer d.Close()
-		// The cap is on decoded bytes; plain files are capped
-		// per line by readLines.
-		return parseCodexReaderAt(&cappedReader{r: d, limit: maxDecodedBytes}, path)
+		// The total-bytes cap sits in readLines (shared by all
+		// adapters); the decoder feeds it the decoded bytes.
+		return parseCodexReaderAt(d, path)
 	}
 	return parseCodexReaderAt(f, path)
-}
-
-// cappedReader counts the bytes read from r and fails once the
-// decoded size exceeds limit (design §8).
-type cappedReader struct {
-	r     io.Reader
-	read  int64
-	limit int64
-}
-
-func (c *cappedReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.read += int64(n)
-	if c.read > c.limit {
-		return 0, errors.New("decoded size over limit")
-	}
-	return n, err
 }
 
 // parseCodexReader normalizes one Codex CLI session stream; the
@@ -197,7 +173,7 @@ func (p *codexParse) line(n int, raw []byte) error {
 		p.session.Ignored[e.Type]++
 		return nil
 	}
-	return fmt.Errorf("unknown entry type %q at line %d", e.Type, n)
+	return fmt.Errorf("unknown entry type %q at line %d", safeValue(e.Type), n)
 }
 
 // sessionMeta reads the identity, envelope fields and origin from
@@ -318,7 +294,7 @@ func (p *codexParse) responseItem(n int, raw *json.RawMessage, ts string) error 
 		// Recognized, not what was said: skipped.
 		return nil
 	}
-	return fmt.Errorf("unknown entry type %q at line %d", "response_item/"+item.Type, n)
+	return fmt.Errorf("unknown entry type %q at line %d", safeValue("response_item/"+item.Type), n)
 }
 
 func (p *codexParse) message(n int, item codexItem, ts string) error {
@@ -342,7 +318,7 @@ func (p *codexParse) message(n int, item codexItem, ts string) error {
 			case "input_image":
 				// Recognized block that carries no say: skipped.
 			default:
-				return fmt.Errorf("unknown block type %q at line %d", b.Type, n)
+				return fmt.Errorf("unknown block type %q at line %d", safeValue(b.Type), n)
 			}
 		}
 		return nil
@@ -356,12 +332,12 @@ func (p *codexParse) message(n int, item codexItem, ts string) error {
 			case "output_text":
 				p.turn(n, ts, Assistant, b.Text)
 			default:
-				return fmt.Errorf("unknown block type %q at line %d", b.Type, n)
+				return fmt.Errorf("unknown block type %q at line %d", safeValue(b.Type), n)
 			}
 		}
 		return nil
 	}
-	return fmt.Errorf("unknown role %q at line %d", item.Role, n)
+	return fmt.Errorf("unknown role %q at line %d", safeValue(item.Role), n)
 }
 
 // agentMessage is a response_item carrying a message between Codex
@@ -380,15 +356,20 @@ func (p *codexParse) agentMessage(n int, item codexItem, ts string) error {
 		case "encrypted_content":
 			// Encrypted inter-agent state: skipped.
 		default:
-			return fmt.Errorf("unknown block type %q at line %d", b.Type, n)
+			return fmt.Errorf("unknown block type %q at line %d", safeValue(b.Type), n)
 		}
 	}
 	return nil
 }
 
 // codexContent decodes a message or agent_message content: an array
-// of blocks (docs/history-formats.md).
+// of blocks (docs/history-formats.md). A missing or null content
+// fails the session: an explicitly empty array is allowed (zero
+// turns).
 func codexContent(raw json.RawMessage, n int) ([]codexBlock, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, fmt.Errorf("missing content at line %d", n)
+	}
 	var blocks []codexBlock
 	if err := json.Unmarshal(raw, &blocks); err != nil {
 		return nil, fmt.Errorf("unknown content at line %d", n)

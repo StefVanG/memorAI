@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 )
 
@@ -134,6 +136,12 @@ func parseClaudeReaderAt(r io.Reader, path string) (Session, error) {
 	if p.sessionID == "" {
 		return Session{}, errNoSessionID
 	}
+	// A file under a subagents/ dir is a subagent session: without
+	// an agentId it would parse with the parent's identity and
+	// interactive origin, so it fails visibly.
+	if filepath.Base(filepath.Dir(path)) == "subagents" && p.agentID == "" {
+		return Session{}, errors.New("missing agentId")
+	}
 	// A subagent file carries the parent's sessionId plus an
 	// agentId; the identity must differ, or coverage would treat
 	// subagent and parent as one session.
@@ -178,7 +186,7 @@ func (p *claudeParse) line(n int, raw []byte) error {
 		p.session.Ignored[e.Type]++
 		return nil
 	}
-	return fmt.Errorf("unknown entry type %q at line %d", e.Type, n)
+	return fmt.Errorf("unknown entry type %q at line %d", safeValue(e.Type), n)
 }
 
 // envelope fills the session's identity and envelope fields from the
@@ -220,8 +228,12 @@ func message(raw *json.RawMessage, n int) (claudeMessage, error) {
 }
 
 // splitContent splits a message.content, a string or an array of
-// blocks (docs/history-formats.md).
+// blocks (docs/history-formats.md). A missing or null content fails
+// the session: an explicitly empty array is allowed (zero turns).
 func splitContent(raw json.RawMessage, n int) (string, []claudeBlock, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil, fmt.Errorf("missing content at line %d", n)
+	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
 		return s, nil, nil
@@ -239,7 +251,7 @@ func (p *claudeParse) user(n int, e claudeEntry) error {
 		return err
 	}
 	if m.Role != "user" {
-		return fmt.Errorf("unknown role %q at line %d", m.Role, n)
+		return fmt.Errorf("unknown role %q at line %d", safeValue(m.Role), n)
 	}
 	text, blocks, err := splitContent(m.Content, n)
 	if err != nil {
@@ -272,7 +284,7 @@ func (p *claudeParse) user(n int, e claudeEntry) error {
 		case "image", "document":
 			// Recognized blocks that carry no say: skipped, like thinking.
 		default:
-			return fmt.Errorf("unknown block type %q at line %d", b.Type, n)
+			return fmt.Errorf("unknown block type %q at line %d", safeValue(b.Type), n)
 		}
 	}
 	return nil
@@ -284,7 +296,7 @@ func (p *claudeParse) assistant(n int, e claudeEntry) error {
 		return err
 	}
 	if m.Role != "assistant" {
-		return fmt.Errorf("unknown role %q at line %d", m.Role, n)
+		return fmt.Errorf("unknown role %q at line %d", safeValue(m.Role), n)
 	}
 	_, blocks, err := splitContent(m.Content, n)
 	if err != nil {
@@ -305,7 +317,7 @@ func (p *claudeParse) assistant(n int, e claudeEntry) error {
 		case "thinking", "tool_addition":
 			// Recognized, not what was said: skipped.
 		default:
-			return fmt.Errorf("unknown block type %q at line %d", b.Type, n)
+			return fmt.Errorf("unknown block type %q at line %d", safeValue(b.Type), n)
 		}
 	}
 	return nil
