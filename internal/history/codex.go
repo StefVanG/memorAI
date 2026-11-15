@@ -283,6 +283,8 @@ func (p *codexParse) responseItem(n int, raw *json.RawMessage, ts string) error 
 	switch item.Type {
 	case "message":
 		return p.message(n, item, ts)
+	case "agent_message":
+		return p.agentMessage(n, item, ts)
 	case "function_call", "custom_tool_call":
 		p.session.Turns = append(p.session.Turns, Turn{
 			Line: n, Time: ts, Kind: ToolCall, Tool: item.Name,
@@ -362,8 +364,30 @@ func (p *codexParse) message(n int, item codexItem, ts string) error {
 	return fmt.Errorf("unknown role %q at line %d", item.Role, n)
 }
 
-// codexContent decodes a message's content: an array of blocks
-// (docs/history-formats.md).
+// agentMessage is a response_item carrying a message between Codex
+// agents (docs/history-formats.md): one meta turn per input_text
+// block (another agent's text, never the user's); encrypted_content
+// blocks are skipped; any other block type fails as usual.
+func (p *codexParse) agentMessage(n int, item codexItem, ts string) error {
+	blocks, err := codexContent(item.Content, n)
+	if err != nil {
+		return err
+	}
+	for _, b := range blocks {
+		switch b.Type {
+		case "input_text":
+			p.turn(n, ts, Meta, b.Text)
+		case "encrypted_content":
+			// Encrypted inter-agent state: skipped.
+		default:
+			return fmt.Errorf("unknown block type %q at line %d", b.Type, n)
+		}
+	}
+	return nil
+}
+
+// codexContent decodes a message or agent_message content: an array
+// of blocks (docs/history-formats.md).
 func codexContent(raw json.RawMessage, n int) ([]codexBlock, error) {
 	var blocks []codexBlock
 	if err := json.Unmarshal(raw, &blocks); err != nil {

@@ -37,6 +37,7 @@ Reasoning/thinking blocks are skipped: they are not what was said.
 - Entry `type`s:
   - `response_item` with `payload.type`:
     - `message`: `payload.role` `user` (content blocks `input_text` with `text`, `input_image`), `assistant` (`output_text`), `developer` (system instructions: skipped). A user `input_text` starting with `# AGENTS.md instructions`, `<environment_context>`, `<recommended_plugins>`, `<guardian_tool_descriptions>`, `<subagent_notification>`, `<turn_aborted>`, `<skill>` or `<external_codex_apps_open_page>` is `meta`. (A `<task>` block is user text.)
+    - `agent_message` (`payload.author`, `payload.recipient`; content blocks `input_text` with `text`, `encrypted_content`): a message between Codex agents. One `meta` turn per `input_text` block (another agent's text, never the user's); `encrypted_content` skipped.
     - `function_call`, `custom_tool_call` (`name`, `call_id`): `tool_call`. `function_call_output`, `custom_tool_call_output`: `tool_result`.
     - `web_search_call` (`action.type`, `action.query`/`queries`/`url`, `status`): `tool_call` with tool `web_search`. `tool_search_call` (`call_id`, `arguments`): `tool_call` with tool `tool_search`. `tool_search_output` (`call_id`, `tools`): `tool_result`.
     - `reasoning`: skipped.

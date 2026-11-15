@@ -121,6 +121,42 @@ func TestCodexNewEntryTypes(t *testing.T) {
 	}
 }
 
+func TestCodexAgentMessage(t *testing.T) {
+	s, err := Codex().Parse(codexFixture(t, "rollout-agentmsg.jsonl"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	// An agent_message is text between Codex agents: one meta turn
+	// per input_text block, never the user's words; the
+	// encrypted_content block is skipped.
+	want := []Kind{Meta, Meta}
+	if len(s.Turns) != len(want) {
+		t.Fatalf("got %d turns, want %d: %v", len(s.Turns), len(want), kinds(s.Turns))
+	}
+	for i, k := range want {
+		if s.Turns[i].Kind != k {
+			t.Errorf("turn %d kind = %q, want %q (all: %v)", i, s.Turns[i].Kind, k, kinds(s.Turns))
+		}
+	}
+	if got := s.Turns[0].Text; got != "check the flaky test before rerunning" {
+		t.Errorf("turn 0 Text = %q, want the first input_text", got)
+	}
+	if got := s.Turns[1].Text; got != "rerun with -count=1" {
+		t.Errorf("turn 1 Text = %q, want the second input_text", got)
+	}
+	if s.ID != "codex-synthetic-agentmsg" {
+		t.Errorf("ID = %q, want codex-synthetic-agentmsg", s.ID)
+	}
+
+	// Any other block type inside an agent_message fails as usual.
+	metaLine := `{"timestamp":"2026-01-02T12:00:00.000Z","type":"session_meta","payload":{"id":"codex-synthetic-agentmsg-bad"}}`
+	badLine := `{"timestamp":"2026-01-02T12:00:01.000Z","type":"response_item","payload":{"type":"agent_message","author":"agent-a","recipient":"agent-b","content":[{"type":"hologram"}]}}`
+	_, err = parseCodexReader(strings.NewReader(metaLine + "\n" + badLine + "\n"))
+	if err == nil || err.Error() != `unknown block type "hologram" at line 2` {
+		t.Fatalf("err = %v, want %q", err, `unknown block type "hologram" at line 2`)
+	}
+}
+
 func TestCodexOrigin(t *testing.T) {
 	cases := []struct {
 		name string
