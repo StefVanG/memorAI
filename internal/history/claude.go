@@ -78,6 +78,7 @@ type claudeEntry struct {
 	CWD              string           `json:"cwd"`
 	GitBranch        string           `json:"gitBranch"`
 	Version          string           `json:"version"`
+	Entrypoint       string           `json:"entrypoint"`
 	IsMeta           bool             `json:"isMeta"`
 	IsCompactSummary bool             `json:"isCompactSummary"`
 	Message          *json.RawMessage `json:"message"`
@@ -140,13 +141,25 @@ func parseClaudeReaderAt(r io.Reader, path string) (Session, error) {
 		p.sessionID += "/" + p.agentID
 	}
 	p.session.ID = p.sessionID
+	// Session origin (docs/history-formats.md, "Session origin"):
+	// a subagent file is subagent, a session started through the SDK
+	// (entrypoint sdk-*) is delegated, everything else interactive.
+	switch {
+	case p.agentID != "":
+		p.session.Origin = Subagent
+	case strings.HasPrefix(p.entrypoint, "sdk-"):
+		p.session.Origin = Delegated
+	default:
+		p.session.Origin = Interactive
+	}
 	return p.session, nil
 }
 
 type claudeParse struct {
-	session   Session
-	sessionID string
-	agentID   string
+	session    Session
+	sessionID  string
+	agentID    string
+	entrypoint string
 }
 
 func (p *claudeParse) line(n int, raw []byte) error {
@@ -176,6 +189,9 @@ func (p *claudeParse) envelope(e claudeEntry) {
 	}
 	if p.agentID == "" {
 		p.agentID = e.AgentID
+	}
+	if p.entrypoint == "" {
+		p.entrypoint = e.Entrypoint
 	}
 	if p.session.CWD == "" {
 		p.session.CWD = e.CWD

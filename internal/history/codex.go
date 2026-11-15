@@ -28,19 +28,26 @@ var maxDecodedBytes int64 = 1 << 30
 // one carries the identity, later ones are counted in
 // Ignored["session_meta"].
 var codexIgnored = map[string]bool{
-	"turn_context":       true,
-	"event_msg":          true,
-	"token_usage_record": true,
-	"world_state":        true,
+	"turn_context":                       true,
+	"event_msg":                          true,
+	"token_usage_record":                 true,
+	"world_state":                        true,
+	"inter_agent_communication_metadata": true,
 }
 
 // codexMetaPrefixes mark harness-injected text in a user message
 // (docs/history-formats.md). An input_text starting with one is meta
-// and is never attributed to the user.
+// and is never attributed to the user. A <task> block is user text,
+// not harness text: it is not a prefix here.
 var codexMetaPrefixes = []string{
 	"# AGENTS.md instructions",
 	"<environment_context>",
 	"<recommended_plugins>",
+	"<guardian_tool_descriptions>",
+	"<subagent_notification>",
+	"<turn_aborted>",
+	"<skill>",
+	"<external_codex_apps_open_page>",
 }
 
 type codexAdapter struct{}
@@ -135,12 +142,15 @@ type codexEntry struct {
 	Payload   *json.RawMessage `json:"payload"`
 }
 
-// codexSessionMeta carries the session's identity and envelope
-// fields (docs/history-formats.md).
+// codexSessionMeta carries the session's identity, envelope fields
+// and origin markers (docs/history-formats.md). Source is a string
+// in most files and a JSON object in some, so it stays raw.
 type codexSessionMeta struct {
-	ID         string `json:"id"`
-	CWD        string `json:"cwd"`
-	CLIVersion string `json:"cli_version"`
+	ID         string          `json:"id"`
+	CWD        string          `json:"cwd"`
+	CLIVersion string          `json:"cli_version"`
+	Originator string          `json:"originator"`
+	Source     json.RawMessage `json:"source"`
 	Git        struct {
 		Branch string `json:"branch"`
 	} `json:"git"`
@@ -180,6 +190,8 @@ func (p *codexParse) line(n int, raw []byte) error {
 		return p.sessionMeta(n, e)
 	case "response_item":
 		return p.responseItem(n, e.Payload, e.Timestamp)
+	case "compacted":
+		return p.compacted(n, e.Payload, e.Timestamp)
 	}
 	if codexIgnored[e.Type] {
 		p.session.Ignored[e.Type]++
@@ -188,8 +200,9 @@ func (p *codexParse) line(n int, raw []byte) error {
 	return fmt.Errorf("unknown entry type %q at line %d", e.Type, n)
 }
 
-// sessionMeta reads the identity from the first session_meta; a
-// resumed session appends later ones, which are ignored and counted.
+// sessionMeta reads the identity, envelope fields and origin from
+// the first session_meta; a resumed session appends later ones,
+// which are ignored and counted.
 func (p *codexParse) sessionMeta(n int, e codexEntry) error {
 	if e.Payload == nil {
 		return fmt.Errorf("missing payload at line %d", n)
@@ -212,6 +225,49 @@ func (p *codexParse) sessionMeta(n int, e codexEntry) error {
 	}
 	if p.session.GitBranch == "" {
 		p.session.GitBranch = m.Git.Branch
+	}
+	p.session.Origin = codexOrigin(m.Source, m.Originator)
+	return nil
+}
+
+// codexOrigin derives the session origin from the first
+// session_meta (docs/history-formats.md, "Session origin"): a
+// subagent object source is a subagent session, an "exec" source or
+// a "Claude Code" originator a delegated one, everything else
+// interactive.
+func codexOrigin(source json.RawMessage, originator string) Origin {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(source, &obj) == nil {
+		if _, ok := obj["subagent"]; ok {
+			return Subagent
+		}
+	}
+	var s string
+	if json.Unmarshal(source, &s) == nil && s == "exec" {
+		return Delegated
+	}
+	if originator == "Claude Code" {
+		return Delegated
+	}
+	return Interactive
+}
+
+// compacted is a compaction written by the Codex harness
+// (docs/history-formats.md): payload.message is the summary text;
+// payload.replacement_history repeats earlier turns and is ignored,
+// window_id is optional. An empty message writes no turn.
+func (p *codexParse) compacted(n int, raw *json.RawMessage, ts string) error {
+	if raw == nil {
+		return fmt.Errorf("missing payload at line %d", n)
+	}
+	var c struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(*raw, &c); err != nil {
+		return fmt.Errorf("invalid JSON at line %d", n)
+	}
+	if c.Message != "" {
+		p.turn(n, ts, Summary, c.Message)
 	}
 	return nil
 }
@@ -236,6 +292,25 @@ func (p *codexParse) responseItem(n int, raw *json.RawMessage, ts string) error 
 		p.session.Turns = append(p.session.Turns, Turn{
 			Line: n, Time: ts, Kind: ToolResult,
 		})
+		return nil
+	case "web_search_call":
+		p.session.Turns = append(p.session.Turns, Turn{
+			Line: n, Time: ts, Kind: ToolCall, Tool: "web_search",
+		})
+		return nil
+	case "tool_search_call":
+		p.session.Turns = append(p.session.Turns, Turn{
+			Line: n, Time: ts, Kind: ToolCall, Tool: "tool_search",
+		})
+		return nil
+	case "tool_search_output":
+		p.session.Turns = append(p.session.Turns, Turn{
+			Line: n, Time: ts, Kind: ToolResult,
+		})
+		return nil
+	case "additional_tools", "compaction":
+		// Tool definitions and encrypted compaction state: metadata.
+		p.session.Ignored["response_item/"+item.Type]++
 		return nil
 	case "reasoning":
 		// Recognized, not what was said: skipped.

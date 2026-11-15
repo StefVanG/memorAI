@@ -82,7 +82,7 @@ func TestDiscoverSkipsSymlinksAndNonSessions(t *testing.T) {
 		got = append(got, filepath.ToSlash(rel))
 	}
 	sort.Strings(got)
-	want := []string{"badblock.jsonl", "s1.jsonl", "s1/subagents/agent-a1.jsonl", "tail.jsonl", "unknown.jsonl"}
+	want := []string{"badblock.jsonl", "s1.jsonl", "s1/subagents/agent-a1.jsonl", "sdk.jsonl", "tail.jsonl", "unknown.jsonl"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("sessions = %v, want %v", got, want)
 	}

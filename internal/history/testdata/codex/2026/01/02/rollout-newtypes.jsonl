@@ -1,0 +1,15 @@
+{"timestamp":"2026-01-02T10:00:00.000Z","type":"session_meta","payload":{"id":"codex-synthetic-newtypes","timestamp":"2026-01-02T10:00:00.000Z","cwd":"/tmp/proj","cli_version":"0.169.0","git":{"branch":"main"}}}
+{"timestamp":"2026-01-02T10:00:01.000Z","type":"inter_agent_communication_metadata","payload":{"from":"agent-a"}}
+{"timestamp":"2026-01-02T10:00:02.000Z","type":"response_item","payload":{"type":"additional_tools","tools":[{"type":"function","name":"search_docs"}]}}
+{"timestamp":"2026-01-02T10:00:03.000Z","type":"response_item","payload":{"type":"compaction","encrypted_content":"synthetic-encrypted-blob"}}
+{"timestamp":"2026-01-02T10:00:04.000Z","type":"response_item","payload":{"type":"web_search_call","action":{"type":"search","query":"synthetic query"},"status":"completed"}}
+{"timestamp":"2026-01-02T10:00:05.000Z","type":"response_item","payload":{"type":"tool_search_call","call_id":"call_10","arguments":"{}"}}
+{"timestamp":"2026-01-02T10:00:06.000Z","type":"response_item","payload":{"type":"tool_search_output","call_id":"call_10","tools":[{"name":"synthetic_tool"}]}}
+{"timestamp":"2026-01-02T10:00:07.000Z","type":"compacted","payload":{"message":"synthetic compaction summary","replacement_history":[{"type":"message","role":"user"}],"window_id":"w1"}}
+{"timestamp":"2026-01-02T10:00:08.000Z","type":"compacted","payload":{"message":"","replacement_history":[]}}
+{"timestamp":"2026-01-02T10:00:09.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<guardian_tool_descriptions>synthetic tool list</guardian_tool_descriptions>"}]}}
+{"timestamp":"2026-01-02T10:00:10.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<subagent_notification>synthetic notification</subagent_notification>"}]}}
+{"timestamp":"2026-01-02T10:00:11.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>synthetic abort note</turn_aborted>"}]}}
+{"timestamp":"2026-01-02T10:00:12.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<skill>synthetic skill</skill>"}]}}
+{"timestamp":"2026-01-02T10:00:13.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<external_codex_apps_open_page>synthetic page</external_codex_apps_open_page>"}]}}
+{"timestamp":"2026-01-02T10:00:14.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<task>summarize the repo</task>"}]}}

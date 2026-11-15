@@ -80,6 +80,34 @@ func TestClaudeSubagentIdentity(t *testing.T) {
 	}
 }
 
+func TestClaudeOrigin(t *testing.T) {
+	a := ClaudeCode()
+	// A subagent file carries the parent's sessionId plus an agentId.
+	sub, err := a.Parse(claudeFixture(t, "s1/subagents/agent-a1.jsonl"))
+	if err != nil {
+		t.Fatalf("Parse subagent: %v", err)
+	}
+	if sub.Origin != Subagent {
+		t.Errorf("subagent Origin = %q, want subagent", sub.Origin)
+	}
+	// A program-started session: the envelope's entrypoint starts with sdk-.
+	sdk, err := a.Parse(claudeFixture(t, "sdk.jsonl"))
+	if err != nil {
+		t.Fatalf("Parse sdk: %v", err)
+	}
+	if sdk.Origin != Delegated {
+		t.Errorf("sdk Origin = %q, want delegated", sdk.Origin)
+	}
+	// A plain interactive session: no agentId, no sdk- entrypoint.
+	s1, err := a.Parse(claudeFixture(t, "s1.jsonl"))
+	if err != nil {
+		t.Fatalf("Parse s1: %v", err)
+	}
+	if s1.Origin != Interactive {
+		t.Errorf("s1 Origin = %q, want interactive", s1.Origin)
+	}
+}
+
 func TestClaudeForkBoilerplateIsMeta(t *testing.T) {
 	// Claude Code injects <fork-boilerplate> as a forked subagent's
 	// first user turn: harness text, never the user's words.

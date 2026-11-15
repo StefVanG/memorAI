@@ -35,6 +35,18 @@ const (
 	Summary    Kind = "summary"
 )
 
+// Origin reports how a session was started (docs/history-formats.md,
+// "Session origin"). A delegated or subagent session has its "user"
+// turns written by a program or another agent, not by the person:
+// pass 1 must not take them as the user's words.
+type Origin string
+
+const (
+	Interactive Origin = "interactive"
+	Delegated   Origin = "delegated"
+	Subagent    Origin = "subagent"
+)
+
 // Turn is one normalized turn of a session. Text is set for user,
 // meta, assistant and summary turns; Tool for tool_call turns;
 // IsError for tool_result turns. One entry line can yield several
@@ -62,6 +74,7 @@ type Session struct {
 	GitBranch    string
 	AgentVersion string
 	Started      string
+	Origin       Origin
 	Digest       string
 	Turns        []Turn
 	Ignored      map[string]int

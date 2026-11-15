@@ -77,6 +77,78 @@ func TestCodexParsesTurns(t *testing.T) {
 	}
 }
 
+func TestCodexNewEntryTypes(t *testing.T) {
+	s, err := Codex().Parse(codexFixture(t, "rollout-newtypes.jsonl"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	// compacted's empty message writes no turn; the five new harness
+	// tags are meta; <task> stays user text.
+	want := []Kind{ToolCall, ToolCall, ToolResult, Summary, Meta, Meta, Meta, Meta, Meta, User}
+	if len(s.Turns) != len(want) {
+		t.Fatalf("got %d turns, want %d: %v", len(s.Turns), len(want), kinds(s.Turns))
+	}
+	for i, k := range want {
+		if s.Turns[i].Kind != k {
+			t.Errorf("turn %d kind = %q, want %q (all: %v)", i, s.Turns[i].Kind, k, kinds(s.Turns))
+		}
+	}
+	if got := s.Turns[0].Tool; got != "web_search" {
+		t.Errorf("web_search_call turn Tool = %q, want web_search", got)
+	}
+	if got := s.Turns[1].Tool; got != "tool_search" {
+		t.Errorf("tool_search_call turn Tool = %q, want tool_search", got)
+	}
+	if got := s.Turns[3].Text; got != "synthetic compaction summary" {
+		t.Errorf("summary turn Text = %q, want the compacted payload.message", got)
+	}
+	if got := s.Turns[9].Text; got != "<task>summarize the repo</task>" {
+		t.Errorf("<task> turn Text = %q, want the task text (a <task> is user text, not meta)", got)
+	}
+	for typ, wantN := range map[string]int{
+		"inter_agent_communication_metadata": 1,
+		"response_item/additional_tools":     1,
+		"response_item/compaction":           1,
+		// The first session_meta is the identity carrier, not ignored.
+		"session_meta": 0,
+	} {
+		if n := s.Ignored[typ]; n != wantN {
+			t.Errorf("Ignored[%q] = %d, want %d", typ, n, wantN)
+		}
+	}
+	if s.Origin != Interactive {
+		t.Errorf("Origin = %q, want interactive (no source, no delegated originator)", s.Origin)
+	}
+}
+
+func TestCodexOrigin(t *testing.T) {
+	cases := []struct {
+		name string
+		meta string
+		want Origin
+	}{
+		{"subagent source object", `{"id":"c1","source":{"subagent":{"agent_id":"a1"}}}`, Subagent},
+		{"exec source", `{"id":"c2","source":"exec"}`, Delegated},
+		{"claude code originator", `{"id":"c3","originator":"Claude Code"}`, Delegated},
+		{"plain cli", `{"id":"c4","source":"cli"}`, Interactive},
+		// The rules are ordered: a subagent object source wins over a
+		// delegated originator.
+		{"subagent object wins over originator", `{"id":"c5","source":{"subagent":{"agent_id":"a1"}},"originator":"Claude Code"}`, Subagent},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			line := `{"timestamp":"2026-01-02T08:00:00.000Z","type":"session_meta","payload":` + c.meta + `}`
+			s, err := parseCodexReader(strings.NewReader(line + "\n"))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if s.Origin != c.want {
+				t.Errorf("Origin = %q, want %q", s.Origin, c.want)
+			}
+		})
+	}
+}
+
 func TestCodexIsSession(t *testing.T) {
 	a := Codex()
 	for _, name := range []string{"rollout-2026-01-02T08-00-00-00000000-0000.jsonl", "rollout-2026-01-02T08-00-00-00000000-0000.jsonl.zst"} {
