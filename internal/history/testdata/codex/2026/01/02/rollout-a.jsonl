@@ -1,0 +1,15 @@
+{"timestamp":"2026-01-02T08:00:00.000Z","type":"session_meta","payload":{"id":"codex-synthetic-0001","timestamp":"2026-01-02T08:00:00.000Z","cwd":"/tmp/proj","originator":"codex_cli","cli_version":"0.169.0","git":{"branch":"main"}}}
+{"timestamp":"2026-01-02T08:00:01.000Z","type":"turn_context","payload":{"model":"synthetic-model","approval_policy":"never"}}
+{"timestamp":"2026-01-02T08:00:02.000Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are a synthetic coding agent."}]}}
+{"timestamp":"2026-01-02T08:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nRun the local checks before reporting."}]}}
+{"timestamp":"2026-01-02T08:00:04.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>Working in /tmp/proj on branch main</environment_context>"}]}}
+{"timestamp":"2026-01-02T08:00:05.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"can you summarize the build log?"}]}}
+{"timestamp":"2026-01-02T08:00:06.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"the build log says the tests are green"}]}}
+{"timestamp":"2026-01-02T08:00:07.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"text":"synthetic reasoning"}]}}
+{"timestamp":"2026-01-02T08:00:08.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"[{\"cmd\":[\"go\",\"test\"]}]","call_id":"call_01"}}
+{"timestamp":"2026-01-02T08:00:09.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_01","output":"ok: all tests passed"}}
+{"timestamp":"2026-01-02T08:00:10.000Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","arguments":"synthetic patch","call_id":"call_02"}}
+{"timestamp":"2026-01-02T08:00:11.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_02","output":"applied"}}
+{"timestamp":"2026-01-02T08:00:12.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"item_01"}}}
+{"timestamp":"2026-01-02T08:00:13.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_tokens":1234}}}
+{"timestamp":"2026-01-02T08:00:14.000Z","type":"token_usage_record","payload":{"input_tokens":1000,"output_tokens":234}}

@@ -51,6 +51,7 @@ var claudeMetaPrefixes = []string{
 	"<local-command-stdout>",
 	"<command-name>",
 	"<command-message>",
+	"<fork-boilerplate>",
 }
 
 type claudeAdapter struct{}

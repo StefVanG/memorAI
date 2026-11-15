@@ -3,6 +3,7 @@ module github.com/StefVanG/memorai
 go 1.27.3
 
 require (
+	github.com/klauspost/compress v1.20.4
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	modernc.org/sqlite v1.62.0
 )

@@ -80,6 +80,24 @@ func TestClaudeSubagentIdentity(t *testing.T) {
 	}
 }
 
+func TestClaudeForkBoilerplateIsMeta(t *testing.T) {
+	// Claude Code injects <fork-boilerplate> as a forked subagent's
+	// first user turn: harness text, never the user's words.
+	s, err := ClaudeCode().Parse(claudeFixture(t, "s1/subagents/agent-a1.jsonl"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	want := []Kind{Meta, User, Assistant}
+	if len(s.Turns) != len(want) {
+		t.Fatalf("got %d turns, want %d: %v", len(s.Turns), len(want), kinds(s.Turns))
+	}
+	for i, k := range want {
+		if s.Turns[i].Kind != k {
+			t.Errorf("turn %d kind = %q, want %q (all: %v)", i, s.Turns[i].Kind, k, kinds(s.Turns))
+		}
+	}
+}
+
 func TestClaudeUnknownTypeFails(t *testing.T) {
 	_, err := ClaudeCode().Parse(claudeFixture(t, "unknown.jsonl"))
 	if err == nil || err.Error() != `unknown entry type "brand-new-type" at line 2` {
