@@ -1,16 +1,20 @@
-// Package store implements the memorAI data home: its directory layout,
-// config, locking and atomic writes. Every command that writes to the
-// data home must hold Lock for the duration of its writes.
+// Package store implements the memorAI data home: a private directory
+// holding config.json and the SQLite database. The home is not a git
+// repo and has no file lock: memorAI is read-only over the world, and
+// every write goes to the data home's database through db.Write,
+// where SQLite's WAL locking serialises the writers (docs/design.md
+// §2, §3, phase 0).
 package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/StefVanG/memorai/internal/db"
 )
@@ -29,6 +33,21 @@ func defaultConfig() Config {
 	}
 }
 
+// configKeys is the complete set of keys config.json may carry.
+// Anything else — including the keys the phase-0 rework removed — is
+// an error, so a stale config fails loudly instead of being silently
+// ignored (docs/design.md §10).
+var configKeys = map[string]bool{
+	"roots":                true,
+	"live_config_dirs":     true,
+	"graduation_threshold": true,
+	"private_terms":        true,
+}
+
+// removedConfigKeys are named in the unknown-key error so a user with
+// a phase-1 config knows the key is gone on purpose, not by accident.
+const removedConfigKeys = "quiet_minutes, global_rule_files, repo_rule_files"
+
 // Home returns the data home directory: $MEMORAI_HOME when set,
 // otherwise ~/.memorai.
 func Home() string {
@@ -42,118 +61,152 @@ func Home() string {
 	return filepath.Join(home, ".memorai")
 }
 
-// homeDirs are the directories Init creates, relative to the home.
-var homeDirs = []string{
-	"facts",
-	"entities/repos",
-	"rules",
-	"rules/roles",
-	"pending",
-	"ledger",
-}
-
-// Init creates the data home layout, a default config.json, a .gitignore
-// keeping the lock, temp files and the session-start timestamp out of
-// git, and the home git repo with its first commit. It is idempotent: an
-// existing home keeps its config.json, .gitignore, contents and history.
-// A half-initialized home (a .git directory with no commits) gets its
-// first commit here too.
+// Init prepares the data home at home for use. It first refuses the
+// two layouts it cannot adopt — a home that carries the phase-1
+// layout (a .git directory or facts/ from the git-backed era) and a
+// home that would sit inside a git work tree — and only then creates
+// the directory with mode 0700 (an existing one is chmodded to 0700),
+// writes a default config.json with mode 0600 when missing, and opens
+// the database.
+//
+// It is idempotent: an existing config.json is never overwritten and
+// an existing database is left otherwise untouched. No
+// subdirectories are created: the home holds only config.json and
+// memorai.db (plus its -wal/-shm sidecars).
 func Init(home string) error {
-	for _, d := range homeDirs {
-		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
-			return fmt.Errorf("memorai: mkdir %s: %w", d, err)
-		}
+	// The refusals run before anything is created or chmodded, so a
+	// refused init leaves the disk exactly as it was.
+	if hasPhase1Layout(home) {
+		return fmt.Errorf("memorai: %s is a phase-1 data home (git-backed); move it away and run init again", home)
 	}
-	cfgPath := filepath.Join(home, "config.json")
-	if _, err := os.Stat(cfgPath); err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("memorai: stat config.json: %w", err)
-		}
-		if err := WriteJSON(cfgPath, defaultConfig()); err != nil {
-			return fmt.Errorf("memorai: write config.json: %w", err)
-		}
+	inside, err := insideGitWorkTree(home)
+	if err != nil {
+		return err
 	}
-	// The store: every fact, copy, repo record and audit event lives
-	// in this one file (design §3). Opening it creates it with mode
-	// 0600 when missing and runs any pending migrations.
+	if inside {
+		return fmt.Errorf("memorai: the data home %s is inside a git work tree; choose a folder outside every repo", home)
+	}
+	if err := ensureHomeDir(home); err != nil {
+		return err
+	}
+	if err := ensureConfig(home); err != nil {
+		return err
+	}
 	if _, err := db.Open(filepath.Join(home, "memorai.db")); err != nil {
 		return fmt.Errorf("memorai: open memorai.db: %w", err)
-	}
-	gitignorePath := filepath.Join(home, ".gitignore")
-	createdGitignore := false
-	if _, err := os.Stat(gitignorePath); err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("memorai: stat .gitignore: %w", err)
-		}
-		if err := os.WriteFile(gitignorePath, []byte(".lock\n*.tmp\nledger/last-session-start\n"), 0o644); err != nil {
-			return fmt.Errorf("memorai: write .gitignore: %w", err)
-		}
-		createdGitignore = true
-	}
-	if _, err := os.Stat(filepath.Join(home, ".git")); err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("memorai: stat .git: %w", err)
-		}
-		if err := git(home, "init"); err != nil {
-			return fmt.Errorf("memorai: git init: %w", err)
-		}
-		return Commit(home, "chore: initialize memorAI home")
-	}
-	if !hasCommits(home) {
-		return Commit(home, "chore: initialize memorAI home")
-	}
-	if createdGitignore {
-		return Commit(home, "chore: ignore lock and temp files", ".gitignore")
 	}
 	return nil
 }
 
-// hasCommits reports whether the git repo in dir has at least one commit.
-func hasCommits(dir string) bool {
-	return git(dir, "rev-parse", "HEAD") == nil
+// hasPhase1Layout reports whether home still carries the phase-1
+// layout: a home of that era was a git repo with a facts/ directory
+// (docs/design.md §10). Either marker is enough to refuse: the data
+// must be moved away, not merged into the new home.
+func hasPhase1Layout(home string) bool {
+	for _, name := range []string{".git", "facts"} {
+		if _, err := os.Stat(filepath.Join(home, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
-// LoadConfig reads config.json from the data home. Fields absent from the
-// file keep their defaults.
-func LoadConfig(home string) (Config, error) {
-	cfg := defaultConfig()
-	data, err := os.ReadFile(filepath.Join(home, "config.json"))
+// insideGitWorkTree reports whether the data home at home would sit
+// inside a git work tree (docs/design.md §2: the home is private
+// state, never repo content). It runs the read-only check
+// `git -C <dir> rev-parse --is-inside-work-tree` with
+// GIT_OPTIONAL_LOCKS=0, in the nearest existing ancestor of home: a
+// path is inside a work tree iff one of its existing ancestors is,
+// and a not-yet-created home has no state of its own.
+//
+// A missing git binary or git's "not a git repository" answer means
+// "not inside a repo"; any other git failure is an error, because a
+// home whose git state cannot be determined must not be used.
+func insideGitWorkTree(home string) (bool, error) {
+	if _, err := exec.LookPath("git"); err != nil {
+		return false, nil
+	}
+	dir := home
+	for {
+		if _, err := os.Stat(dir); err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false, nil // nothing exists up to the root: no repo in the chain
+		}
+		dir = parent
+	}
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return cfg, fmt.Errorf("memorai: read config.json: %w", err)
+		msg := strings.TrimSpace(string(out))
+		if strings.Contains(msg, "not a git repository") {
+			return false, nil
+		}
+		return false, fmt.Errorf("memorai: git check of %s: %w: %s", dir, err, msg)
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("memorai: parse config.json: %w", err)
-	}
-	return cfg, nil
+	return strings.TrimSpace(string(out)) == "true", nil
 }
 
-// Lock takes an exclusive advisory lock (flock) on <home>/.lock and
-// returns a function that releases it. It blocks until the lock is free.
-func Lock(home string) (func(), error) {
-	f, err := os.OpenFile(filepath.Join(home, ".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+// ensureHomeDir creates home with mode 0700 and tightens an existing
+// home to 0700.
+func ensureHomeDir(home string) error {
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return fmt.Errorf("memorai: mkdir %s: %w", home, err)
+	}
+	fi, err := os.Stat(home)
 	if err != nil {
-		return nil, fmt.Errorf("memorai: open .lock: %w", err)
+		return fmt.Errorf("memorai: stat %s: %w", home, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("memorai: flock: %w", err)
+	if fi.Mode().Perm() != 0o700 {
+		if err := os.Chmod(home, 0o700); err != nil {
+			return fmt.Errorf("memorai: chmod %s: %w", home, err)
+		}
 	}
-	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, nil
+	return nil
 }
 
-// WriteJSON writes v as indented JSON to path atomically: it writes a
-// temp file in the same directory and renames it into place, so readers
-// never observe a half-written file and no *.tmp file remains on success.
-func WriteJSON(path string, v any) error {
+// ensureConfig writes a default config.json (mode 0600) when missing
+// and tightens an existing one that carries broader permissions. An
+// existing config is never overwritten: the user's choices — including
+// ~-style portable paths — survive every init.
+func ensureConfig(home string) error {
+	path := filepath.Join(home, "config.json")
+	fi, err := os.Stat(path)
+	switch {
+	case err == nil:
+		if fi.Mode().Perm()&^0o600 != 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return fmt.Errorf("memorai: chmod %s: %w", path, err)
+			}
+		}
+		return nil
+	case errors.Is(err, os.ErrNotExist):
+		if err := writeConfig(path, defaultConfig()); err != nil {
+			return fmt.Errorf("memorai: write config.json: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("memorai: stat config.json: %w", err)
+	}
+}
+
+// writeConfig writes v as indented JSON to path atomically: a temp
+// file in the same directory, mode 0600, renamed into place, so a
+// crash never leaves a half-written config behind.
+func writeConfig(path string, v any) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("memorai: create temp file: %w", err)
 	}
 	name := tmp.Name()
 	defer os.Remove(name) // no-op once the rename succeeded
+	if err := os.Chmod(name, 0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("memorai: chmod temp file: %w", err)
+	}
 	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
@@ -173,98 +226,74 @@ func WriteJSON(path string, v any) error {
 	return nil
 }
 
-// Commit stages the given paths (relative to home) and commits them
-// in the home repo. When no paths are given, all changes are staged
-// and committed. With paths, ONLY those paths are staged and
-// committed: git add -A -- <paths> stages their changes (add -A, not
-// bare add, so a deleted file stages as a removal) and the commit is
-// limited to the same pathspec, so an unrelated file that is already
-// in the index (a concurrent operation's work) cannot be swept in and
-// stays staged for its owner. Paths that exist neither in the
-// worktree nor in the index are dropped; when nothing remains, or
-// nothing is staged, the call is a no-op, not an error.
-func Commit(home, msg string, paths ...string) error {
-	if len(paths) == 0 {
-		if err := git(home, "add", "-A"); err != nil {
-			return fmt.Errorf("memorai: %w", err)
-		}
-		return commitMsg(home, msg)
-	}
-	rel, err := homePaths(home, paths)
+// LoadConfig reads config.json from the data home. Fields absent from
+// the file keep their defaults. Decoding is strict: an unknown or
+// removed key is an error naming the key (and the keys the phase-0
+// rework removed), so a stale phase-1 config fails loudly instead of
+// being silently ignored.
+//
+// Paths in roots and live_config_dirs starting with ~/ (or a bare ~)
+// are expanded against the user's home directory here, at read time:
+// the stored config keeps ~ and stays portable across machines (a
+// different home folder needs no edit, docs/design.md §8). ~user/ is
+// left as is.
+func LoadConfig(home string) (Config, error) {
+	cfg := defaultConfig()
+	data, err := os.ReadFile(filepath.Join(home, "config.json"))
 	if err != nil {
-		return err
+		return cfg, fmt.Errorf("memorai: read config.json: %w", err)
 	}
-	var live []string
-	for _, p := range rel {
-		if pathLive(home, p) {
-			live = append(live, p)
+	// The key set is checked before the strict decode so the error
+	// can name the offending key and the removed keys it may be.
+	var keySet map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keySet); err != nil {
+		return cfg, fmt.Errorf("memorai: parse config.json: %w", err)
+	}
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !configKeys[k] {
+			return cfg, fmt.Errorf("memorai: config.json: unknown key %q (removed keys: %s)", k, removedConfigKeys)
 		}
 	}
-	if len(live) == 0 {
-		return nil
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("memorai: parse config.json: %w", err)
 	}
-	if err := git(home, append([]string{"add", "-A", "--"}, live...)...); err != nil {
-		if strings.Contains(err.Error(), "did not match any files") {
-			return nil
+	for i, p := range cfg.Roots {
+		expanded, err := expandHome(p)
+		if err != nil {
+			return cfg, fmt.Errorf("memorai: config.json: roots: %w", err)
 		}
-		return fmt.Errorf("memorai: %w", err)
+		cfg.Roots[i] = expanded
 	}
-	return commitMsg(home, msg, append([]string{"--"}, live...)...)
+	for i, p := range cfg.LiveConfigDirs {
+		expanded, err := expandHome(p)
+		if err != nil {
+			return cfg, fmt.Errorf("memorai: config.json: live_config_dirs: %w", err)
+		}
+		cfg.LiveConfigDirs[i] = expanded
+	}
+	return cfg, nil
 }
 
-// homePaths resolves every path (relative to home, or absolute under
-// it) to a home-relative slash path. A path outside the home is an
-// error: a commit must never stage or limit itself to a file outside
-// the data home.
-func homePaths(home string, paths []string) ([]string, error) {
-	out := make([]string, 0, len(paths))
-	for _, p := range paths {
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(home, p)
+// expandHome applies the config's ~ expansion (docs/design.md §8) to
+// p: a bare ~ or a leading ~/ becomes the user's home directory;
+// anything else — including ~user/ — is left as is.
+func expandHome(p string) (string, error) {
+	if p == "~" {
+		return os.UserHomeDir()
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
 		}
-		rel, err := filepath.Rel(home, p)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return nil, fmt.Errorf("memorai: commit path %q is outside the data home", p)
-		}
-		out = append(out, filepath.ToSlash(rel))
+		return filepath.Join(home, p[2:]), nil
 	}
-	return out, nil
-}
-
-// commitMsg runs the home commit with the memorAI identity, extending
-// the args (e.g. a "--" pathspec limit). A commit with nothing staged
-// is a no-op, not an error.
-func commitMsg(home, msg string, extra ...string) error {
-	args := append([]string{"-c", "user.name=memorAI", "-c", "user.email=memorai@local", "commit", "-m", msg}, extra...)
-	if err := git(home, args...); err != nil {
-		if strings.Contains(err.Error(), "nothing to commit") {
-			return nil
-		}
-		return fmt.Errorf("memorai: %w", err)
-	}
-	return nil
-}
-
-// pathLive reports whether p (relative to home) refers to a place this
-// commit can own: a file present in the worktree, or a tracked file
-// that has been deleted in the worktree (still in the index).
-func pathLive(home, p string) bool {
-	if _, err := os.Stat(filepath.Join(home, p)); err == nil {
-		return true
-	}
-	return git(home, "ls-files", "--error-unmatch", p) == nil
-}
-
-// git runs git in dir with the system git config disabled so the data
-// home behaves the same on every machine. Pathspecs are literal: a
-// hand-edited path with glob characters must match itself, never a
-// set of files. The error carries git's output.
-func git(dir string, args ...string) error {
-	cmd := exec.Command("git", append([]string{"-C", dir, "--literal-pathspecs"}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return p, nil
 }

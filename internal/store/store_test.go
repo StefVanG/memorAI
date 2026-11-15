@@ -1,267 +1,224 @@
 package store
 
 import (
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
-// gitRevParse runs git in dir with the system config disabled, mirroring
-// how the store itself invokes git.
-func gitRevParse(t *testing.T, dir string) {
+// runGit runs git in dir with the system config disabled. It is test
+// setup only: the store itself must not run git to create or manage
+// the data home (the phase-0 home holds no git repo).
+func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "HEAD")
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git rev-parse HEAD failed: %v: %s", err, strings.TrimSpace(string(out)))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
 	}
 }
 
-func TestInitCreatesLayoutAndGitRepo(t *testing.T) {
-	tmp := t.TempDir()
-	if err := Init(tmp); err != nil {
+// newPhase1Home creates a directory carrying the phase-1 layout: a
+// .git directory and a facts/ with one fact file.
+func newPhase1Home(t *testing.T, base string) string {
+	t.Helper()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "facts"), 0o755); err != nil {
+		t.Fatalf("mkdir facts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "facts", "x.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write facts/x.json: %v", err)
+	}
+	return home
+}
+
+func TestInitModes(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := Init(home); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	for _, d := range []string{
-		"facts",
-		"entities/repos",
-		"rules",
-		"rules/roles",
-		"pending",
-		"ledger",
-	} {
-		fi, err := os.Stat(filepath.Join(tmp, d))
-		if err != nil {
-			t.Errorf("missing directory %q: %v", d, err)
-			continue
-		}
-		if !fi.IsDir() {
-			t.Errorf("%q exists but is not a directory", d)
-		}
-	}
-	cfg, err := LoadConfig(tmp)
+	fi, err := os.Stat(home)
 	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
+		t.Fatalf("stat home: %v", err)
 	}
-	if cfg.GraduationThreshold != 10 {
-		t.Errorf("GraduationThreshold = %d, want 10", cfg.GraduationThreshold)
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Errorf("home perm = %o, want 0700", perm)
 	}
-	gitRevParse(t, tmp)
+	cfg, err := os.Stat(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatalf("stat config.json: %v", err)
+	}
+	if perm := cfg.Mode().Perm(); perm != 0o600 {
+		t.Errorf("config.json perm = %o, want 0600", perm)
+	}
+	dbFile, err := os.Stat(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		t.Fatalf("stat memorai.db: %v", err)
+	}
+	if perm := dbFile.Mode().Perm(); perm != 0o600 {
+		t.Errorf("memorai.db perm = %o, want 0600", perm)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".git")); !os.IsNotExist(err) {
+		t.Errorf(".git exists in the home (the data home is not a git repo): stat err = %v", err)
+	}
+}
+
+// TestInitRefusesHomeInsideRepo (Review Focus 5): a home inside a git
+// work tree is refused, and a refused init leaves the disk exactly as
+// it was — nothing created.
+func TestInitRefusesHomeInsideRepo(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit(t, repo, "init")
+	home := filepath.Join(repo, "data")
+	err := Init(home)
+	if err == nil {
+		t.Fatal("Init succeeded for a home inside a git work tree; want refusal")
+	}
+	if !strings.Contains(err.Error(), "is inside a git work tree") {
+		t.Fatalf("error %q does not name the work tree refusal", err)
+	}
+	if _, statErr := os.Stat(home); !os.IsNotExist(statErr) {
+		t.Fatalf("refused init left %s behind (stat err = %v); nothing may be created", home, statErr)
+	}
+}
+
+// TestInitRefusesPhase1Home (Review Focus 3): a phase-1 data home —
+// git-backed, with facts/ — is refused with an error that says what it
+// is and what to do; no config or database is created in it.
+func TestInitRefusesPhase1Home(t *testing.T) {
+	home := newPhase1Home(t, t.TempDir())
+	err := Init(home)
+	if err == nil {
+		t.Fatal("Init succeeded for a phase-1 home; want refusal")
+	}
+	if !strings.Contains(err.Error(), "is a phase-1 data home") {
+		t.Fatalf("error %q does not name the phase-1 home", err)
+	}
+	for _, name := range []string{"config.json", "memorai.db"} {
+		if _, statErr := os.Stat(filepath.Join(home, name)); !os.IsNotExist(statErr) {
+			t.Errorf("refused init created %s in the phase-1 home", name)
+		}
+	}
 }
 
 func TestInitIsIdempotent(t *testing.T) {
-	tmp := t.TempDir()
-	if err := Init(tmp); err != nil {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := Init(home); err != nil {
 		t.Fatalf("first Init: %v", err)
 	}
-	cfg, err := LoadConfig(tmp)
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"graduation_threshold\": 42\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
 	}
-	cfg.GraduationThreshold = 42
-	if err := WriteJSON(filepath.Join(tmp, "config.json"), cfg); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
-	if err := Init(tmp); err != nil {
+	if err := Init(home); err != nil {
 		t.Fatalf("second Init: %v", err)
 	}
-	cfg2, err := LoadConfig(tmp)
+	cfg, err := LoadConfig(home)
 	if err != nil {
 		t.Fatalf("LoadConfig after second Init: %v", err)
 	}
-	if cfg2.GraduationThreshold != 42 {
-		t.Errorf("GraduationThreshold = %d after second Init, want 42 (edited config must be preserved)", cfg2.GraduationThreshold)
+	if cfg.GraduationThreshold != 42 {
+		t.Errorf("GraduationThreshold = %d after second Init, want 42 (edited config must be preserved)", cfg.GraduationThreshold)
 	}
 }
 
-// TestCommitOnlyTouchesGivenPaths: a Commit given paths stages and
-// commits ONLY those paths. An unrelated file that is already in the
-// index (a concurrent operation's work) must not be swept into the
-// commit, and it must remain staged for its owner.
-func TestCommitOnlyTouchesGivenPaths(t *testing.T) {
-	tmp := t.TempDir()
-	if err := Init(tmp); err != nil {
+// TestInitTightensExistingHome: an existing home directory and config
+// are adopted, not replaced — the directory is chmodded to 0700, the
+// config's broader mode to 0600, its content kept byte for byte.
+func TestInitTightensExistingHome(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	content := []byte("{\n  \"private_terms\": [\"synthetic-term\"]\n}\n")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), content, 0o644); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	if err := Init(home); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	// Unrelated, already staged by something else.
-	if err := os.WriteFile(filepath.Join(tmp, "unrelated.txt"), []byte("someone else's staged work\n"), 0o644); err != nil {
-		t.Fatalf("write unrelated: %v", err)
-	}
-	if err := git(tmp, "add", "unrelated.txt"); err != nil {
-		t.Fatalf("git add unrelated: %v", err)
-	}
-	// This operation's own file.
-	if err := os.WriteFile(filepath.Join(tmp, "facts", "x.json"), []byte(`{"n":1}`+"\n"), 0o644); err != nil {
-		t.Fatalf("write facts/x.json: %v", err)
-	}
-	if err := Commit(tmp, "scoped commit", "facts/x.json"); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	out, err := exec.Command("git", "-C", tmp, "show", "--name-only", "--format=", "HEAD").Output()
+	fi, err := os.Stat(home)
 	if err != nil {
-		t.Fatalf("git show: %v: %s", err, strings.TrimSpace(string(out)))
+		t.Fatalf("stat home: %v", err)
 	}
-	files := strings.Fields(string(out))
-	if len(files) != 1 || files[0] != "facts/x.json" {
-		t.Errorf("commit contains %v, want exactly [facts/x.json]", files)
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Errorf("existing home perm = %o, want 0700 (tightened by init)", perm)
 	}
-	// The unrelated file is still staged, not committed.
-	staged, err := exec.Command("git", "-C", tmp, "diff", "--cached", "--name-only", "--", "unrelated.txt").Output()
+	cfg, err := os.Stat(filepath.Join(home, "config.json"))
 	if err != nil {
-		t.Fatalf("git diff --cached: %v", err)
+		t.Fatalf("stat config.json: %v", err)
 	}
-	if strings.TrimSpace(string(staged)) != "unrelated.txt" {
-		t.Errorf("unrelated.txt is no longer staged after the scoped commit (staged=%q)", staged)
+	if perm := cfg.Mode().Perm(); perm != 0o600 {
+		t.Errorf("existing config.json perm = %o, want 0600 (tightened by init)", perm)
+	}
+	got, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	if string(got) != string(content) {
+		t.Errorf("config.json content = %q, want it untouched: %q", got, content)
+	}
+	cfgLoaded, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfgLoaded.PrivateTerms) != 1 || cfgLoaded.PrivateTerms[0] != "synthetic-term" {
+		t.Errorf("PrivateTerms = %v, want [synthetic-term]", cfgLoaded.PrivateTerms)
 	}
 }
 
-// TestCommitRemovesDeletedPaths: a Commit given a path of a tracked
-// file that was deleted in the worktree commits the deletion — the
-// pending-removal callers rely on it.
-func TestCommitRemovesDeletedPaths(t *testing.T) {
-	tmp := t.TempDir()
-	if err := Init(tmp); err != nil {
+func TestLoadConfigRejectsRemovedKey(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	p := filepath.Join(tmp, "pending", "abcdef123456.json")
-	if err := os.WriteFile(p, []byte("queued change\n"), 0o644); err != nil {
-		t.Fatalf("write pending: %v", err)
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"quiet_minutes\": 10\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
 	}
-	if err := Commit(tmp, "add pending", "pending/abcdef123456.json"); err != nil {
-		t.Fatalf("first Commit: %v", err)
+	_, err := LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted a removed key; want an error")
 	}
-	if err := os.Remove(p); err != nil {
-		t.Fatalf("remove pending: %v", err)
-	}
-	if err := Commit(tmp, "remove pending", "pending/abcdef123456.json"); err != nil {
-		t.Fatalf("deletion Commit: %v", err)
-	}
-	out, err := exec.Command("git", "-C", tmp, "ls-tree", "--name-only", "HEAD", "--", "pending/abcdef123456.json").Output()
-	if err != nil {
-		t.Fatalf("git ls-tree: %v", err)
-	}
-	if strings.TrimSpace(string(out)) != "" {
-		t.Errorf("HEAD still contains the deleted pending file:\n%s", out)
+	if !strings.Contains(err.Error(), `unknown key "quiet_minutes"`) {
+		t.Fatalf("error %q does not name the removed key", err)
 	}
 }
 
-func TestLockSerializes(t *testing.T) {
-	tmp := t.TempDir()
-	if err := Init(tmp); err != nil {
+// TestLoadConfigExpandsTilde (design §8): ~ in a config path is
+// expanded at read time against the user's home directory, so the
+// stored config keeps ~ and stays portable. A leading ~/ and a bare ~
+// expand; ~user/ is left as is.
+func TestLoadConfigExpandsTilde(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	home := t.TempDir()
+	if err := Init(home); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	unlock, err := Lock(tmp)
-	if err != nil {
-		t.Fatalf("Lock: %v", err)
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"roots\": [\"~/code\", \"~\", \"~user/code\"]\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
 	}
-
-	acquired := make(chan struct{})
-	go func() {
-		unlock2, err := Lock(tmp)
-		if err != nil {
-			t.Errorf("second Lock: %v", err)
-			return
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	want := []string{filepath.Join(userHome, "code"), userHome, "~user/code"}
+	if len(cfg.Roots) != len(want) {
+		t.Fatalf("Roots = %v, want %v", cfg.Roots, want)
+	}
+	for i := range want {
+		if cfg.Roots[i] != want[i] {
+			t.Errorf("Roots[%d] = %q, want %q", i, cfg.Roots[i], want[i])
 		}
-		close(acquired)
-		unlock2()
-	}()
-
-	select {
-	case <-acquired:
-		t.Fatal("second Lock returned while the first lock was still held")
-	case <-time.After(200 * time.Millisecond):
-		// expected: the second Lock is still blocked
-	}
-
-	unlock()
-
-	select {
-	case <-acquired:
-	case <-time.After(5 * time.Second):
-		t.Fatal("second Lock did not return after unlock")
-	}
-}
-
-func TestLockFileNeverCommitted(t *testing.T) {
-	tmp := t.TempDir()
-	if err := Init(tmp); err != nil {
-		t.Fatalf("Init: %v", err)
-	}
-	unlock, err := Lock(tmp)
-	if err != nil {
-		t.Fatalf("Lock: %v", err)
-	}
-	unlock()
-	if err := WriteJSON(filepath.Join(tmp, "facts", "x.json"), map[string]int{"n": 1}); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
-	if err := Commit(tmp, "test"); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	out, err := exec.Command("git", "-C", tmp, "ls-files").CombinedOutput()
-	if err != nil {
-		t.Fatalf("git ls-files: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	listed := map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			listed[line] = true
-		}
-	}
-	if !listed["facts/x.json"] {
-		t.Errorf("facts/x.json not tracked; ls-files = %q", string(out))
-	}
-	if !listed[".gitignore"] {
-		t.Errorf(".gitignore not tracked; ls-files = %q", string(out))
-	}
-	if listed[".lock"] {
-		t.Errorf(".lock is tracked; ls-files = %q", string(out))
-	}
-}
-
-func TestInitCompletesRepoWithoutCommits(t *testing.T) {
-	tmp := t.TempDir()
-	cmd := exec.Command("git", "-C", tmp, "init")
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	if err := Init(tmp); err != nil {
-		t.Fatalf("Init: %v", err)
-	}
-	gitRevParse(t, tmp)
-}
-
-func TestWriteJSONAtomic(t *testing.T) {
-	tmp := t.TempDir()
-	path := filepath.Join(tmp, "data.json")
-	in := map[string]int{"a": 1, "b": 2}
-	if err := WriteJSON(path, in); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
-	entries, err := os.ReadDir(tmp)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".tmp") {
-			t.Errorf("leftover temp file: %s", e.Name())
-		}
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	var out map[string]int
-	if err := json.Unmarshal(data, &out); err != nil {
-		t.Fatalf("json.Unmarshal: %v", err)
-	}
-	if out["a"] != 1 || out["b"] != 2 {
-		t.Errorf("decoded %v, want map[a:1 b:2]", out)
 	}
 }

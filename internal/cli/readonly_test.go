@@ -72,9 +72,7 @@ func TestNothingWritesInRepos(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	cfg.Roots = []string{root}
-	if err := store.WriteJSON(filepath.Join(home, "config.json"), cfg); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	writeConfigFile(t, home, cfg)
 	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
 	}

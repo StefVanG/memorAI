@@ -131,6 +131,21 @@ func mustWrite(t *testing.T, path, content string) {
 	}
 }
 
+// writeConfigFile replaces the data home's config.json with cfg, the
+// way a user would by hand editing the file: the stored config keeps
+// paths exactly as written (a ~/ prefix is expanded at read time).
+func writeConfigFile(t *testing.T, home string, cfg store.Config) {
+	t.Helper()
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(home, "config.json"), data, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+}
+
 // mainEnv creates the full CLI environment: a data home initialized
 // through the CLI, a root containing one repo (base name "app") whose
 // notes.txt holds "the port is 8080", and the repo tracked with role
@@ -155,9 +170,7 @@ func mainEnv(t *testing.T) (home, repoPath string, now time.Time) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	cfg.Roots = []string{root}
-	if err := store.WriteJSON(filepath.Join(home, "config.json"), cfg); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	writeConfigFile(t, home, cfg)
 	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
 	}
@@ -693,9 +706,7 @@ func TestGuardSkipsOwnRepoName(t *testing.T) {
 	}
 	cfg.Roots = []string{root}
 	cfg.PrivateTerms = []string{"blueorchid"}
-	if err := store.WriteJSON(filepath.Join(home, "config.json"), cfg); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	writeConfigFile(t, home, cfg)
 	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
 	}

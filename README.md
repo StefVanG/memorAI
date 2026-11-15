@@ -1,19 +1,32 @@
 # memorAI
 
-> **Design changed (2026-11-02).** The current direction is in
-> [`docs/design.md`](docs/design.md): memorAI no longer writes or commits
-> in your repos, it reports stale copies for your agent to fix, and its
-> store moves to SQLite. The text below describes the phase-1 code as it
-> is today; §10 of the design lists what changes.
+A local memory and awareness layer for coding agents (Claude Code,
+Codex, Qwen Code). You state a fact once; memorAI keeps it in a
+private local database, reports every registered copy that has
+drifted from it, and lets you (not an agent) decide what to do with
+agent-proposed values.
 
-A local memory and awareness layer for coding agents (Claude Code, Codex, Qwen Code).
-Facts have one owner and propagate to every registered copy across your repos;
-shared "how we work" rules are rendered into each agent's instruction files;
-a trust ledger learns, per kind of change, when a change can be committed without asking.
+**Status: phase 0 of [`docs/design.md`](docs/design.md)** — the core
+rework: the store is SQLite with a transactional audit, the git-backed
+data home and every write into repos are gone. Later phases add
+`brief`, `note`, `decision`, `lesson`, `rule`, `query`, `backup` /
+`restore` and the history adapters.
 
-One Go binary: CLI, MCP server (stdio) and a session-start command. Fully offline.
-All state lives in a private local git repo (`$MEMORAI_HOME`, default `~/.memorai`)
-that is never pushed.
+## Principles
+
+- **Read-only over the world.** memorAI never writes, commits or
+  pushes anything outside its data home — not a repo, not an agent
+  config file. A changed fact is stored, and its stale copies are
+  *reported* with the exact location; you or your agent fix them.
+- **Supersede, never delete.** A changed fact is a new row; the old
+  row is kept as `superseded`. Every change and its audit event commit
+  in one transaction.
+- **Private by construction.** The data home is a directory with mode
+  `0700`, files `0600`, outside every repo, never synced, never
+  pushed. Secrets matching known patterns are refused at write time
+  and hidden as `[hidden]` on every output.
+- **Offline, one binary.** CLI, MCP server (stdio) and session-start
+  hook in a single Go binary. No listener, no telemetry.
 
 ## Install
 
@@ -24,35 +37,42 @@ go build -o memorai ./cmd/memorai
 # put memorai on your PATH
 ```
 
-memorAI never runs `git push`: the data home has no remote, and target
-repos keep their remotes untouched. Git hooks you configured (for example
-a `post-commit` hook that pushes) still run on memorAI's commits.
-
 ## Quick start
 
 ```sh
-export MEMORAI_HOME=~/code/memorai-home   # or leave unset: ~/.memorai
+export MEMORAI_HOME=~/memorai-home   # or leave unset: ~/.memorai
 memorai init
 ```
 
-`init` creates the data home and a default `config.json`. Edit
-`config.json` and point `roots` at the folders that hold your repos
-(the path is walked literally, so use an absolute path, not `~`):
+`init` creates the data home and a default `config.json`. It refuses,
+with an explicit error, a home that sits inside a git work tree (the
+data home must live outside every repo) and a home that still carries
+the phase-1 layout (`.git/`, `facts/`).
+
+Point `roots` at the folders that hold your repos:
+
+```sh
+memorai init && $EDITOR $MEMORAI_HOME/config.json
+```
 
 ```json
 {
-  "roots": ["/home/you/code"]
+  "roots": ["~/code"]
 }
 ```
 
-Then discover the repos, tag one with a role, and register a fact with
-a copy to keep in sync:
+Paths in `roots` and `live_config_dirs` may start with `~` (or be a
+bare `~`); they are expanded at read time against your home
+directory, so the stored config stays portable to a machine with a
+different home path. `~user/` is left as is.
+
+Then discover the repos, register a fact and a copy to watch:
 
 ```sh
-memorai repos scan        # prints every repo found, with the path to use next
-memorai repos role /home/you/code/my-repo docs
-memorai fact set app.port 8080 --kind service --evidence "docs at my-repo"
-memorai use add app.port /home/you/code/my-repo notes.txt 'port is (?P<v>[0-9]+)'
+memorai repos scan        # prints every repo found: <role> <path> (<id>)
+memorai repos role ~/code/my-repo docs
+memorai fact set app.port 8080 --kind service --evidence "phase 0 smoke"
+memorai use add app.port ~/code/my-repo notes.txt 'port is (?P<v>[0-9]+)'
 memorai check             # prints every drifted copy, exits 1 while any drift exists
 ```
 
@@ -60,70 +80,89 @@ memorai check             # prints every drifted copy, exits 1 while any drift e
 printed it. The pattern is a Go regexp (RE2) with exactly one named
 group, `v`.
 
-`memorai fact set` stores the value and propagates it immediately: each
-registered copy is decided by the trust ledger — applied and committed in
-place when the class has graduated, or queued for you otherwise
-(`memorai pending`, then `memorai approve <id>` / `reject <id>` /
-`edited <id>`).
+## Commands
+
+```
+memorai init
+memorai repos scan
+memorai repos role <path> <role>
+memorai fact set <id> <value> --kind K --evidence E [--origin stated|file|inferred]
+memorai fact get <id>
+memorai fact list
+memorai fact history <id>
+memorai use add <id> <repo-path> <file> <pattern>
+memorai find <literal>
+memorai check
+memorai pending
+memorai show fact-<id>
+memorai approve fact-<id>
+memorai reject fact-<id>
+memorai session-start
+memorai mcp
+memorai guard <repo>
+```
+
+- `fact set` stores the value (superseding any previous one) and
+  reports the copies that drifted from it, one line each. `--origin`
+  is `stated` (you said it), `file` (read from a file) or `inferred`
+  (a guess).
+- `fact history` prints the fact's whole chain, newest first.
+- `check` prints every drifted copy and every lost pattern; exit 1
+  while anything needs attention.
+- `pending` lists the fact proposals an agent queued; `approve` /
+  `reject` decide them (human-only).
 
 ## The approval model
 
-Every change carries a label class — kind, origin, target, shape, repo
-role — and the trust ledger decides per class. A class **graduates** when
-at least `graduation_threshold` (default 10) distinct clean human
-approvals of that class follow its most recent edit, rejection or revert.
-Graduated changes apply automatically (inside the quiet window: a file
-edited in the last `quiet_minutes`, default 10, is left alone and queued).
-
-Hard floors keep the decision human no matter how long the streak:
-
-- the target is live config or CI,
-- the fact's origin is `inferred`,
-- the path is a credential path,
-- the change deletes content (empty new text),
-- a label value the ledger does not understand,
-- a threshold below 1.
-
-Agents work through the MCP server: a `stated` proposal stores the fact
-and **queues** every copy (agent-stated never auto-applies, however clean
-the streak); an `inferred` proposal only queues the value itself as a fact
-proposal (`memorai approve fact-<id>` stores it with origin `inferred`,
-whose copies are then queued per the floor above). Approvals are
-human-only at the server: the MCP server has no approve, reject or edited
-tool, so an agent cannot approve its own work through it.
-
-## Limits
+Agents work through the MCP server. A `stated` proposal stores the
+fact and reports its stale copies; an `inferred` proposal is only
+queued for you (`memorai pending`, then `approve` / `reject`). The MCP
+server has no approve, reject or edited tool, so an agent cannot
+approve its own work through it.
 
 The no-self-approval guarantee is a property of the MCP server, not of
-the machine. The server exposes no approve, reject or edited tool, so an
-agent cannot approve through it — but any process with a shell can run
-`memorai approve`, and the CLI does not ask who is calling: the trust
-ledger records the outcome, not the identity of whoever typed the
-command. If you run agents with shell access, tell them not to approve
-(a shared rule in the data home is the natural place), and read the
-ledger as an audit of *what* happened, not *who* did it.
+the machine: any process with a shell can run `memorai approve`, and
+the CLI does not ask who is calling. If you run agents with shell
+access, tell them not to approve.
 
-## Rules
+## Data home and configuration
 
-Shared rules live in the data home (`memorai rules render` writes them);
-they are rendered into marked sections of each agent's instruction files
-(the `repo_rule_files` and `global_rule_files` config), and rule changes
-go through the same ledger and queue.
+All state lives in `$MEMORAI_HOME` (default `~/.memorai`). The
+directory has mode `0700`, every file `0600`, and holds exactly two
+files:
+
+- `config.json` — the configuration below;
+- `memorai.db` — the SQLite database (plus its `-wal`/`-shm`
+  sidecars), holding every fact, copy, repo record and audit event.
+
+The data home is not a git repo and has no lock file: SQLite's WAL
+mode serialises the writers. It is never pushed.
+
+`config.json` keys (an unknown key is an error — the phase-1 keys
+`quiet_minutes`, `global_rule_files` and `repo_rule_files` are gone):
+
+| Key | Meaning |
+|---|---|
+| `roots` | Folders `repos scan` and `find` walk. `~` allowed. |
+| `live_config_dirs` | Folders treated as live configuration (a hard floor for any future autonomy). `~` allowed. |
+| `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
+| `private_terms` | Strings the publishing guard must not find in a repo being made public. |
+
+A phase-1 data home (a git repo with `facts/`) is refused by `init`:
+move it away and run `init` again — there is no migration, the new
+store has no history to migrate (docs/design.md §10).
 
 ## Secrets
 
-Values matching a secret pattern (PEM keys, cloud and platform tokens,
-URL credentials, `key = value` assignments) are refused at the boundary:
-in a fact's value, kind, owner or evidence; in an agent's proposed fact
-(value, kind or evidence); and in a rule's rendered text, which would
-otherwise be written into an agent's instruction files. None of it can
-be stored, proposed or written through the CLI or the MCP server.
+Values matching a secret pattern (PEM keys, cloud and platform
+tokens, URL credentials, `key = value` assignments) are refused at
+the boundary: in a fact's value, kind or evidence, and in an agent's
+proposed fact. None of it can be stored or proposed through the CLI
+or the MCP server.
 
-Every agent-facing and session surface hides matching text as
-`[hidden]` — check drift output, pending and fact proposals,
-`fact get` and `fact list`, commit messages and MCP output — and the
-fact search skips any fact that carries a secret: the search filters,
-it never reveals.
+Every agent-facing and CLI surface hides matching text as
+`[hidden]` — drift output, pending and fact proposals, `fact get` and
+`fact list`, and MCP output.
 
 ## MCP server
 
@@ -155,16 +194,15 @@ Qwen Code — in `settings.json`:
 
 ## Session-start hook
 
-`memorai session-start` reports the auto commits since the last session,
-the pending queue (including fact proposals an agent queued) and drift,
-in at most 40 lines. It never fails a session: any error is one line on
-stdout and the exit code stays 0, so register it as a session-start hook
-as plain stdout.
+`memorai session-start` reports the open fact proposals and the drift
+count, in at most 40 lines. It never fails a session: any error is one
+line on stdout and the exit code stays 0, so register it as a
+session-start hook as plain stdout.
 
 ## Publishing guard
 
-Before a repo is made public, scan its tracked files for material that
-must not leave the machine:
+Before a repo is made public, scan it for material that must not leave
+the machine:
 
 ```sh
 memorai guard ~/code/my-repo
@@ -172,30 +210,19 @@ memorai guard ~/code/my-repo
 
 The guard reports `file:line: <rule>` for secret-pattern matches (the
 rule name only — never the secret text) and `file:line: <term>` for
-private terms, and exits 1 on any finding. It scans tracked files only,
-skips binary files, and looks for every fact value, every tracked repo's
-base name and the config's `private_terms` (terms under 4 chars are
-ignored). `scripts/pre-push` wraps the guard in push mode: at push time it scans
-the commits the push would upload — their messages and file contents,
-not just the worktree — so a secret anywhere in the pushed history is
-refused. Install it per repo; first check that the repo has no pre-push
-hook, and if it does, call memorai from that hook instead of replacing
-it:
+private terms, and exits 1 on any finding. It scans tracked files
+only, skips binary files, and looks for every fact value, every
+tracked repo's base name and the config's `private_terms` (terms under
+4 chars are ignored). `scripts/pre-push` wraps the guard in push mode:
+at push time it scans the commits the push would upload — their
+messages and file contents, not just the worktree — so a secret
+anywhere in the pushed history is refused. Install it per repo; first
+check that the repo has no pre-push hook, and if it does, call
+memorai from that hook instead of replacing it:
 
 ```sh
 cp /path/to/memorai/scripts/pre-push .git/hooks/pre-push   # in the repo
 chmod +x .git/hooks/pre-push
 ```
 
-## Data home and configuration
-
-All state lives in `$MEMORAI_HOME` (default `~/.memorai`): a local git
-repo with `facts/`, `rules/`, `pending/` (queued changes),
-`pending-facts/` (queued fact proposals), `ledger/` (outcomes) and
-`config.json`. `config.json` fields: `roots` (where `repos scan` and
-`find` look), `live_config_dirs`, `quiet_minutes` (default 10),
-`graduation_threshold` (default 10), `global_rule_files`,
-`repo_rule_files` and `private_terms`. The home is locked per write
-(flock) and every write is atomic; it is never pushed.
-
-Status: phase 1 in development. License: AGPL-3.0 (see `LICENSE` and `NOTICE`).
+License: AGPL-3.0 (see `LICENSE` and `NOTICE`).
