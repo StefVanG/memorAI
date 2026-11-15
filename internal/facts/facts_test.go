@@ -1,7 +1,13 @@
+// Package facts tests: facts, copies and repos on SQLite (phase 0,
+// task 3). Every write goes through db.Write (change plus audit event
+// in one transaction); facts supersede, never delete (design §4);
+// evidence is self-contained (design §2): a record answers from the
+// store alone, its source gone or not.
 package facts
 
 import (
-	"bytes"
+	"context"
+	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/repos"
-	"github.com/StefVanG/memorai/internal/store"
 )
 
 // git runs a git command in dir with a fixed test author and signing
@@ -53,125 +59,249 @@ func newRepo(t *testing.T, dir string, files map[string]string) string {
 	return git(t, dir, "rev-parse", "HEAD")
 }
 
-// newHomeTracking inits a data home, creates a repo under root with
-// the given files, and tracks it. It returns the home and the repo ID.
-func newHomeTracking(t *testing.T, root string, files map[string]string) (string, string) {
+// newDB opens a fresh database for the test and closes it on cleanup.
+func newDB(t *testing.T) *db.DB {
 	t.Helper()
-	repoPath := filepath.Join(root, "app")
-	newRepo(t, repoPath, files)
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
+	d, err := db.Open(filepath.Join(t.TempDir(), "memorai.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
 	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
+// tableCount returns the number of rows in name.
+func tableCount(t *testing.T, d *db.DB, name string) int {
+	t.Helper()
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM ` + name).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", name, err)
+	}
+	return n
+}
+
+// statement returns one statement evidence with the summary.
+func statement(summary string) []Evidence {
+	return []Evidence{{Kind: "statement", Summary: summary}}
+}
+
+// mustSet stores f with actor cli at now and fails the test on error.
+func mustSet(t *testing.T, d *db.DB, f Fact, now time.Time) Fact {
+	t.Helper()
+	old, err := Set(d, "cli", f, now)
+	if err != nil {
+		t.Fatalf("Set %s: %v", f.Key, err)
+	}
+	return old
+}
+
+// newTrackedRepo creates a repo under root with the given files,
+// tracks it through repos.Save, and returns the repo ID.
+func newTrackedRepo(t *testing.T, d *db.DB, root string, files map[string]string) string {
+	t.Helper()
 	rs, errs := repos.Scan([]string{root})
 	if len(rs) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1, 0: %+v %v", len(rs), len(errs), rs, errs)
 	}
-	if err := repos.Save(home, rs); err != nil {
+	if err := repos.Save(d, "cli", rs); err != nil {
 		t.Fatalf("repos.Save: %v", err)
 	}
-	return home, rs[0].ID
+	return rs[0].ID
 }
 
-func TestSetKeepsHistory(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
+// TestSetSupersedesNeverDeletes: a changed fact is a new row; the old
+// row becomes superseded with valid_to set — "what was it before, and
+// when did it change" stays answerable (design §4).
+func TestSetSupersedesNeverDeletes(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	mustSet(t, d, Fact{Key: "omlx.version", Kind: "version", Value: "1.0",
+		SourceClass: "S1", Evidence: statement("user said oMLX is 1.0")}, now)
+	first, err := Get(d, "omlx.version")
+	if err != nil {
+		t.Fatalf("Get after first Set: %v", err)
 	}
-	now := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, now); err != nil {
-		t.Fatalf("Set 1.0: %v", err)
-	}
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.1", Origin: "stated"}, now.Add(time.Hour)); err != nil {
-		t.Fatalf("Set 1.1: %v", err)
-	}
+	mustSet(t, d, Fact{Key: "omlx.version", Kind: "version", Value: "1.1",
+		SourceClass: "S1", Evidence: statement("user said oMLX is 1.1")}, now.Add(time.Hour))
 
-	f, err := Get(home, "app.version")
+	cur, err := Get(d, "omlx.version")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if f.Value != "1.1" {
-		t.Errorf("Value = %q, want %q", f.Value, "1.1")
+	if cur.Value != "1.1" {
+		t.Errorf("Value = %q, want %q", cur.Value, "1.1")
 	}
-	if len(f.History) != 1 {
-		t.Fatalf("History has %d entries, want 1: %+v", len(f.History), f.History)
+	if cur.Status != "stated-unverified" {
+		t.Errorf("Status = %q, want stated-unverified (nothing is verified in phase 0)", cur.Status)
 	}
-	if f.History[0].Value != "1.0" {
-		t.Errorf("History[0].Value = %q, want %q", f.History[0].Value, "1.0")
-	}
-	if f.History[0].ValidTo == "" {
-		t.Errorf("History[0].ValidTo is empty, want the time the value was replaced")
+	if cur.Supersedes != first.Row {
+		t.Errorf("Supersedes = %d, want %d (the row it replaced)", cur.Supersedes, first.Row)
 	}
 
-	log := git(t, home, "log", "--format=%s")
-	for _, want := range []string{"fact: app.version = 1.0", "fact: app.version = 1.1"} {
-		if !strings.Contains(log, want) {
-			t.Errorf("home log missing commit message %q:\n%s", want, log)
-		}
+	h, err := History(d, "omlx.version")
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(h) != 2 {
+		t.Fatalf("History has %d rows, want 2 (superseded rows are kept, never deleted): %+v", len(h), h)
+	}
+	if h[0].Value != "1.1" || h[1].Value != "1.0" {
+		t.Errorf("History = %q then %q, want newest first (1.1 then 1.0)", h[0].Value, h[1].Value)
+	}
+	if h[1].Status != "superseded" {
+		t.Errorf("older row Status = %q, want superseded", h[1].Status)
+	}
+	if h[1].ValidTo == "" {
+		t.Errorf("older row ValidTo is empty, want the time it was replaced")
+	}
+	if n := tableCount(t, d, "facts"); n != 2 {
+		t.Errorf("facts table has %d rows, want 2 (nothing is deleted)", n)
 	}
 }
 
-func TestSetRejectsSecretValue(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
+// TestSetSameValueIsNoop: a Set with the same value as the current row
+// changes nothing: no new row, no audit event.
+func TestSetSameValueIsNoop(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	mustSet(t, d, Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1", Evidence: statement("test")}, now)
+	cur, err := Get(d, "app.port")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
 	}
-	secret := "sk-" + strings.Repeat("a", 24)
-	if _, err := Set(home, Fact{ID: "app.key", Kind: "key", Value: secret, Origin: "stated"}, time.Now()); err == nil {
-		t.Fatal("Set accepted a value matching the openai_style_key rule, want an error")
+	auditBefore := tableCount(t, d, "audit")
+
+	old, err := Set(d, "cli", Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1", Evidence: statement("test again")}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("second Set: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(home, "facts", "app.key.json")); !os.IsNotExist(err) {
-		t.Errorf("facts/app.key.json exists after a rejected Set (stat err=%v), want no file", err)
+	if old.Value != "8080" || old.Row != cur.Row {
+		t.Errorf("no-op Set returned value %q row %d, want the current fact (8080, row %d)",
+			old.Value, old.Row, cur.Row)
+	}
+	if n := tableCount(t, d, "facts"); n != 1 {
+		t.Errorf("facts table has %d rows, want 1 (the no-op adds no row)", n)
+	}
+	if n := tableCount(t, d, "audit"); n != auditBefore {
+		t.Errorf("audit has %d rows, want %d (the no-op adds no audit event)", n, auditBefore)
 	}
 }
 
-// TestSetHeldRefusesSecretField: a secret in ANY string field of the
-// fact (not just the value) is refused: the home JSON is agent-facing
-// storage and a hand-crafted id, kind, owner or evidence must not
-// carry a credential past the Set boundary.
-func TestSetHeldRefusesSecretField(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
+// TestSetRefusesSecretInEvidence (Review Focus 4): a fact proposal
+// whose evidence quote holds a token is refused; nothing is stored and
+// the error names the field only, never the value.
+func TestSetRefusesSecretInEvidence(t *testing.T) {
+	d := newDB(t)
+	// Built at runtime so the source line itself matches no rule.
+	quote := "token: " + "abcdef" + "123456"
+	_, err := Set(d, "cli", Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1",
+		Evidence:    []Evidence{{Kind: "statement", Summary: "the port", Quote: quote}},
+	}, time.Now())
+	if err == nil {
+		t.Fatal("Set accepted a quote matching a secret pattern, want an error")
 	}
-	secret := "sk-" + strings.Repeat("a", 24)
-	cases := []struct {
-		field string
-		fact  Fact
-	}{
-		{"value", Fact{ID: "app.port", Kind: "service", Value: secret, Origin: "stated"}},
-		{"kind", Fact{ID: "app.port", Kind: secret, Value: "8080", Origin: "stated"}},
-		{"owner", Fact{ID: "app.port", Kind: "service", Value: "8080", Owner: secret, Origin: "stated"}},
-		{"evidence", Fact{ID: "app.port", Kind: "service", Value: "8080", Origin: "stated", Evidence: secret}},
+	if !strings.Contains(err.Error(), "quote matches a secret pattern") {
+		t.Fatalf("error %q does not name the field", err)
 	}
-	for _, tc := range cases {
-		if _, err := Set(home, tc.fact, time.Now()); err == nil {
-			t.Errorf("Set accepted a %s field matching a secret pattern, want an error", tc.field)
-		}
+	if strings.Contains(err.Error(), "abcdef") {
+		t.Fatalf("error %q carries the secret text", err)
 	}
-	if _, err := os.Stat(filepath.Join(home, "facts", "app.port.json")); !os.IsNotExist(err) {
-		t.Errorf("facts/app.port.json exists after rejected Sets (stat err=%v), want no file", err)
+	if n := tableCount(t, d, "facts"); n != 0 {
+		t.Errorf("facts table has %d rows, want 0 (the refused fact is not stored)", n)
+	}
+	if n := tableCount(t, d, "audit"); n != 0 {
+		t.Errorf("audit has %d rows, want 0 (a refusal commits nothing)", n)
 	}
 }
 
-func TestCopiesAndDrift(t *testing.T) {
+// TestSetRequiresEvidenceSummary: a fact without evidence that can
+// answer for it is refused — self-contained records (design §2).
+func TestSetRequiresEvidenceSummary(t *testing.T) {
+	d := newDB(t)
+	_, err := Set(d, "cli", Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1"}, time.Now())
+	if err == nil {
+		t.Fatal("Set accepted a fact without evidence, want an error")
+	}
+	if err.Error() != "memorai: a fact needs evidence with a summary" {
+		t.Fatalf("error = %q, want memorai: a fact needs evidence with a summary", err)
+	}
+	// Evidence without a summary is the same: the record could not
+	// answer from the store alone.
+	_, err = Set(d, "cli", Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1", Evidence: []Evidence{{Kind: "statement"}}}, time.Now())
+	if err == nil || err.Error() != "memorai: a fact needs evidence with a summary" {
+		t.Fatalf("error = %v, want the same refusal for evidence without a summary", err)
+	}
+	if n := tableCount(t, d, "facts"); n != 0 {
+		t.Errorf("facts table has %d rows, want 0", n)
+	}
+}
+
+// TestEvidenceIsSelfContained: the record answers without its source —
+// Get returns the summary and quote verbatim, long after the session
+// they came from is gone.
+func TestEvidenceIsSelfContained(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	mustSet(t, d, Fact{Key: "omlx.concurrency", Kind: "behavior",
+		Value: "one request at a time", SourceClass: "S1",
+		Evidence: []Evidence{{
+			SourceClass: "S1",
+			Kind:        "session",
+			Adapter:     "claude",
+			SessionFP:   "fp1",
+			Summary:     "user said oMLX serves one request at a time",
+			Quote:       "one request at a time",
+		}},
+	}, now)
+
+	f, err := Get(d, "omlx.concurrency")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if len(f.Evidence) != 1 {
+		t.Fatalf("Get returned %d evidence rows, want 1: %+v", len(f.Evidence), f.Evidence)
+	}
+	e := f.Evidence[0]
+	if e.Summary != "user said oMLX serves one request at a time" {
+		t.Errorf("Summary = %q, want it verbatim (the record answers without its source)", e.Summary)
+	}
+	if e.Quote != "one request at a time" {
+		t.Errorf("Quote = %q, want it verbatim", e.Quote)
+	}
+	if e.Kind != "session" || e.Adapter != "claude" || e.SessionFP != "fp1" {
+		t.Errorf("evidence locator = kind %q adapter %q session %q, want session/claude/fp1",
+			e.Kind, e.Adapter, e.SessionFP)
+	}
+}
+
+// TestDriftFromDB: the ported drift scenario — uses added through
+// AddUse, repos through repos.Save, all read from the DB: the same
+// copies are reported as before.
+func TestDriftFromDB(t *testing.T) {
+	d := newDB(t)
 	root := t.TempDir()
-	home, repoID := newHomeTracking(t, root, map[string]string{
-		"README.md": "The app is on `1.0`\n",
-	})
-	now := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, now); err != nil {
-		t.Fatalf("Set 1.0: %v", err)
-	}
+	repoPath := filepath.Join(root, "app")
+	newRepo(t, repoPath, map[string]string{"README.md": "The app is on `1.0`\n"})
+	id := newTrackedRepo(t, d, root, nil)
+
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	mustSet(t, d, Fact{Key: "app.version", Kind: "version", Value: "1.0", SourceClass: "S2",
+		Evidence: []Evidence{{Kind: "repo_file", RepoID: id, RelPath: "README.md",
+			LineStart: 1, LineEnd: 1, Summary: "README.md says the app is on 1.0"}}}, now)
 	pattern := "The app is on `(?P<v>[^`]+)`"
-	if err := AddUse(home, "app.version", Use{Repo: repoID, Path: "README.md", Pattern: pattern}); err != nil {
+	if err := AddUse(d, "cli", "app.version", Use{Repo: id, Path: "README.md", Pattern: pattern}); err != nil {
 		t.Fatalf("AddUse: %v", err)
 	}
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.1", Origin: "stated"}, now.Add(time.Hour)); err != nil {
-		t.Fatalf("Set 1.1: %v", err)
-	}
+	mustSet(t, d, Fact{Key: "app.version", Kind: "version", Value: "1.1", SourceClass: "S2",
+		Evidence: []Evidence{{Kind: "repo_file", RepoID: id, RelPath: "README.md",
+			LineStart: 1, LineEnd: 1, Summary: "user said the app moved to 1.1"}}}, now.Add(time.Hour))
 
-	copies, errs := Drift(home)
+	copies, errs := Drift(d)
 	if len(errs) != 0 {
 		t.Fatalf("Drift returned errors: %v", errs)
 	}
@@ -184,26 +314,32 @@ func TestCopiesAndDrift(t *testing.T) {
 	if copies[0].Line != 1 {
 		t.Errorf("Copy Line = %d, want 1", copies[0].Line)
 	}
+	if copies[0].Use.Repo != id || copies[0].Use.Path != "README.md" {
+		t.Errorf("Copy Use = %+v, want the registered use (repo %s, README.md)", copies[0].Use, id)
+	}
 }
 
+// TestPatternLostIsReported: a use whose pattern matches nothing is
+// reported (the surrounding text changed), never dropped silently.
 func TestPatternLostIsReported(t *testing.T) {
+	d := newDB(t)
 	root := t.TempDir()
-	home, repoID := newHomeTracking(t, root, map[string]string{
-		"README.md": "no version string here\n",
-	})
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, time.Now()); err != nil {
-		t.Fatalf("Set: %v", err)
-	}
+	repoPath := filepath.Join(root, "app")
+	newRepo(t, repoPath, map[string]string{"README.md": "no version string here\n"})
+	id := newTrackedRepo(t, d, root, nil)
+
+	mustSet(t, d, Fact{Key: "app.version", Kind: "version", Value: "1.0",
+		SourceClass: "S2", Evidence: statement("observed earlier")}, time.Now())
 	pattern := "The app is on `(?P<v>[^`]+)`"
-	if err := AddUse(home, "app.version", Use{Repo: repoID, Path: "README.md", Pattern: pattern}); err != nil {
+	if err := AddUse(d, "cli", "app.version", Use{Repo: id, Path: "README.md", Pattern: pattern}); err != nil {
 		t.Fatalf("AddUse: %v", err)
 	}
 
-	f, err := Get(home, "app.version")
+	f, err := Get(d, "app.version")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if _, errs := Copies(home, f); len(errs) == 0 {
+	if _, errs := Copies(d, f); len(errs) == 0 {
 		t.Fatal("Copies returned no error for a use with zero matches, want one containing 'pattern lost'")
 	} else {
 		var joined strings.Builder
@@ -214,6 +350,142 @@ func TestPatternLostIsReported(t *testing.T) {
 		if !strings.Contains(joined.String(), "pattern lost") {
 			t.Errorf("Copies errors do not mention 'pattern lost': %s", joined.String())
 		}
+	}
+}
+
+// TestAddUseRefusesEscapingPath: a use path must be relative and stay
+// inside its repo; a refused use leaves the store untouched.
+func TestAddUseRefusesEscapingPath(t *testing.T) {
+	d := newDB(t)
+	mustSet(t, d, Fact{Key: "app.version", Kind: "version", Value: "1.0",
+		SourceClass: "S1", Evidence: statement("test")}, time.Now())
+	for _, p := range []string{"../outside.md", "/etc/hosts", ""} {
+		if err := AddUse(d, "cli", "app.version", Use{Repo: "abc123", Path: p, Pattern: "(?P<v>[^`]+)"}); err == nil {
+			t.Errorf("AddUse accepted path %q, want an error", p)
+		}
+	}
+	if n := tableCount(t, d, "copies"); n != 0 {
+		t.Errorf("copies table has %d rows, want 0 (refused uses are not stored)", n)
+	}
+	if n := tableCount(t, d, "facts"); n != 1 {
+		t.Errorf("facts table has %d rows, want 1 (the fact is untouched)", n)
+	}
+}
+
+// TestCopiesSkipsEscapingPath: a store row holding an escaping path
+// (edited outside the write path) is reported as an error and never
+// read: the match must stay inside the repo.
+func TestCopiesSkipsEscapingPath(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	repoPath := filepath.Join(root, "app")
+	newRepo(t, repoPath, map[string]string{"README.md": "The app is on `1.0`\n"})
+	id := newTrackedRepo(t, d, root, nil)
+	mustSet(t, d, Fact{Key: "app.version", Kind: "version", Value: "1.0",
+		SourceClass: "S2", Evidence: statement("observed")}, time.Now())
+	// A real file outside the repo that the escaping path resolves to:
+	// without the check, Copies reads it and reports copies from it.
+	if err := os.WriteFile(filepath.Join(root, "outside.md"), []byte("The app is on `9.9`\n"), 0o644); err != nil {
+		t.Fatalf("write outside.md: %v", err)
+	}
+	// Simulate a store row written outside the write path (the DB
+	// analogue of a hand-edited phase-1 fact file).
+	escPattern := "(?P<v>[^" + "`" + "]+)"
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(
+			`INSERT INTO copies(fact_key, repo_id, rel_path, pattern) VALUES ('app.version', ?, '../outside.md', ?)`,
+			id, escPattern); err != nil {
+			return nil, err
+		}
+		return []db.Event{{Actor: "test", Op: "hand-edit", Table: "copies", RecordID: "app.version"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("hand-edit insert: %v", err)
+	}
+
+	f, err := Get(d, "app.version")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	copies, errs := Copies(d, f)
+	if len(errs) == 0 {
+		t.Fatal("Copies returned no error for a use with an escaping path, want one")
+	}
+	var joined strings.Builder
+	for _, e := range errs {
+		joined.WriteString(e.Error())
+		joined.WriteByte('\n')
+	}
+	if !strings.Contains(joined.String(), "../outside.md") {
+		t.Errorf("Copies errors do not refer to the escaping path: %s", joined.String())
+	}
+	if len(copies) != 0 {
+		t.Errorf("Copies returned %d copies for an escaping path, want none: %+v", len(copies), copies)
+	}
+}
+
+// TestSetRejectsSecretValue: a value matching a secret pattern is
+// refused and nothing is stored (design §8: secrets never stored).
+func TestSetRejectsSecretValue(t *testing.T) {
+	d := newDB(t)
+	secret := "sk-" + strings.Repeat("a", 24)
+	_, err := Set(d, "cli", Fact{Key: "app.key", Kind: "key", Value: secret,
+		SourceClass: "S1", Evidence: statement("test")}, time.Now())
+	if err == nil {
+		t.Fatal("Set accepted a value matching the openai_style_key rule, want an error")
+	}
+	if !strings.Contains(err.Error(), "value matches a secret pattern") {
+		t.Fatalf("error %q does not name the field", err)
+	}
+	if n := tableCount(t, d, "facts"); n != 0 {
+		t.Errorf("facts table has %d rows, want 0 (the refused fact is not stored)", n)
+	}
+}
+
+// TestSetRefusesSecretFields: a secret in ANY string field that is
+// stored (value, kind, an evidence summary or quote) is refused: the
+// rows are agent-facing storage, and a hand-crafted field must not
+// carry a credential past the Set boundary.
+func TestSetRefusesSecretFields(t *testing.T) {
+	d := newDB(t)
+	secret := "sk-" + strings.Repeat("a", 24)
+	base := Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1", Evidence: statement("test")}
+	cases := []struct {
+		name   string
+		mutate func(*Fact)
+	}{
+		{"value", func(f *Fact) { f.Value = secret }},
+		{"kind", func(f *Fact) { f.Kind = secret }},
+		{"evidence summary", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "statement", Summary: secret}}
+		}},
+		{"evidence quote", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "statement", Summary: "test", Quote: secret}}
+		}},
+	}
+	for _, tc := range cases {
+		f := base
+		tc.mutate(&f)
+		if _, err := Set(d, "cli", f, time.Now()); err == nil {
+			t.Errorf("Set accepted a %s field matching a secret pattern, want an error", tc.name)
+		}
+	}
+	if n := tableCount(t, d, "facts"); n != 0 {
+		t.Errorf("facts table has %d rows, want 0 (rejected Sets store nothing)", n)
+	}
+}
+
+// TestGetMissingFact: a key that was never stored is an error naming
+// the key.
+func TestGetMissingFact(t *testing.T) {
+	d := newDB(t)
+	_, err := Get(d, "app.port")
+	if err == nil {
+		t.Fatal("Get returned no error for a fact that was never stored")
+	}
+	if !strings.Contains(err.Error(), "no fact app.port") {
+		t.Errorf("error %q does not name the missing fact", err)
 	}
 }
 
@@ -240,74 +512,6 @@ func TestFindLiteralDotIsLiteral(t *testing.T) {
 	}
 	if hits[0].Line != 1 {
 		t.Errorf("hit Line = %d, want 1", hits[0].Line)
-	}
-}
-
-func TestAddUseRefusesEscapingPath(t *testing.T) {
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
-	}
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, time.Now()); err != nil {
-		t.Fatalf("Set: %v", err)
-	}
-	factPath := filepath.Join(home, "facts", "app.version.json")
-	before, err := os.ReadFile(factPath)
-	if err != nil {
-		t.Fatalf("read fact: %v", err)
-	}
-	for _, p := range []string{"../outside.md", "/etc/hosts", ""} {
-		if err := AddUse(home, "app.version", Use{Repo: "abc123", Path: p, Pattern: "(?P<v>[^`]+)"}); err == nil {
-			t.Errorf("AddUse accepted path %q, want an error", p)
-		}
-	}
-	after, err := os.ReadFile(factPath)
-	if err != nil {
-		t.Fatalf("read fact: %v", err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Error("fact file changed after AddUse refused escaping paths, want it untouched")
-	}
-}
-
-func TestCopiesSkipsEscapingPath(t *testing.T) {
-	root := t.TempDir()
-	home, repoID := newHomeTracking(t, root, map[string]string{
-		"README.md": "The app is on `1.0`\n",
-	})
-	if _, err := Set(home, Fact{ID: "app.version", Kind: "version", Value: "1.0", Origin: "stated"}, time.Now()); err != nil {
-		t.Fatalf("Set: %v", err)
-	}
-	// A real file outside the repo that the escaping path resolves to:
-	// without the check, Copies reads it and reports copies from it.
-	if err := os.WriteFile(filepath.Join(root, "outside.md"), []byte("The app is on `9.9`\n"), 0o644); err != nil {
-		t.Fatalf("write outside.md: %v", err)
-	}
-	// Simulate a fact JSON edited by hand: AddUse now refuses such
-	// paths, but an old or edited file can still contain one.
-	f, err := Get(home, "app.version")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	f.WhereUsed = []Use{{Repo: repoID, Path: "../outside.md", Pattern: "(?P<v>[^`]+)"}}
-	if err := store.WriteJSON(filepath.Join(home, "facts", "app.version.json"), f); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
-
-	copies, errs := Copies(home, f)
-	if len(errs) == 0 {
-		t.Fatal("Copies returned no error for a use with an escaping path, want one")
-	}
-	var joined strings.Builder
-	for _, e := range errs {
-		joined.WriteString(e.Error())
-		joined.WriteByte('\n')
-	}
-	if !strings.Contains(joined.String(), "../outside.md") {
-		t.Errorf("Copies errors do not refer to the escaping path: %s", joined.String())
-	}
-	if len(copies) != 0 {
-		t.Errorf("Copies returned %d copies for an escaping path, want none: %+v", len(copies), copies)
 	}
 }
 

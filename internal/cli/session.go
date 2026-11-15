@@ -10,6 +10,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/store"
@@ -22,7 +23,13 @@ const maxSessionStartLines = 40
 // runSessionStart is the session hook. Extra args are ignored: a hook
 // that is ever invoked wrong must still report, not fail.
 func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
-	if err := SessionStart(store.Home(), stdout, now); err != nil {
+	d, err := openDB(store.Home())
+	if err != nil {
+		fmt.Fprintf(stdout, "memorai: %v\n", err)
+		return 0
+	}
+	defer d.Close()
+	if err := SessionStart(d, store.Home(), stdout, now); err != nil {
 		fmt.Fprintf(stdout, "memorai: %v\n", err)
 	}
 	return 0
@@ -34,7 +41,7 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 // session-start tool reports exactly the same text (this package
 // cannot be imported from mcpserver, so the function is the shared
 // surface).
-func SessionStart(home string, stdout io.Writer, now time.Time) error {
+func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error {
 	// An uninitialized (or unreadable) home is an error line, not a
 	// failing session.
 	if _, err := store.LoadConfig(home); err != nil {
@@ -55,7 +62,7 @@ func SessionStart(home string, stdout io.Writer, now time.Time) error {
 	}
 	// Drift errors (lost patterns) do not change the count a session
 	// needs: memorai check exists for the details.
-	drift, _ := facts.Drift(home)
+	drift, _ := facts.Drift(d)
 	if len(drift) > 0 {
 		lines = append(lines, fmt.Sprintf("drift: %d", len(drift)))
 	}

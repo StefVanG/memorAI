@@ -1,11 +1,12 @@
 // Package cli implements the memorai command-line interface. Exit
-// codes: 0 success, 1 failure or findings, 2 usage error. Commands
-// that own their locking (facts, propagate) are called without
-// holding the home lock; the CLI takes the lock itself only for the
-// writes those packages do not lock: repos.Save and repos.SetRole.
-// memorAI is read-only over the world: every write goes to the data
-// home, never to a target repo. session-start alone never fails the
-// session: its errors are one line on stdout and the exit code stays 0.
+// codes: 0 success, 1 failure or findings, 2 usage error. The CLI
+// opens the data home's database once per command and passes the
+// handle down: every write goes through db.Write, which commits the
+// change and its audit event in one transaction, so no file lock is
+// needed. memorAI is read-only over the world: every write goes to
+// the data home, never to a target repo. session-start alone never
+// fails the session: its errors are one line on stdout and the exit
+// code stays 0.
 package cli
 
 import (
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/propagate"
@@ -126,13 +128,24 @@ func removedCommand(cmd string, stderr io.Writer) int {
 	return 1
 }
 
+// openDB opens the data home's database. The home must exist (init
+// creates it); a handle is one per command, closed when the command
+// returns.
+func openDB(home string) (*db.DB, error) {
+	return db.Open(filepath.Join(home, "memorai.db"))
+}
+
 // factProposalLine is the one-line summary of a queued fact proposal:
-// the approval ID, the fact, its value and why it waits for a human.
-// The value and the evidence go through secrets.Redact: the line is
-// shown to agents (pending, show, session-start) and the proposal JSON
-// is editable by hand.
+// the approval ID, the fact, its value and the evidence summary it was
+// queued with. The value and the summary go through secrets.Redact:
+// the line is shown to agents (pending, show, session-start) and the
+// proposal JSON is editable by hand.
 func factProposalLine(f facts.Fact) string {
-	return fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)", f.ID, f.ID, secrets.Redact(f.Value), secrets.Redact(f.Evidence))
+	summary := ""
+	if len(f.Evidence) > 0 {
+		summary = f.Evidence[0].Summary
+	}
+	return fmt.Sprintf("fact-%s %s = %s (proposed by an agent, %s)", f.Key, f.Key, secrets.Redact(f.Value), secrets.Redact(summary))
 }
 
 // usage prints the command reference.
@@ -145,9 +158,10 @@ Usage:
   memorai init
   memorai repos scan
   memorai repos role <path> <role>
-  memorai fact set <id> <value> --kind K [--origin stated|file|inferred] [--evidence E]
+  memorai fact set <id> <value> --kind K --evidence E [--origin stated|file|inferred]
   memorai fact get <id>
   memorai fact list
+  memorai fact history <id>
   memorai use add <id> <repo-path> <file> <pattern>
   memorai find <literal>
   memorai check
@@ -202,21 +216,18 @@ func runReposScan(rest []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
 	rs, errs := repos.Scan(cfg.Roots)
 	for _, e := range errs {
 		// A scan error names a repo that could not be tracked; the
 		// rest of the scan is still saved.
 		fmt.Fprintf(stderr, "memorai: %v\n", e)
 	}
-	unlock, err := store.Lock(home)
-	if err != nil {
-		return fail(err, stderr)
-	}
-	defer unlock()
-	if err := repos.Save(home, rs); err != nil {
-		return fail(err, stderr)
-	}
-	if err := store.Commit(home, "repos: scan"); err != nil {
+	if err := repos.Save(d, "cli", rs); err != nil {
 		return fail(err, stderr)
 	}
 	for _, r := range rs {
@@ -232,15 +243,12 @@ func runReposRole(rest []string, stdout, stderr io.Writer) int {
 		return usageErr(stderr, "usage: memorai repos role <path> <role>")
 	}
 	home := store.Home()
-	unlock, err := store.Lock(home)
+	d, err := openDB(home)
 	if err != nil {
 		return fail(err, stderr)
 	}
-	defer unlock()
-	if err := repos.SetRole(home, pos[0], pos[1]); err != nil {
-		return fail(err, stderr)
-	}
-	if err := store.Commit(home, "repos: role "+pos[1]); err != nil {
+	defer d.Close()
+	if err := repos.SetRole(d, "cli", pos[0], pos[1]); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "%s: %s\n", pos[0], pos[1])
@@ -251,7 +259,7 @@ func runReposRole(rest []string, stdout, stderr io.Writer) int {
 
 func runFact(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if len(rest) == 0 {
-		return usageErr(stderr, "usage: memorai fact set <id> <value> --kind K [--origin O] [--evidence E] | memorai fact get <id> | memorai fact list")
+		return usageErr(stderr, "usage: memorai fact set <id> <value> --kind K --evidence E [--origin O] | memorai fact get <id> | memorai fact list | memorai fact history <id>")
 	}
 	switch rest[0] {
 	case "set":
@@ -260,8 +268,10 @@ func runFact(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		return runFactGet(rest[1:], stdout, stderr)
 	case "list":
 		return runFactList(rest[1:], stdout, stderr)
+	case "history":
+		return runFactHistory(rest[1:], stdout, stderr)
 	default:
-		return usageErr(stderr, "unknown fact command %q (want set, get or list)", rest[0])
+		return usageErr(stderr, "unknown fact command %q (want set, get, list or history)", rest[0])
 	}
 }
 
@@ -274,14 +284,31 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	var kind, origin, evidence string
 	fs.StringVar(&kind, "kind", "", "the fact's kind (required)")
 	fs.StringVar(&origin, "origin", "stated", "how memorAI learned the value: stated, file or inferred")
-	fs.StringVar(&evidence, "evidence", "", "where the value came from")
+	fs.StringVar(&evidence, "evidence", "", "where the value came from (required, stored as the fact's evidence summary)")
 	pos, err := parseArgs(fs, rest)
-	if err != nil || len(pos) != 2 || kind == "" {
-		return usageErr(stderr, "usage: memorai fact set <id> <value> --kind K [--origin stated|file|inferred] [--evidence E]")
+	if err != nil || len(pos) != 2 || kind == "" || evidence == "" {
+		return usageErr(stderr, "usage: memorai fact set <id> <value> --kind K --evidence E [--origin stated|file|inferred]")
 	}
-	home := store.Home()
-	f := facts.Fact{ID: pos[0], Kind: kind, Value: pos[1], Origin: origin, Evidence: evidence}
-	old, err := facts.Set(home, f, now)
+	// --evidence is required: the value is stored as a self-contained
+	// statement (design §2), not as a bare string with a provenance
+	// note.
+	sc, ok := facts.SourceClassFor(origin)
+	if !ok {
+		return usageErr(stderr, "origin must be stated, file or inferred")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	f := facts.Fact{
+		Key:         pos[0],
+		Kind:        kind,
+		Value:       pos[1],
+		SourceClass: sc,
+		Evidence:    []facts.Evidence{{SourceClass: sc, Kind: "statement", Summary: evidence}},
+	}
+	old, err := facts.Set(d, "cli", f, now)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -290,15 +317,14 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	} else {
 		fmt.Fprintf(stdout, "changed: %s %s -> %s\n", pos[0], secrets.Redact(old.Value), pos[1])
 	}
-	// The stored fact carries the merged where-used list; report the
-	// copies that drifted from the new value, one line each. Copy
-	// errors (lost patterns, untracked repos) go to stderr; the set
-	// itself succeeded, so the exit code stays 0.
-	cur, err := facts.Get(home, pos[0])
+	// Report the copies that drifted from the new value, one line
+	// each. Copy errors (lost patterns, untracked repos) go to
+	// stderr; the set itself succeeded, so the exit code stays 0.
+	cur, err := facts.Get(d, pos[0])
 	if err != nil {
 		return fail(err, stderr)
 	}
-	lines, errs := propagate.StaleCopies(home, cur)
+	lines, errs := propagate.StaleCopies(d, cur)
 	for _, e := range errs {
 		fmt.Fprintf(stderr, "memorai: %v\n", e)
 	}
@@ -314,23 +340,53 @@ func runFactGet(rest []string, stdout, stderr io.Writer) int {
 	if err != nil || len(pos) != 1 {
 		return usageErr(stderr, "usage: memorai fact get <id>")
 	}
-	f, err := facts.Get(store.Home(), pos[0])
+	d, err := openDB(store.Home())
 	if err != nil {
 		return fail(err, stderr)
 	}
-	fmt.Fprintf(stdout, "id: %s\n", f.ID)
+	defer d.Close()
+	f, err := facts.Get(d, pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "key: %s\n", f.Key)
 	fmt.Fprintf(stdout, "kind: %s\n", secrets.Redact(f.Kind))
 	fmt.Fprintf(stdout, "value: %s\n", secrets.Redact(f.Value))
-	fmt.Fprintf(stdout, "origin: %s\n", f.Origin)
+	fmt.Fprintf(stdout, "source_class: %s\n", f.SourceClass)
+	fmt.Fprintf(stdout, "status: %s\n", f.Status)
+	fmt.Fprintf(stdout, "scope: %s\n", f.Scope)
 	fmt.Fprintf(stdout, "valid_from: %s\n", f.ValidFrom)
-	if f.Evidence != "" {
-		fmt.Fprintf(stdout, "evidence: %s\n", secrets.Redact(f.Evidence))
+	if f.ValidTo != "" {
+		fmt.Fprintf(stdout, "valid_to: %s\n", f.ValidTo)
 	}
-	for _, u := range f.WhereUsed {
+	if f.LastChecked != "" {
+		fmt.Fprintf(stdout, "last_checked: %s\n", f.LastChecked)
+	}
+	if f.Supersedes > 0 {
+		fmt.Fprintf(stdout, "supersedes: %d\n", f.Supersedes)
+	}
+	for _, e := range f.Evidence {
+		line := "evidence: " + secrets.Redact(e.Summary)
+		if e.Quote != "" {
+			line += " (" + secrets.Redact(e.Quote) + ")"
+		}
+		fmt.Fprintln(stdout, line)
+	}
+	rows, err := d.SQL().Query(
+		`SELECT repo_id, rel_path, pattern FROM copies WHERE fact_key=? ORDER BY id`, f.Key)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u facts.Use
+		if err := rows.Scan(&u.Repo, &u.Path, &u.Pattern); err != nil {
+			return fail(err, stderr)
+		}
 		fmt.Fprintf(stdout, "use: %s %s %s\n", u.Repo, u.Path, u.Pattern)
 	}
-	for _, p := range f.History {
-		fmt.Fprintf(stdout, "past: %s (%s .. %s)\n", secrets.Redact(p.Value), p.ValidFrom, p.ValidTo)
+	if err := rows.Err(); err != nil {
+		return fail(err, stderr)
 	}
 	return 0
 }
@@ -341,12 +397,41 @@ func runFactList(rest []string, stdout, stderr io.Writer) int {
 	if err != nil || len(pos) != 0 {
 		return usageErr(stderr, "usage: memorai fact list")
 	}
-	all, err := facts.List(store.Home())
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	all, err := facts.List(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	for _, f := range all {
-		fmt.Fprintf(stdout, "%s %s %s %s\n", f.ID, secrets.Redact(f.Kind), f.Origin, secrets.Redact(f.Value))
+		fmt.Fprintf(stdout, "%s %s %s %s\n", f.Key, secrets.Redact(f.Kind), f.SourceClass, secrets.Redact(f.Value))
+	}
+	return 0
+}
+
+// runFactHistory prints every row of the fact, newest first:
+// "<valid_from> <status> <value>". Supersede, never delete (design §4):
+// the current row comes first, then the rows it superseded.
+func runFactHistory(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("fact history", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai fact history <id>")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rows, err := facts.History(d, pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, f := range rows {
+		fmt.Fprintf(stdout, "%s %s %s\n", f.ValidFrom, f.Status, secrets.Redact(f.Value))
 	}
 	return 0
 }
@@ -366,8 +451,12 @@ func runUse(rest []string, stdout, stderr io.Writer) int {
 		return usageErr(stderr, "usage: memorai use add <id> <repo-path> <file> <pattern>")
 	}
 	id, repoPath, file, pattern := pos[0], pos[1], pos[2], pos[3]
-	home := store.Home()
-	rs, err := repos.Load(home)
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rs, err := repos.Load(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -390,7 +479,7 @@ func runUse(rest []string, stdout, stderr io.Writer) int {
 	if found == nil {
 		return fail(fmt.Errorf("no tracked repo at %s (run memorai repos scan)", repoPath), stderr)
 	}
-	if err := facts.AddUse(home, id, facts.Use{Repo: found.ID, Path: file, Pattern: pattern}); err != nil {
+	if err := facts.AddUse(d, "cli", id, facts.Use{Repo: found.ID, Path: file, Pattern: pattern}); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "use: %s %s %s\n", id, file, pattern)
@@ -430,29 +519,52 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 		return usageErr(stderr, "usage: memorai check")
 	}
 	home := store.Home()
-	all, err := facts.List(home)
+	d, err := openDB(home)
 	if err != nil {
 		return fail(err, stderr)
 	}
-	byUse := map[string]facts.Fact{}
+	defer d.Close()
+	all, err := facts.List(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	factByKey := map[string]facts.Fact{}
 	for _, f := range all {
-		for _, u := range f.WhereUsed {
-			byUse[u.Repo+"\x00"+u.Path+"\x00"+u.Pattern] = f
-		}
+		factByKey[f.Key] = f
 	}
-	rs, err := repos.Load(home)
+	// Every registered copy, keyed the same way Drift's results are:
+	// the fact's key must be printed next to the drifted copy.
+	keyByUse := map[string]string{}
+	crows, err := d.SQL().Query(
+		`SELECT fact_key, repo_id, rel_path, pattern FROM copies ORDER BY id`)
 	if err != nil {
 		return fail(err, stderr)
 	}
-	drift, errs := facts.Drift(home)
+	for crows.Next() {
+		var key, repo, path, pattern string
+		if err := crows.Scan(&key, &repo, &path, &pattern); err != nil {
+			crows.Close()
+			return fail(err, stderr)
+		}
+		keyByUse[repo+"\x00"+path+"\x00"+pattern] = key
+	}
+	crows.Close()
+	if err := crows.Err(); err != nil {
+		return fail(err, stderr)
+	}
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	drift, errs := facts.Drift(d)
 	for _, c := range drift {
-		f := byUse[c.Use.Repo+"\x00"+c.Use.Path+"\x00"+c.Use.Pattern]
+		f := factByKey[keyByUse[c.Use.Repo+"\x00"+c.Use.Path+"\x00"+c.Use.Pattern]]
 		base := c.Use.Repo
-		if re, ok := rs[c.Use.Repo]; ok && re.Path != "" {
-			base = filepath.Base(re.Path)
+		if re, ok := rs[c.Use.Repo]; ok && re.Name != "" {
+			base = re.Name
 		}
 		fmt.Fprintf(stdout, "drift: %s has %q in %s/%s:%d (want %q)\n",
-			f.ID, secrets.Redact(c.Value), base, c.Use.Path, c.Line, secrets.Redact(f.Value))
+			f.Key, secrets.Redact(c.Value), base, c.Use.Path, c.Line, secrets.Redact(f.Value))
 	}
 	for _, e := range errs {
 		fmt.Fprintf(stdout, "%s\n", strings.TrimPrefix(e.Error(), "memorai: "))
@@ -505,8 +617,9 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 }
 
 // runApprove stores the queued fact proposal fact-<id> as the human
-// decided: the fact is set (origin inferred) and the proposal is
-// removed. Nothing in a target repo is touched.
+// decided: the fact is set (source class S3: mined, a candidate a
+// human confirmed) and the proposal is removed. Nothing in a target
+// repo is touched.
 func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("approve", stderr)
 	pos, err := parseArgs(fs, rest)
@@ -516,7 +629,12 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if !strings.HasPrefix(pos[0], "fact-") {
 		return removedCommand("approve", stderr)
 	}
-	if err := propagate.ApproveFact(store.Home(), pos[0], now); err != nil {
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	if err := propagate.ApproveFact(d, store.Home(), pos[0], now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "approved: %s\n", pos[0])
@@ -576,7 +694,7 @@ func runMCP(rest []string, stdout, stderr io.Writer) int {
 // name — never the secret text — and term findings carry the term,
 // not the rest of the line. Exit 1 on findings, 0 when clean. The
 // terms are the configured private_terms, every fact value and every
-// tracked repo's base name: the strings that identify this
+// tracked repo's logical name: the strings that identify this
 // installation. Terms under 4 chars are skipped by the scan itself.
 // The guarded repo's own base name is skipped as a term (case-
 // insensitive): guarding a repo must not flag every mention of its
@@ -597,24 +715,29 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 		return usageErr(stderr, "usage: memorai guard [--push] <repo>")
 	}
 	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
 	cfg, err := store.LoadConfig(home)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	terms := append([]string{}, cfg.PrivateTerms...)
-	fls, err := facts.List(home)
+	fls, err := facts.List(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	for _, f := range fls {
 		terms = append(terms, f.Value)
 	}
-	rs, err := repos.Load(home)
+	rs, err := repos.Load(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	for _, r := range rs {
-		terms = append(terms, filepath.Base(r.Path))
+		terms = append(terms, r.Name)
 	}
 	own := strings.ToLower(filepath.Base(pos[0]))
 	if own != "" && own != "." {

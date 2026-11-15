@@ -5,16 +5,20 @@ package mcpserver_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/mcpserver"
 	"github.com/StefVanG/memorai/internal/propagate"
@@ -68,15 +72,22 @@ func newRepo(t *testing.T, dir string, files map[string]string) {
 }
 
 // newEnv creates a data home with one tracked repo (role site) whose
-// notes.txt holds "the port is 8080", the fact app.port = 8080 (stated)
-// and the registered copy. It returns the home and the repo path.
-func newEnv(t *testing.T) (home, repoPath string) {
+// notes.txt holds "the port is 8080", the fact app.port = 8080 (S1
+// stated) and the registered copy. It returns the home, the repo path
+// and the data home's open database.
+func newEnv(t *testing.T) (home, repoPath string, d *db.DB) {
 	t.Helper()
 	setTestIdentity(t)
 	home = t.TempDir()
 	if err := store.Init(home); err != nil {
 		t.Fatalf("store.Init: %v", err)
 	}
+	var err error
+	d, err = db.Open(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
 	root := t.TempDir()
 	repoPath = filepath.Join(root, "app")
 	newRepo(t, repoPath, map[string]string{"notes.txt": "the port is 8080\n"})
@@ -84,32 +95,65 @@ func newEnv(t *testing.T) (home, repoPath string) {
 	if err != nil {
 		t.Fatalf("repos.RootID: %v", err)
 	}
-	if err := repos.Save(home, []repos.Repo{{ID: id, Path: repoPath, Role: "site"}}); err != nil {
+	if err := repos.Save(d, "cli", []repos.Repo{{ID: id, Path: repoPath, Role: "site"}}); err != nil {
 		t.Fatalf("repos.Save: %v", err)
 	}
 	now := time.Now()
-	if _, err := facts.Set(home, facts.Fact{
-		ID: "app.port", Kind: "service", Value: "8080", Origin: "stated",
+	if _, err := facts.Set(d, "cli", facts.Fact{
+		Key:         "app.port",
+		Kind:        "service",
+		Value:       "8080",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "the port is 8080"}},
 	}, now); err != nil {
 		t.Fatalf("facts.Set: %v", err)
 	}
-	if err := facts.AddUse(home, "app.port", facts.Use{
+	if err := facts.AddUse(d, "cli", "app.port", facts.Use{
 		Repo: id, Path: "notes.txt", Pattern: `port is (?P<v>\d+)`,
 	}); err != nil {
 		t.Fatalf("facts.AddUse: %v", err)
 	}
-	return home, repoPath
+	return home, repoPath, d
+}
+
+// handEditFact simulates a hand edit of the store: it changes the
+// current value of key outside facts.Set's secret checks, so the
+// tests can verify the redaction guard on agent-facing surfaces.
+func handEditFact(t *testing.T, d *db.DB, key, value string) {
+	t.Helper()
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		res, err := tx.Exec(
+			`UPDATE facts SET value=? WHERE key=? AND status NOT IN ('superseded','retracted')`,
+			value, key)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("no current row for %s", key)
+		}
+		return []db.Event{{
+			Actor: "test", Op: "hand-edit", Table: "facts", RecordID: key,
+			After: `{"value":` + strconv.Quote(value) + `}`,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("handEditFact: %v", err)
+	}
 }
 
 // connect wires a client to a server built for home over an in-memory
 // MCP connection. The context and the client session are closed when
 // the test ends.
-func connect(t *testing.T, home string) (*mcp.ClientSession, context.Context) {
+func connect(t *testing.T, home string, d *db.DB) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	ct, st := mcp.NewInMemoryTransports()
-	ss, err := mcpserver.New(home).Connect(ctx, st, nil)
+	ss, err := mcpserver.New(d, home).Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
@@ -141,8 +185,8 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 }
 
 func TestListsExactlySixTools(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	res, err := cs.ListTools(ctx, nil)
 	if err != nil {
@@ -186,17 +230,18 @@ func TestListsExactlySixTools(t *testing.T) {
 // stale: memorAI never edits the repo, so the file keeps the old
 // value and the report points at it.
 func TestProposeStatedReportsStaleCopies(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "stated",
+		"evidence": "the user says the port is 9090",
 	})
 	if isErr {
 		t.Fatalf("propose (stated) failed: %s", text)
 	}
 	// Stated: the fact itself changed.
-	f, err := facts.Get(home, "app.port")
+	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
 	}
@@ -216,11 +261,12 @@ func TestProposeStatedReportsStaleCopies(t *testing.T) {
 // guess "stated". Storing it never writes the target repo: the copy
 // is only reported as stale, the file keeps the old value.
 func TestStatedProposalNeverAutoApplies(t *testing.T) {
-	home, repoPath := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "stated",
+		"evidence": "the user says the port is 9090",
 	})
 	if isErr {
 		t.Fatalf("propose (stated) failed: %s", text)
@@ -244,11 +290,12 @@ func TestStatedProposalNeverAutoApplies(t *testing.T) {
 // only queues the proposed fact; the fact and the target file are
 // untouched, and the reply points the user at the CLI approval command.
 func TestProposeInferredDoesNotChangeFact(t *testing.T) {
-	home, repoPath := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred",
+		"evidence": "guessed in session",
 	})
 	if isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
@@ -267,7 +314,7 @@ func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 	if !strings.Contains(got, `"8080"`) {
 		t.Fatalf("fact get %q does not hold the old value 8080", got)
 	}
-	f, err := facts.Get(home, "app.port")
+	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
 	}
@@ -294,8 +341,8 @@ func TestProposeInferredDoesNotChangeFact(t *testing.T) {
 // proposal's reply carries the value, so the user sees exactly what
 // the approval will store.
 func TestInferredProposalCannotBeReplaced(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	first, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": "first guess",
@@ -324,8 +371,8 @@ func TestInferredProposalCannotBeReplaced(t *testing.T) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		t.Fatalf("parse proposal: %v", err)
 	}
-	if p.Fact.Value != "9090" || p.Fact.Evidence != "first guess" {
-		t.Fatalf("proposal = %q / %q, want the first proposal (9090 / first guess)", p.Fact.Value, p.Fact.Evidence)
+	if p.Fact.Value != "9090" || p.Fact.Evidence[0].Summary != "first guess" {
+		t.Fatalf("proposal = %q / %q, want the first proposal (9090 / first guess)", p.Fact.Value, p.Fact.Evidence[0].Summary)
 	}
 }
 
@@ -333,8 +380,8 @@ func TestInferredProposalCannotBeReplaced(t *testing.T) {
 // fact proposals, so a proposal that is waiting on the user is visible
 // in the queue, not only in the reply of the call that made it.
 func TestPendingListsFactProposals(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": "guessed in session",
@@ -357,18 +404,18 @@ func TestPendingListsFactProposals(t *testing.T) {
 // proposal (not just the value) is refused for both origins, and
 // nothing is queued or stored.
 func TestProposeRefusesSecretFields(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 	secret := "sk-" + strings.Repeat("a", 24)
 
 	cases := []struct {
 		name string
 		args map[string]any
 	}{
-		{"secret value", map[string]any{"id": "app.port", "value": secret, "kind": "service", "origin": "inferred"}},
+		{"secret value", map[string]any{"id": "app.port", "value": secret, "kind": "service", "origin": "inferred", "evidence": "clean"}},
 		{"secret evidence", map[string]any{"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": secret}},
-		{"secret kind", map[string]any{"id": "app.port", "value": "9090", "kind": secret, "origin": "inferred"}},
-		{"secret kind (stated)", map[string]any{"id": "app.port", "value": "9090", "kind": secret, "origin": "stated"}},
+		{"secret kind", map[string]any{"id": "app.port", "value": "9090", "kind": secret, "origin": "inferred", "evidence": "clean"}},
+		{"secret kind (stated)", map[string]any{"id": "app.port", "value": "9090", "kind": secret, "origin": "stated", "evidence": "clean"}},
 		{"secret evidence (stated)", map[string]any{"id": "app.port", "value": "9090", "kind": "service", "origin": "stated", "evidence": secret}},
 	}
 	for _, tc := range cases {
@@ -376,7 +423,7 @@ func TestProposeRefusesSecretFields(t *testing.T) {
 			t.Errorf("propose accepted a proposal with a secret %s, want an error", tc.name)
 		}
 	}
-	if f, err := facts.Get(home, "app.port"); err != nil || f.Value != "8080" {
+	if f, err := facts.Get(d, "app.port"); err != nil || f.Value != "8080" {
 		t.Errorf("the stored fact changed (value %q, err %v), want it untouched at 8080", f.Value, err)
 	}
 	data, err := os.ReadFile(filepath.Join(home, "pending-facts", "app.port.json"))
@@ -389,8 +436,8 @@ func TestProposeRefusesSecretFields(t *testing.T) {
 // matches a secret pattern (the proposal JSON is editable by hand) is
 // listed with [hidden] evidence, never with the raw text.
 func TestPendingRedactsSecretEvidence(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred", "evidence": "clean guess",
@@ -407,7 +454,7 @@ func TestPendingRedactsSecretEvidence(t *testing.T) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		t.Fatalf("parse proposal: %v", err)
 	}
-	p.Fact.Evidence = "saw " + secret + " in session"
+	p.Fact.Evidence[0].Summary = "saw " + secret + " in session"
 	if err := store.WriteJSON(filepath.Join(home, "pending-facts", "app.port.json"), p); err != nil {
 		t.Fatalf("write proposal: %v", err)
 	}
@@ -428,8 +475,8 @@ func TestPendingRedactsSecretEvidence(t *testing.T) {
 // approval is refused with the stale message, and both the current
 // fact and the proposal are left for a fresh decision.
 func TestApproveFactRefusesStaleProposal(t *testing.T) {
-	home, _ := newEnv(t) // fact app.port = 8080
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t) // fact app.port = 8080
+	cs, ctx := connect(t, home, d)
 	now := time.Now()
 
 	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
@@ -438,22 +485,22 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
 	// The fact changes after the proposal.
-	f, err := facts.Get(home, "app.port")
+	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
 	}
 	f.Value = "8081"
-	if _, err := facts.Set(home, f, now); err != nil {
+	if _, err := facts.Set(d, "cli", f, now); err != nil {
 		t.Fatalf("facts.Set: %v", err)
 	}
 	// Approving the stale proposal must be refused.
-	if err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
+	if err := propagate.ApproveFact(d, home, "fact-app.port", now); err == nil {
 		t.Fatal("ApproveFact accepted a proposal whose base value is stale, want a refusal")
 	} else if want := "stale: fact-app.port changed from 8080 to 8081 since the proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
 		t.Fatalf("ApproveFact error = %q, want it to carry %q", err, want)
 	}
 	// The current fact is untouched...
-	f, err = facts.Get(home, "app.port")
+	f, err = facts.Get(d, "app.port")
 	if err != nil || f.Value != "8081" {
 		t.Fatalf("fact = %q, err %v; want it still 8081", f.Value, err)
 	}
@@ -468,19 +515,11 @@ func TestApproveFactRefusesStaleProposal(t *testing.T) {
 // output: those surfaces feed agent context, so the secret would be
 // leaked into it.
 func TestSessionStartRedactsSecret(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	secret := "token: abcdef" + "123456"
-	cur, err := facts.Get(home, "app.port")
-	if err != nil {
-		t.Fatalf("facts.Get: %v", err)
-	}
-	cur.Value = secret
-	cur.Origin = "inferred"
-	if err := store.WriteJSON(filepath.Join(home, "facts", "app.port.json"), cur); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	handEditFact(t, d, "app.port", secret)
 	for _, name := range []string{"memorai_session_start", "memorai_pending"} {
 		got, isErr := callTool(t, ctx, cs, name, nil)
 		if isErr {
@@ -496,21 +535,14 @@ func TestSessionStartRedactsSecret(t *testing.T) {
 // a changed line; a hand-edited secret value must be hidden there too —
 // the reply goes straight into agent context.
 func TestProposeRedactsOldValue(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	secret := "token: abcdef" + "123456"
-	cur, err := facts.Get(home, "app.port")
-	if err != nil {
-		t.Fatalf("facts.Get: %v", err)
-	}
-	cur.Value = secret
-	cur.Origin = "stated"
-	if err := store.WriteJSON(filepath.Join(home, "facts", "app.port.json"), cur); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	handEditFact(t, d, "app.port", secret)
 	text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "stated",
+		"evidence": "the user says the port is 9090",
 	})
 	if isErr {
 		t.Fatalf("propose (stated) failed: %s", text)
@@ -525,30 +557,31 @@ func TestProposeRedactsOldValue(t *testing.T) {
 
 // TestApproveFactAppliesProposal is the human side of an inferred
 // proposal: memorai approve fact-<id> stores the proposed fact with
-// origin inferred and removes the proposal. It never writes the
-// target repo.
+// source class S3 (mined, a candidate a human confirmed) and removes
+// the proposal. It never writes the target repo.
 func TestApproveFactAppliesProposal(t *testing.T) {
-	home, repoPath := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred",
+		"evidence": "guessed in session",
 	}); isErr {
 		t.Fatalf("propose (inferred) failed: %s", text)
 	}
 	now := time.Now()
-	if err := propagate.ApproveFact(home, "fact-app.port", now); err != nil {
+	if err := propagate.ApproveFact(d, home, "fact-app.port", now); err != nil {
 		t.Fatalf("ApproveFact: %v", err)
 	}
-	f, err := facts.Get(home, "app.port")
+	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
 	}
 	if f.Value != "9090" {
 		t.Fatalf("fact value = %q, want the approved 9090", f.Value)
 	}
-	if f.Origin != "inferred" {
-		t.Fatalf("fact origin = %q, want inferred", f.Origin)
+	if f.SourceClass != "S3" {
+		t.Fatalf("fact source class = %q, want S3", f.SourceClass)
 	}
 	if _, err := os.Stat(filepath.Join(home, "pending-facts", "app.port.json")); !os.IsNotExist(err) {
 		t.Fatalf("the approved proposal was not removed (stat err = %v)", err)
@@ -561,7 +594,7 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 		t.Fatalf("notes.txt = %q, want it unchanged (approval never writes the repo)", string(data))
 	}
 	// Approving again must fail: the proposal is gone.
-	if err := propagate.ApproveFact(home, "fact-app.port", now); err == nil {
+	if err := propagate.ApproveFact(d, home, "fact-app.port", now); err == nil {
 		t.Fatal("second ApproveFact succeeded, want an error")
 	}
 }
@@ -570,13 +603,14 @@ func TestApproveFactAppliesProposal(t *testing.T) {
 // refused; the fact and the target file stay untouched and nothing is
 // queued.
 func TestProposeRefusesSecret(t *testing.T) {
-	home, repoPath := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	secret := "sk-" + strings.Repeat("a", 24)
 	for _, origin := range []string{"stated", "inferred"} {
 		text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 			"id": "app.port", "value": secret, "kind": "service", "origin": origin,
+			"evidence": "clean",
 		})
 		if !isErr {
 			t.Fatalf("propose (origin %s) with a secret value succeeded: %s", origin, text)
@@ -585,7 +619,7 @@ func TestProposeRefusesSecret(t *testing.T) {
 			t.Fatalf("refusal %q does not name the secret pattern", text)
 		}
 	}
-	f, err := facts.Get(home, "app.port")
+	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
 	}
@@ -608,17 +642,13 @@ func TestProposeRefusesSecret(t *testing.T) {
 // matches a secret pattern is returned with that field hidden, and the
 // search skips it entirely — the search is a filter, not an oracle.
 func TestFactGetAndSearchHideSecrets(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	// facts.Set refuses secret values, so the fact is hand-edited —
 	// the guard this test checks.
 	secret := "token: abcdef" + "1234567890"
-	if err := store.WriteJSON(filepath.Join(home, "facts", "app.port.json"), facts.Fact{
-		ID: "app.port", Kind: "service", Value: secret, Origin: "file",
-	}); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	handEditFact(t, d, "app.port", secret)
 	got, isErr := callTool(t, ctx, cs, "memorai_fact_get", map[string]any{"id": "app.port"})
 	if isErr {
 		t.Fatalf("fact get failed: %s", got)
@@ -643,12 +673,13 @@ func TestFactGetAndSearchHideSecrets(t *testing.T) {
 // JSON-encoded copy of the string output — would double-print the
 // report into agent context.
 func TestToolResultsHaveSingleContent(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	// A stated propose first, so pending has a line to carry.
 	if text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
 		"id": "app.port", "value": "9090", "kind": "service", "origin": "stated",
+		"evidence": "the user says the port is 9090",
 	}); isErr {
 		t.Fatalf("propose (stated) failed: %s", text)
 	}
@@ -659,7 +690,7 @@ func TestToolResultsHaveSingleContent(t *testing.T) {
 		{"memorai_session_start", nil},
 		{"memorai_fact_get", map[string]any{"id": "app.port"}},
 		{"memorai_fact_search", map[string]any{"query": "port"}},
-		{"memorai_fact_propose", map[string]any{"id": "app.port", "value": "9191", "kind": "service", "origin": "inferred"}},
+		{"memorai_fact_propose", map[string]any{"id": "app.port", "value": "9191", "kind": "service", "origin": "inferred", "evidence": "guessed again"}},
 		{"memorai_find", map[string]any{"literal": "port"}},
 		{"memorai_pending", nil},
 	} {
@@ -678,19 +709,11 @@ func TestToolResultsHaveSingleContent(t *testing.T) {
 // the search is a filter, not an oracle, so a fact with any secret
 // field is skipped entirely.
 func TestSearchSkipsSecretFacts(t *testing.T) {
-	home, _ := newEnv(t)
-	cs, ctx := connect(t, home)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
 
 	secret := "token: abcdef" + "123456"
-	cur, err := facts.Get(home, "app.port")
-	if err != nil {
-		t.Fatalf("facts.Get: %v", err)
-	}
-	cur.Value = secret
-	cur.Origin = "stated"
-	if err := store.WriteJSON(filepath.Join(home, "facts", "app.port.json"), cur); err != nil {
-		t.Fatalf("WriteJSON: %v", err)
-	}
+	handEditFact(t, d, "app.port", secret)
 	got, isErr := callTool(t, ctx, cs, "memorai_fact_search", map[string]any{"query": "abcdef"})
 	if isErr {
 		t.Fatalf("fact search failed: %s", got)

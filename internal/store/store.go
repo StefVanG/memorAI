@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/StefVanG/memorai/internal/db"
 )
 
 // Config holds the user-tunable settings stored in config.json.
@@ -70,6 +72,12 @@ func Init(home string) error {
 		if err := WriteJSON(cfgPath, defaultConfig()); err != nil {
 			return fmt.Errorf("memorai: write config.json: %w", err)
 		}
+	}
+	// The store: every fact, copy, repo record and audit event lives
+	// in this one file (design §3). Opening it creates it with mode
+	// 0600 when missing and runs any pending migrations.
+	if _, err := db.Open(filepath.Join(home, "memorai.db")); err != nil {
+		return fmt.Errorf("memorai: open memorai.db: %w", err)
 	}
 	gitignorePath := filepath.Join(home, ".gitignore")
 	createdGitignore := false

@@ -1,8 +1,13 @@
 // Package repos discovers git repositories under the configured roots
-// and tracks them in the data home, keyed by root commit hash.
+// and tracks them in the data home's database, keyed by root commit
+// hash. The recorded path is a machine-local cache, refreshed by a
+// scan; records refer to repos by identity, never by location
+// (design §2, §4).
 package repos
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -12,15 +17,19 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/secrets"
-	"github.com/StefVanG/memorai/internal/store"
 )
 
 // Repo identifies one discovered repository. ID is the hash of the
-// root commit, so it survives branch, merge and rename changes.
+// root commit, so it survives branch, merge and rename changes. Name
+// is the logical name, defaulted to the base name of the path at first
+// sight and kept when the repo moves.
 type Repo struct {
 	ID     string `json:"id"`
+	Name   string `json:"name"`
 	Path   string `json:"path"`
 	Role   string `json:"role"`
 	Remote string `json:"remote"`
@@ -73,7 +82,7 @@ func Scan(roots []string) ([]Repo, []error) {
 				return fs.SkipDir
 			}
 			seen[id] = p
-			repos = append(repos, Repo{ID: id, Path: p, Role: "unknown", Remote: originURL(p)})
+			repos = append(repos, Repo{ID: id, Name: filepath.Base(p), Path: p, Role: "unknown", Remote: originURL(p)})
 			return fs.SkipDir
 		})
 		if walkErr != nil {
@@ -108,81 +117,125 @@ func RootID(path string) (string, error) {
 	return hashes[0], nil
 }
 
-// Save writes entities/repos/<id>.json for every scanned repo. A repo
-// that is already tracked keeps its role; a repo that moved (same ID,
-// new path) gets its path updated. Records for repos that vanished are
-// left untouched. Save does not commit: the calling command commits
-// the data home.
-func Save(home string, rs []Repo) error {
-	for _, r := range rs {
-		path := filepath.Join(home, "entities", "repos", r.ID+".json")
-		if data, err := os.ReadFile(path); err == nil {
-			var existing Repo
-			if json.Unmarshal(data, &existing) == nil && existing.Role != "" {
-				r.Role = existing.Role
-			}
-		}
-		if r.Role == "" {
-			r.Role = "unknown"
-		}
-		if err := store.WriteJSON(path, r); err != nil {
-			return err
-		}
-	}
-	return nil
+// repoRow is the JSON shape of a repos row in audit Before/After
+// fields.
+type repoRow struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Role   string `json:"role"`
+	Remote string `json:"remote"`
+	Path   string `json:"path"`
 }
 
-// Load reads every entities/repos/<id>.json into a map keyed by repo
-// ID. A missing entities/repos directory is not an error.
-func Load(home string) (map[string]Repo, error) {
-	dir := filepath.Join(home, "entities", "repos")
-	entries, err := os.ReadDir(dir)
+func repoJSON(r Repo) string {
+	b, _ := json.Marshal(repoRow{ID: r.ID, Name: r.Name, Role: r.Role, Remote: r.Remote, Path: r.Path})
+	return string(b)
+}
+
+// Save upserts every scanned repo into the repos table in one write.
+// A repo that is already tracked keeps its name and its role (a role
+// is assigned with SetRole, not by a scan); a repo that moved (same
+// ID, new path) gets its path, remote and seen_at updated. Records
+// for repos that vanished are left untouched. Every changed row
+// carries an audit event in the same transaction (design §3).
+func Save(d *db.DB, actor string, rs []Repo) error {
+	if len(rs) == 0 {
+		return nil
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var events []db.Event
+		for _, r := range rs {
+			var name, role, path, remote string
+			err := tx.QueryRow(`SELECT name, role, path, remote FROM repos WHERE id=?`, r.ID).
+				Scan(&name, &role, &path, &remote)
+			switch {
+			case err == sql.ErrNoRows:
+				// First sight: the name is the base name of the path
+				// (or the one given), the role the scanned one or
+				// "unknown".
+				if r.Name == "" {
+					r.Name = filepath.Base(r.Path)
+				}
+				if r.Role == "" {
+					r.Role = "unknown"
+				}
+				if _, err := tx.Exec(
+					`INSERT INTO repos(id, name, role, remote, path, seen_at) VALUES (?, ?, ?, ?, ?, ?)`,
+					r.ID, r.Name, r.Role, r.Remote, r.Path, nowStr); err != nil {
+					return nil, err
+				}
+				events = append(events, db.Event{
+					Actor: actor, Op: "save", Table: "repos", RecordID: r.ID,
+					After: repoJSON(r),
+				})
+			case err != nil:
+				return nil, err
+			default:
+				// Tracked: keep the stored name and role, refresh the
+				// machine-local path, remote and seen_at.
+				if _, err := tx.Exec(
+					`UPDATE repos SET path=?, remote=?, seen_at=? WHERE id=?`,
+					r.Path, r.Remote, nowStr, r.ID); err != nil {
+					return nil, err
+				}
+				events = append(events, db.Event{
+					Actor: actor, Op: "save", Table: "repos", RecordID: r.ID,
+					Before: repoJSON(Repo{ID: r.ID, Name: name, Role: role, Remote: remote, Path: path}),
+					After:  repoJSON(Repo{ID: r.ID, Name: name, Role: role, Remote: r.Remote, Path: r.Path}),
+				})
+			}
+		}
+		return events, nil
+	})
+}
+
+// Load reads every tracked repo into a map keyed by repo ID.
+func Load(d *db.DB) (map[string]Repo, error) {
+	rows, err := d.SQL().Query(`SELECT id, name, role, remote, path FROM repos ORDER BY id`)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]Repo{}, nil
-		}
-		return nil, fmt.Errorf("memorai: read %s: %w", dir, err)
+		return nil, fmt.Errorf("memorai: load repos: %w", err)
 	}
+	defer rows.Close()
 	out := map[string]Repo{}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(e.Name(), ".json")
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("memorai: read %s: %w", e.Name(), err)
-		}
+	for rows.Next() {
 		var r Repo
-		if err := json.Unmarshal(data, &r); err != nil {
-			return nil, fmt.Errorf("memorai: parse %s: %w", e.Name(), err)
+		if err := rows.Scan(&r.ID, &r.Name, &r.Role, &r.Remote, &r.Path); err != nil {
+			return nil, err
 		}
-		out[id] = r
+		out[r.ID] = r
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // SetRole assigns a role to the tracked repo whose recorded path is
 // path. role must be one of host-config, image, service, site, docs,
 // tooling or unknown.
-func SetRole(home, path, role string) error {
+func SetRole(d *db.DB, actor, path, role string) error {
 	if !roles[role] {
 		return fmt.Errorf("memorai: invalid role %q", role)
 	}
-	rs, err := Load(home)
+	var r Repo
+	err := d.SQL().QueryRow(`SELECT id, name, role, remote, path FROM repos WHERE path=?`, path).
+		Scan(&r.ID, &r.Name, &r.Role, &r.Remote, &r.Path)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("memorai: no tracked repo at %s", path)
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("memorai: load repos: %w", err)
 	}
-	for _, r := range rs {
-		if r.Path == path {
-			r.Role = role
-			if err := store.WriteJSON(filepath.Join(home, "entities", "repos", r.ID+".json"), r); err != nil {
-				return err
-			}
-			return nil
+	before := repoJSON(r)
+	r.Role = role
+	after := repoJSON(r)
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(`UPDATE repos SET role=? WHERE id=?`, role, r.ID); err != nil {
+			return nil, err
 		}
-	}
-	return fmt.Errorf("memorai: no tracked repo at %s", path)
+		return []db.Event{{
+			Actor: actor, Op: "set-role", Table: "repos", RecordID: r.ID,
+			Before: before, After: after,
+		}}, nil
+	})
 }
 
 // originURL returns the origin remote of the repo at path, or "" when

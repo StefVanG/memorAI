@@ -8,8 +8,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/StefVanG/memorai/internal/store"
+	"github.com/StefVanG/memorai/internal/db"
 )
+
+// newDB opens a fresh database for the test and closes it on cleanup.
+func newDB(t *testing.T) *db.DB {
+	t.Helper()
+	d, err := db.Open(filepath.Join(t.TempDir(), "memorai.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
 
 // git runs a git command in dir with a fixed test author and signing
 // disabled, so the tests never depend on the machine's global git
@@ -94,11 +105,8 @@ func TestScanFindsReposAndSkipsSymlinks(t *testing.T) {
 }
 
 func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
+	d := newDB(t)
 	root := t.TempDir()
-	home := t.TempDir()
-	if err := store.Init(home); err != nil {
-		t.Fatalf("store.Init: %v", err)
-	}
 	p1 := filepath.Join(root, "app")
 	id := newRepo(t, p1, map[string]string{"main.go": "package main"})
 
@@ -106,10 +114,10 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	if len(rs) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(rs), len(errs), rs, errs)
 	}
-	if err := Save(home, rs); err != nil {
+	if err := Save(d, "cli", rs); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	if err := SetRole(home, p1, "image"); err != nil {
+	if err := SetRole(d, "cli", p1, "image"); err != nil {
 		t.Fatalf("SetRole: %v", err)
 	}
 
@@ -124,11 +132,11 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	if rs2[0].ID != id {
 		t.Fatalf("rescan ID = %s, want %s (same repo after move)", rs2[0].ID, id)
 	}
-	if err := Save(home, rs2); err != nil {
+	if err := Save(d, "cli", rs2); err != nil {
 		t.Fatalf("Save after move: %v", err)
 	}
 
-	loaded, err := Load(home)
+	loaded, err := Load(d)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -138,6 +146,40 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	}
 	if r.Role != "image" {
 		t.Errorf("Role = %q, want %q (previously assigned role must survive a rescan)", r.Role, "image")
+	}
+}
+
+// TestSaveKeepsNameAndRoleWhenRepoMoves: a repo that moves (same ID,
+// new path) keeps the name given at first sight and the role assigned
+// before: records follow the identity, not the location (design §4).
+func TestSaveKeepsNameAndRoleWhenRepoMoves(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	id := strings.Repeat("a", 40)
+	pA := filepath.Join(root, "alpha-service")
+	if err := Save(d, "cli", []Repo{{ID: id, Path: pA, Role: "docs"}}); err != nil {
+		t.Fatalf("Save at A: %v", err)
+	}
+	// A rescan after the move discovers the same ID under a new path
+	// and the default role.
+	pB := filepath.Join(root, "alpha-service-moved")
+	if err := Save(d, "cli", []Repo{{ID: id, Path: pB, Role: "unknown"}}); err != nil {
+		t.Fatalf("Save at B: %v", err)
+	}
+
+	loaded, err := Load(d)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	r := loaded[id]
+	if r.Path != pB {
+		t.Errorf("Path = %q, want %q (the moved location)", r.Path, pB)
+	}
+	if r.Role != "docs" {
+		t.Errorf("Role = %q, want %q (kept from first sight)", r.Role, "docs")
+	}
+	if r.Name != "alpha-service" {
+		t.Errorf("Name = %q, want %q (base name of the path at first sight)", r.Name, "alpha-service")
 	}
 }
 

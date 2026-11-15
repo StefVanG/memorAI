@@ -14,10 +14,22 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/cli"
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/propagate"
 	"github.com/StefVanG/memorai/internal/store"
 )
+
+// openDB opens the data home's database for test assertions.
+func openDB(t *testing.T, home string) *db.DB {
+	t.Helper()
+	d, err := db.Open(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		t.Fatalf("open memorai.db: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
 
 // setTestIdentity pins the git identity and disables commit signing
 // for the whole test, all through the environment, so the tests never
@@ -121,7 +133,7 @@ func TestApproveFactProposal(t *testing.T) {
 	var out, errOut bytes.Buffer
 
 	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8080"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
 	}
 	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
@@ -132,7 +144,13 @@ func TestApproveFactProposal(t *testing.T) {
 	// The queued proposal, as the MCP server writes it: the fact plus
 	// the fact's value at proposal time (8080, set above).
 	proposal := propagate.FactProposal{
-		Fact:      facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"},
+		Fact: facts.Fact{
+			Key:         "app.port",
+			Kind:        "service",
+			Value:       "9090",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+		},
 		BaseValue: "8080",
 	}
 	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
@@ -151,12 +169,13 @@ func TestApproveFactProposal(t *testing.T) {
 	if !strings.Contains(s, "approved: fact-app.port") {
 		t.Fatalf("approve output %q does not confirm the approval", s)
 	}
-	f, err := facts.Get(home, "app.port")
+	d := openDB(t, home)
+	f, err := facts.Get(d, "app.port")
 	if err != nil {
 		t.Fatalf("facts.Get: %v", err)
 	}
-	if f.Value != "9090" || f.Origin != "inferred" {
-		t.Fatalf("fact = value %q origin %q, want 9090 and inferred", f.Value, f.Origin)
+	if f.Value != "9090" || f.SourceClass != "S3" {
+		t.Fatalf("fact = value %q source class %q, want 9090 and S3", f.Value, f.SourceClass)
 	}
 	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
 	if err != nil {
@@ -187,7 +206,7 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 	var out, errOut bytes.Buffer
 
 	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8080"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
 	}
 	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
@@ -197,7 +216,13 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 
 	// The queued proposal, as the MCP server writes it.
 	proposal := propagate.FactProposal{
-		Fact:      facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred", Evidence: "guessed in session"},
+		Fact: facts.Fact{
+			Key:         "app.port",
+			Kind:        "service",
+			Value:       "9090",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+		},
 		BaseValue: "8080",
 	}
 	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
@@ -258,7 +283,7 @@ func TestCheckExitCode(t *testing.T) {
 
 	// The fact says 8081 while the file holds 8080: drift.
 	if rc := cli.Run([]string{"fact", "set", "app.port", "8081",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8081"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
 	}
 	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
@@ -276,7 +301,7 @@ func TestCheckExitCode(t *testing.T) {
 
 	// Align the fact with the file: no drift, quiet, exit 0.
 	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8080"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("fact set (align) exited %d: %s", rc, errOut.String())
 	}
 	out.Reset()
@@ -296,7 +321,7 @@ func TestCheckRedactsSecretDrift(t *testing.T) {
 	_, repoPath, now := mainEnv(t)
 	var out, errOut bytes.Buffer
 	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
-		"--kind", "service", "--origin", "stated"}, &out, &errOut, now); rc != 0 {
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8080"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
 	}
 	if rc := cli.Run([]string{"use", "add", "app.port", repoPath, "notes.txt",
@@ -331,8 +356,13 @@ func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
 	var out, errOut bytes.Buffer
 	secret := "-----BEGIN " + "RSA PRIVATE KEY-----"
 	proposal := propagate.FactProposal{
-		Fact: facts.Fact{ID: "app.port", Kind: "service", Value: "9090", Origin: "inferred",
-			Evidence: "saw " + secret + " in session"},
+		Fact: facts.Fact{
+			Key:         "app.port",
+			Kind:        "service",
+			Value:       "9090",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "saw " + secret + " in session"}},
+		},
 	}
 	if err := os.MkdirAll(filepath.Join(home, "pending-facts"), 0o755); err != nil {
 		t.Fatalf("mkdir pending-facts: %v", err)
@@ -423,7 +453,7 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 	for i := 0; i < 45; i++ {
 		id := fmt.Sprintf("f%02d", i)
 		p := propagate.FactProposal{
-			Fact:      facts.Fact{ID: id, Kind: "service", Value: "1", Origin: "inferred"},
+			Fact:      facts.Fact{Key: id, Kind: "service", Value: "1", SourceClass: "S3"},
 			BaseValue: "",
 		}
 		if err := store.WriteJSON(filepath.Join(home, "pending-facts", id+".json"), p); err != nil {
