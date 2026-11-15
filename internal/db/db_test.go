@@ -148,6 +148,65 @@ func TestWriteRollsBackOnError(t *testing.T) {
 	}
 }
 
+func TestConcurrentFirstOpenAllSucceed(t *testing.T) {
+	const rounds = 20
+	const ops = 4
+	for r := 0; r < rounds; r++ {
+		path := filepath.Join(t.TempDir(), "m.db")
+
+		// All goroutines call Open on the same fresh file at the same
+		// moment (a closed start channel releases them together).
+		start := make(chan struct{})
+		errs := make(chan error, ops)
+		var wg sync.WaitGroup
+		for i := 0; i < ops; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				d, err := Open(path)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := d.Close(); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d: concurrent Open: %v", r, err)
+		}
+
+		// Whatever the race did, the database must be fully migrated and
+		// in WAL mode.
+		d, err := Open(path)
+		if err != nil {
+			t.Fatalf("round %d: reopen: %v", r, err)
+		}
+		var version int
+		if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+			t.Fatalf("round %d: PRAGMA user_version: %v", r, err)
+		}
+		if version != len(migrations) {
+			t.Errorf("round %d: user_version = %d, want %d", r, version, len(migrations))
+		}
+		var mode string
+		if err := d.SQL().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+			t.Fatalf("round %d: PRAGMA journal_mode: %v", r, err)
+		}
+		if mode != "wal" {
+			t.Errorf("round %d: journal_mode = %q, want %q", r, mode, "wal")
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("round %d: Close: %v", r, err)
+		}
+	}
+}
+
 func TestConcurrentWritersAllSucceed(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "m.db")
