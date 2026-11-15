@@ -392,6 +392,103 @@ func TestDriftFromDB(t *testing.T) {
 	}
 }
 
+// setVerified simulates the phase-2 verifier: it sets the current row
+// of key to status='verified' through a plain database/sql connection
+// to the file, outside db.Write — phase 0 has no write path that sets
+// verified (only a check verifies), and the test must not invent one.
+func setVerified(t *testing.T, path, key string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	if _, err := raw.Exec(
+		`UPDATE facts SET status='verified' WHERE key=? AND status NOT IN ('superseded','retracted')`, key); err != nil {
+		t.Fatalf("set verified: %v", err)
+	}
+}
+
+// newPortEnv builds the stale-copy scenario shared by the two report
+// forms: a tracked repo app with notes.txt "the port is 8080", the
+// fact app.port = 9090 (S1 stated, stated-unverified) and its
+// registered copy.
+func newPortEnv(t *testing.T) (d *db.DB, path string) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "memorai.db")
+	var err error
+	d, err = db.Open(path)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	root := t.TempDir()
+	repoPath := filepath.Join(root, "app")
+	newRepo(t, repoPath, map[string]string{"notes.txt": "the port is 8080\n"})
+	id := newTrackedRepo(t, d, root, nil)
+	mustSet(t, d, Fact{Key: "app.port", Kind: "service", Value: "9090",
+		SourceClass: "S1", Evidence: statement("the user said the port is 9090")}, time.Now())
+	if err := AddUse(d, "cli", "app.port", Use{Repo: id, Path: "notes.txt",
+		Pattern: "port is (?P<v>[0-9]+)"}); err != nil {
+		t.Fatalf("AddUse: %v", err)
+	}
+	return d, path
+}
+
+// TestStaleCopiesUnverifiedReportsConflict (design §5): a value that
+// is not verified must not mark a copy stale — an unverified 9090
+// claim against a file holding 8080 is a possible conflict with both
+// sources, not a fix to apply.
+func TestStaleCopiesUnverifiedReportsConflict(t *testing.T) {
+	d, _ := newPortEnv(t)
+	f, err := Get(d, "app.port")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if f.Status != "stated-unverified" {
+		t.Fatalf("Status = %q, want stated-unverified (the test premise)", f.Status)
+	}
+	lines, errs := StaleCopies(d, f)
+	if len(errs) != 0 {
+		t.Fatalf("StaleCopies returned errors: %v", errs)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("StaleCopies returned %d lines, want 1: %v", len(lines), lines)
+	}
+	want := "conflict: app:notes.txt:1: the file has 8080, memorAI has 9090 " +
+		"(unverified; evidence: the user said the port is 9090)"
+	if lines[0] != want {
+		t.Fatalf("line = %q, want %q", lines[0], want)
+	}
+	if strings.Contains(lines[0], "stale:") {
+		t.Fatalf("unverified fact reported as stale: %q", lines[0])
+	}
+}
+
+// TestStaleCopiesVerifiedMarksStale (design §5): only a verified value
+// can mark another copy stale — the exact-fix line, old -> new.
+func TestStaleCopiesVerifiedMarksStale(t *testing.T) {
+	d, path := newPortEnv(t)
+	setVerified(t, path, "app.port")
+	f, err := Get(d, "app.port")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if f.Status != "verified" {
+		t.Fatalf("Status = %q, want verified (the test premise)", f.Status)
+	}
+	lines, errs := StaleCopies(d, f)
+	if len(errs) != 0 {
+		t.Fatalf("StaleCopies returned errors: %v", errs)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("StaleCopies returned %d lines, want 1: %v", len(lines), lines)
+	}
+	if lines[0] != "stale: app:notes.txt:1: 8080 -> 9090" {
+		t.Fatalf("line = %q, want \"stale: app:notes.txt:1: 8080 -> 9090\"", lines[0])
+	}
+}
+
 // TestPatternLostIsReported: a use whose pattern matches nothing is
 // reported (the surrounding text changed), never dropped silently.
 func TestPatternLostIsReported(t *testing.T) {
@@ -442,6 +539,39 @@ func TestAddUseRefusesEscapingPath(t *testing.T) {
 	}
 	if n := tableCount(t, d, "facts"); n != 1 {
 		t.Errorf("facts table has %d rows, want 1 (the fact is untouched)", n)
+	}
+}
+
+// TestAddUseRefusesSecretFields: a registered copy's repo, path and
+// pattern are persisted strings too — a secret in any of them would
+// reach the copies table and the audit, so AddUse refuses it before
+// the write (design §8). The error names the field only.
+func TestAddUseRefusesSecretFields(t *testing.T) {
+	d := newDB(t)
+	mustSet(t, d, Fact{Key: "app.version", Kind: "version", Value: "1.0",
+		SourceClass: "S1", Evidence: statement("test")}, time.Now())
+	secret := "sk-" + strings.Repeat("a", 24)
+	cases := []struct {
+		name string
+		u    Use
+		want string
+	}{
+		{"repo", Use{Repo: secret, Path: "README.md", Pattern: "(?P<v>[^`]+)"},
+			"memorai: where-used repo matches a secret pattern; not stored"},
+		{"path", Use{Repo: "abc123", Path: secret, Pattern: "(?P<v>[^`]+)"},
+			"memorai: where-used path matches a secret pattern; not stored"},
+		{"pattern", Use{Repo: "abc123", Path: "README.md", Pattern: "(?P<v>" + secret + ")"},
+			"memorai: where-used pattern matches a secret pattern; not stored"},
+	}
+	for _, tc := range cases {
+		if err := AddUse(d, "cli", "app.version", tc.u); err == nil {
+			t.Errorf("AddUse accepted a %s field matching a secret pattern, want an error", tc.name)
+		} else if err.Error() != tc.want {
+			t.Errorf("error for %s = %q, want %q", tc.name, err, tc.want)
+		}
+	}
+	if n := tableCount(t, d, "copies"); n != 0 {
+		t.Errorf("copies table has %d rows, want 0 (refused uses are not stored)", n)
 	}
 }
 
@@ -546,6 +676,58 @@ func TestSetRefusesSecretFields(t *testing.T) {
 	}
 	if n := tableCount(t, d, "facts"); n != 0 {
 		t.Errorf("facts table has %d rows, want 0 (rejected Sets store nothing)", n)
+	}
+}
+
+// TestValidateRefusesSecretLocatorFields: the secret gate covers
+// every persisted string, not just the value — the fact's scope and
+// every evidence locator (repo id, path, adapter, session
+// fingerprint, fingerprint) is stored and reaches the audit and
+// agent-facing output, so a secret in any of them is refused the same
+// way (design §8). The error names the field only, never the value.
+func TestValidateRefusesSecretLocatorFields(t *testing.T) {
+	d := newDB(t)
+	secret := "sk-" + strings.Repeat("a", 24)
+	base := Fact{Key: "app.port", Kind: "service", Value: "8080",
+		SourceClass: "S1", Evidence: statement("test")}
+	cases := []struct {
+		name   string
+		mutate func(*Fact)
+	}{
+		{"scope", func(f *Fact) { f.Scope = secret }},
+		{"evidence repo_id", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "repo_file", RepoID: secret, Summary: "test"}}
+		}},
+		{"evidence rel_path", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "repo_file", RelPath: secret, Summary: "test"}}
+		}},
+		{"evidence adapter", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "session", Adapter: secret, Summary: "test"}}
+		}},
+		{"evidence session_fp", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "session", SessionFP: secret, Summary: "test"}}
+		}},
+		{"evidence fingerprint", func(f *Fact) {
+			f.Evidence = []Evidence{{Kind: "repo_file", Fingerprint: secret, Summary: "test"}}
+		}},
+	}
+	for _, tc := range cases {
+		f := base
+		tc.mutate(&f)
+		if err := Validate(f); err == nil {
+			t.Errorf("Validate accepted a %s field matching a secret pattern, want an error", tc.name)
+		} else {
+			want := "memorai: " + tc.name + " matches a secret pattern; not stored"
+			if err.Error() != want {
+				t.Errorf("error for %s = %q, want %q", tc.name, err, want)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error for %s carries the secret text: %q", tc.name, err)
+			}
+		}
+	}
+	if n := tableCount(t, d, "facts"); n != 0 {
+		t.Errorf("facts table has %d rows, want 0 (refused facts are not stored)", n)
 	}
 }
 

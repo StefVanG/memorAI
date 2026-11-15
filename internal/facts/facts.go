@@ -303,12 +303,16 @@ func rowJSON(f Fact) string {
 }
 
 // Validate checks f the way Set checks it before the write: the key
-// shape, the source class, secrets in the value, the kind and every
-// evidence summary and quote (the error names the field only, never
-// the value), the evidence kinds, and at least one evidence with a
-// non-empty summary: the record must answer from the store alone
-// (design §2). Exported so review can run the same checks on a
-// proposed fact before it becomes a review item.
+// shape, the source class, secrets in every persisted string — the
+// value, the kind, the scope and each evidence summary, quote and
+// locator (the error names the field only, never the value), the
+// evidence kinds, and at least one evidence with a non-empty summary:
+// the record must answer from the store alone (design §2). The secret
+// gate covers every persisted string: a fact row is agent-facing
+// storage, and a hand-crafted field could carry a credential past the
+// Set boundary into the audit and the agent-facing output (design §8).
+// Exported so review can run the same checks on a proposed fact
+// before it becomes a review item.
 func Validate(f Fact) error {
 	if err := validateID(f.Key); err != nil {
 		return err
@@ -317,20 +321,39 @@ func Validate(f Fact) error {
 		return fmt.Errorf("memorai: invalid source class %q for fact %s", f.SourceClass, f.Key)
 	}
 	// Every string field that will be stored is checked, not only
-	// the value: a fact row is agent-facing storage, and a
-	// hand-crafted kind or evidence text could carry a credential
-	// past the Set boundary. The checks run in a fixed order so the
-	// reported field is deterministic.
+	// the value. The checks run in a fixed order so the reported
+	// field is deterministic.
 	if secrets.Contains(f.Value) {
 		return fmt.Errorf("memorai: value matches a secret pattern; not stored")
 	}
 	if secrets.Contains(f.Kind) {
 		return fmt.Errorf("memorai: kind matches a secret pattern; not stored")
 	}
+	if secrets.Contains(f.Scope) {
+		return fmt.Errorf("memorai: scope matches a secret pattern; not stored")
+	}
 	summarised := false
 	for i := range f.Evidence {
 		if !evidenceKinds[f.Evidence[i].Kind] {
 			return fmt.Errorf("memorai: invalid evidence kind %q", f.Evidence[i].Kind)
+		}
+		// The evidence locator is stored too: a secret in any of
+		// these fields would reach the audit and agent-facing
+		// output, so each one is gated like the value.
+		if secrets.Contains(f.Evidence[i].RepoID) {
+			return fmt.Errorf("memorai: evidence repo_id matches a secret pattern; not stored")
+		}
+		if secrets.Contains(f.Evidence[i].RelPath) {
+			return fmt.Errorf("memorai: evidence rel_path matches a secret pattern; not stored")
+		}
+		if secrets.Contains(f.Evidence[i].Adapter) {
+			return fmt.Errorf("memorai: evidence adapter matches a secret pattern; not stored")
+		}
+		if secrets.Contains(f.Evidence[i].SessionFP) {
+			return fmt.Errorf("memorai: evidence session_fp matches a secret pattern; not stored")
+		}
+		if secrets.Contains(f.Evidence[i].Fingerprint) {
+			return fmt.Errorf("memorai: evidence fingerprint matches a secret pattern; not stored")
 		}
 		if secrets.Contains(f.Evidence[i].Summary) {
 			return fmt.Errorf("memorai: summary matches a secret pattern; not stored")
@@ -488,11 +511,24 @@ func agentsAccount(b bool) int {
 
 // AddUse registers u as a place where the fact key's value is
 // written. The path must be a relative path inside the repo and the
-// pattern must compile with exactly one named group, "v". Adding a
-// use that is already present is a no-op.
+// pattern must compile with exactly one named group, "v". A use whose
+// repo, path or pattern matches a secret pattern is refused: those
+// strings are persisted (design §8). Adding a use that is already
+// present is a no-op.
 func AddUse(d *db.DB, actor, key string, u Use) error {
 	if err := validateID(key); err != nil {
 		return err
+	}
+	// The secret gate runs before the write, on every persisted
+	// field of the use.
+	if secrets.Contains(u.Repo) {
+		return fmt.Errorf("memorai: where-used repo matches a secret pattern; not stored")
+	}
+	if secrets.Contains(u.Path) {
+		return fmt.Errorf("memorai: where-used path matches a secret pattern; not stored")
+	}
+	if secrets.Contains(u.Pattern) {
+		return fmt.Errorf("memorai: where-used pattern matches a secret pattern; not stored")
 	}
 	if err := validateUsePath(u.Path); err != nil {
 		return err
@@ -668,11 +704,17 @@ func Drift(d *db.DB) ([]Copy, []error) {
 }
 
 // StaleCopies reports every copy of f whose value on disk differs from
-// f.Value: one line per copy,
-// "stale: <repo-name>:<rel-path>:<line>: <old> -> <new>", the repo
-// name being the tracked repo's logical name (the repo ID when the
-// name is unknown) and the path the repo-relative file. old and new
-// go through secrets.Redact: the report is agent-facing.
+// f.Value, one line per copy. Which line depends on the fact's status
+// (design §5: only a verified value can mark another copy stale):
+// a verified f gets the exact-fix line
+// "stale: <repo-name>:<rel-path>:<line>: <old> -> <new>"; an
+// unverified f reports a possible conflict with both sources instead,
+// "conflict: <repo-name>:<rel-path>:<line>: the file has <old>,
+// memorAI has <new> (unverified; evidence: <first evidence summary>)".
+// The repo name is the tracked repo's logical name (the repo ID when
+// the name is unknown), the path the repo-relative file, and every
+// value and the summary go through secrets.Redact: the report is
+// agent-facing.
 // Errors (lost patterns, untracked repos) are returned alongside the
 // lines, never hidden.
 func StaleCopies(d *db.DB, f Fact) ([]string, []error) {
@@ -689,6 +731,20 @@ func StaleCopies(d *db.DB, f Fact) ([]string, []error) {
 		name := c.Use.Repo
 		if re, ok := rs[c.Use.Repo]; ok && re.Name != "" {
 			name = re.Name
+		}
+		if f.Status != "verified" {
+			// An unverified value must not mark the copy stale:
+			// it is a possible conflict with the file, and the
+			// evidence summary is the source the claim came from.
+			summary := ""
+			if len(f.Evidence) > 0 {
+				summary = f.Evidence[0].Summary
+			}
+			lines = append(lines, fmt.Sprintf(
+				"conflict: %s:%s:%d: the file has %s, memorAI has %s (unverified; evidence: %s)",
+				name, c.Use.Path, c.Line,
+				secrets.Redact(c.Value), secrets.Redact(f.Value), secrets.Redact(summary)))
+			continue
 		}
 		lines = append(lines, fmt.Sprintf("stale: %s:%s:%d: %s -> %s",
 			name, c.Use.Path, c.Line, secrets.Redact(c.Value), secrets.Redact(f.Value)))

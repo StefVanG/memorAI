@@ -25,12 +25,14 @@ const maxSessionStartLines = 40
 func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 	d, err := openDB(store.Home())
 	if err != nil {
-		fmt.Fprintf(stdout, "memorai: %v\n", err)
+		// The error text appears once: the home error already
+		// carries the "memorai: " prefix.
+		fmt.Fprintf(stdout, "memorai: %s\n", unprefixed(err))
 		return 0
 	}
 	defer d.Close()
 	if err := SessionStart(d, store.Home(), stdout, now); err != nil {
-		fmt.Fprintf(stdout, "memorai: %v\n", err)
+		fmt.Fprintf(stdout, "memorai: %s\n", unprefixed(err))
 	}
 	return 0
 }

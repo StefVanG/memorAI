@@ -109,9 +109,19 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 // fail prints the error to stderr and returns the failure exit code.
+// The error text appears exactly once: errors from the store packages
+// already carry the "memorai: " prefix, so it is stripped before the
+// CLI adds its own.
 func fail(err error, stderr io.Writer) int {
-	fmt.Fprintf(stderr, "memorai: %v\n", err)
+	fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(err))
 	return 1
+}
+
+// unprefixed returns err's text without a leading "memorai: ", for
+// the sites that print errors under their own "memorai: " prefix:
+// the text must appear exactly once, never doubled.
+func unprefixed(err error) string {
+	return strings.TrimPrefix(err.Error(), "memorai: ")
 }
 
 // usageErr prints the formatted msg to stderr and returns the usage
@@ -129,10 +139,15 @@ func removedCommand(cmd string, stderr io.Writer) int {
 	return 1
 }
 
-// openDB opens the data home's database. The home must exist (init
-// creates it); a handle is one per command, closed when the command
-// returns.
+// openDB opens the data home's database. The home must be initialized
+// (config.json present): only init creates the home and runs its
+// checks, so every other command refuses an uninitialized home instead
+// of creating memorai.db in it (which would bypass those checks). A
+// handle is one per command, closed when the command returns.
 func openDB(home string) (*db.DB, error) {
+	if err := store.RequireInitialized(home); err != nil {
+		return nil, err
+	}
 	return db.Open(filepath.Join(home, "memorai.db"))
 }
 
@@ -151,7 +166,7 @@ func reviewItemID(id string) (int64, error) {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `memorai keeps versioned values and reports where they drifted. It
 never writes in your repos: a changed value is stored in the data
-home and its stale copies are reported.
+home and its stale copies or possible conflicts are reported.
 
 Usage:
   memorai init
@@ -224,7 +239,7 @@ func runReposScan(rest []string, stdout, stderr io.Writer) int {
 	for _, e := range errs {
 		// A scan error names a repo that could not be tracked; the
 		// rest of the scan is still saved.
-		fmt.Fprintf(stderr, "memorai: %v\n", e)
+		fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(e))
 	}
 	if err := repos.Save(d, "cli", rs); err != nil {
 		return fail(err, stderr)
@@ -274,10 +289,15 @@ func runFact(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 }
 
-// runFactSet stores the value and reports the fact's stale copies:
-// one "stale: <repo>:<path>:<line>: <old> -> <new>" line per copy
-// whose value differs, and exits 0. It never writes a target repo:
-// memorAI reports drift, the owner decides what to do with it.
+// runFactSet stores the value and reports the copies that drifted
+// from the new value, one line per copy whose value differs, and
+// exits 0. Which form depends on the stored status (design §5: only a
+// verified value can mark a copy stale): a verified value gets
+// "stale: <repo>:<path>:<line>: <old> -> <new>"; an unverified one
+// gets the possible-conflict form
+// "conflict: <repo>:<path>:<line>: the file has <old>, memorAI has
+// <new>". It never writes a target repo: memorAI reports drift, the
+// owner decides what to do with it.
 func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("fact set", stderr)
 	var kind, origin, evidence string
@@ -329,7 +349,7 @@ func runFactSet(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 	lines, errs := facts.StaleCopies(d, cur)
 	for _, e := range errs {
-		fmt.Fprintf(stderr, "memorai: %v\n", e)
+		fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(e))
 	}
 	for _, l := range lines {
 		fmt.Fprintln(stdout, l)

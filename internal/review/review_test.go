@@ -7,7 +7,10 @@ package review
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -204,6 +207,60 @@ func TestApproveRefusesWhenFactMoved(t *testing.T) {
 	}
 	if f.Value != "8081" {
 		t.Fatalf("fact value = %q, want the unchanged 8081", f.Value)
+	}
+}
+
+// TestApproveRevalidatesStoredProposal: the proposal column is
+// editable by hand outside Propose's checks (the store is a file on
+// disk), so Approve must re-run facts.Validate on the stored proposal
+// before setting the fact: a secret planted in it must not become a
+// stored fact (design §8). The refusal changes nothing — no fact,
+// item still open.
+func TestApproveRevalidatesStoredProposal(t *testing.T) {
+	path := t.TempDir() + "/memorai.db"
+	d, err := db.Open(path)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	now := time.Now()
+	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+
+	// A hand edit puts a secret value into the stored proposal: a
+	// plain database/sql connection to the file, simulating an edit
+	// made outside review.Propose's secret checks.
+	secret := "sk-" + strings.Repeat("a", 24)
+	proposal, err := json.Marshal(proposedFact("app.port", secret, "guessed in session"))
+	if err != nil {
+		t.Fatalf("marshal proposal: %v", err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	if _, err := raw.Exec(`UPDATE review_items SET proposal=? WHERE id=?`, string(proposal), it.ID); err != nil {
+		t.Fatalf("hand-edit proposal: %v", err)
+	}
+
+	err = Approve(d, "user", "checked notes.txt", it.ID, now)
+	if err == nil {
+		t.Fatal("Approve accepted a stored proposal carrying a secret, want the secret refusal")
+	}
+	if !strings.Contains(err.Error(), "value matches a secret pattern") {
+		t.Fatalf("error %q does not name the field", err)
+	}
+	// The fact is unchanged...
+	if _, gerr := facts.Get(d, "app.port"); !facts.IsNoFact(gerr) {
+		t.Fatalf("the fact was set by a refused approval (err %v)", gerr)
+	}
+	// ...and the item is still open for the human's decision.
+	got, gerr := Get(d, it.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open (a refused approval changes nothing)", got.State)
 	}
 }
 

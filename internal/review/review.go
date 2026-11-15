@@ -204,8 +204,11 @@ func openItem(tx *sql.Tx, id int64) (Item, error) {
 // current fact through the write transaction, refuses when the
 // decider is the proposer (an agent can never approve its own
 // change) or when the fact has moved on since the proposal (the
-// human must approve the value they were shown), then sets the fact
-// — S3 source class kept, status stated-unverified — and marks the
+// human must approve the value they were shown), then re-runs
+// facts.Validate on the stored proposal — the proposal column can be
+// edited by hand outside Propose's checks, and a secret planted in it
+// must not become a stored fact (design §8) — and only then sets the
+// fact (S3 source class kept, status stated-unverified) and marks the
 // item approved with the decider, the decision time and the checked
 // note. The fact's audit events and the item update event commit
 // together, with the same timestamp.
@@ -229,6 +232,12 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 		}
 		if cur.Key != "" && cur.Value != it.BaseValue {
 			return nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+		}
+		// The stored proposal is validated again, not trusted from
+		// Propose time: the column is editable by hand, and a
+		// refusal here must commit nothing.
+		if err := facts.Validate(it.Proposal); err != nil {
+			return nil, err
 		}
 		before := jsonOf(it)
 		_, factEvents, err := facts.SetTx(tx, decidedBy, it.Proposal, now)

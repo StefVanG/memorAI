@@ -171,11 +171,14 @@ func TestNothingWritesInRepos(t *testing.T) {
 	if got := gitRO(t, repoPath, "status", "--porcelain"); got != statusBefore {
 		t.Fatalf("git status changed:\nbefore:\n%s\nafter:\n%s", statusBefore, got)
 	}
-	if !strings.Contains(factSet, "stale: ") {
-		t.Fatalf("fact set printed no stale report: %q", factSet)
+	// The new value is stated-unverified (phase 0 cannot verify), so
+	// the drifted copy is a possible conflict with both sources, not
+	// a stale fix (design §5).
+	if !strings.Contains(factSet, "conflict: ") {
+		t.Fatalf("fact set printed no conflict report: %q", factSet)
 	}
-	if !strings.Contains(factSet, "8080 -> 9090") {
-		t.Fatalf("fact set stale report lacks the old -> new values: %q", factSet)
+	if !strings.Contains(factSet, "the file has 8080, memorAI has 9090") {
+		t.Fatalf("fact set conflict report lacks both sources and values: %q", factSet)
 	}
 }
 

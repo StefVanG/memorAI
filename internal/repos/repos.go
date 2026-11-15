@@ -210,24 +210,28 @@ func Load(d *db.DB) (map[string]Repo, error) {
 
 // SetRole assigns a role to the tracked repo whose recorded path is
 // path. role must be one of host-config, image, service, site, docs,
-// tooling or unknown.
+// tooling or unknown. The old row is read inside the write
+// transaction (BEGIN IMMEDIATE), so the audit Before is the row as it
+// stood when the change committed: concurrent SetRole calls serialize
+// on the write lock, and one that read the row before the write would
+// record a Before another writer had already replaced (design §3).
 func SetRole(d *db.DB, actor, path, role string) error {
 	if !roles[role] {
 		return fmt.Errorf("memorai: invalid role %q", role)
 	}
-	var r Repo
-	err := d.SQL().QueryRow(`SELECT id, name, role, remote, path FROM repos WHERE path=?`, path).
-		Scan(&r.ID, &r.Name, &r.Role, &r.Remote, &r.Path)
-	if err == sql.ErrNoRows {
-		return fmt.Errorf("memorai: no tracked repo at %s", path)
-	}
-	if err != nil {
-		return fmt.Errorf("memorai: load repos: %w", err)
-	}
-	before := repoJSON(r)
-	r.Role = role
-	after := repoJSON(r)
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var r Repo
+		err := tx.QueryRow(`SELECT id, name, role, remote, path FROM repos WHERE path=?`, path).
+			Scan(&r.ID, &r.Name, &r.Role, &r.Remote, &r.Path)
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("memorai: no tracked repo at %s", path)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("memorai: load repos: %w", err)
+		}
+		before := repoJSON(r)
+		r.Role = role
+		after := repoJSON(r)
 		if _, err := tx.Exec(`UPDATE repos SET role=? WHERE id=?`, role, r.ID); err != nil {
 			return nil, err
 		}
@@ -251,21 +255,29 @@ func originURL(path string) string {
 }
 
 // cleanRemote strips credentials from a remote URL. A URL with a
-// scheme is parsed with net/url and loses its userinfo; one that fails
-// to parse is untrusted and fails closed to "". A URL without a
-// scheme (scp-style like git@host:org/repo.git, or a local path) is
-// returned unchanged unless it matches a secrets pattern.
+// scheme is parsed with net/url and loses its userinfo, query,
+// force-query and fragment — a ?token=... in a remote URL is a
+// credential, not configuration — and the result is refused ("") if
+// it still matches a secrets pattern, because the rest cannot be
+// proven credential-free. A URL that fails to parse is untrusted and
+// fails closed to "". A URL without a scheme (scp-style like
+// git@host:org/repo.git, or a local path) is returned unchanged
+// unless it matches a secrets pattern.
 func cleanRemote(raw string) string {
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil {
 			return ""
 		}
-		if u.User == nil {
-			return raw
-		}
 		u.User = nil
-		return u.String()
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		cleaned := u.String()
+		if secrets.Contains(cleaned) {
+			return ""
+		}
+		return cleaned
 	}
 	if secrets.Contains(raw) {
 		return ""

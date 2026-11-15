@@ -55,9 +55,14 @@ func textResult(text string) *mcp.CallToolResult {
 // Serve runs the server for the data home home on stdin/stdout. The
 // CLI's mcp command reaches it through cli.RunMCP: this package calls
 // cli.SessionStart, so cli cannot import this package directly (the
-// import would cycle). The data home's database is opened once here,
-// for the life of the process.
+// import would cycle). The home must be initialized like every other
+// command: the server refuses to create memorai.db in a folder that
+// never ran init. The data home's database is opened once here, for
+// the life of the process.
 func Serve(home string) error {
+	if err := store.RequireInitialized(home); err != nil {
+		return err
+	}
 	d, err := db.Open(filepath.Join(home, "memorai.db"))
 	if err != nil {
 		return err
@@ -86,7 +91,7 @@ func New(d *db.DB, home string) *mcp.Server {
 	}, factSearchHandler(d))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_propose",
-		Description: "Propose a fact value. Origin stated stores the fact now and reports its stale copies; origin inferred queues it for the user's approval. memorAI reports stale copies and never edits repos.",
+		Description: "Propose a fact value. Origin stated stores the fact now and reports its stale copies or possible conflicts; origin inferred queues it for the user's approval. memorAI reports stale copies or possible conflicts and never edits repos.",
 	}, factProposeHandler(d))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_find",
@@ -221,13 +226,15 @@ type factProposeIn struct {
 }
 
 // factProposeHandler is the only tool that can change a fact. Origin
-// stated stores the fact now and reports its stale copies; origin
-// inferred never stores the fact: it becomes an open review item the
-// user decides through the CLI (memorai approve fact-<n>). Neither
-// origin writes a target repo: memorAI reports stale copies, it never
-// edits them. Values matching a secret pattern are refused for both
-// origins, and every proposal needs an evidence summary: the fact
-// must be able to answer from the store alone (design §2).
+// stated stores the fact now and reports its stale copies or, while
+// the value is unverified, the possible conflicts with them (design
+// §5); origin inferred never stores the fact: it becomes an open
+// review item the user decides through the CLI (memorai approve
+// fact-<n>). Neither origin writes a target repo: memorAI reports
+// stale copies or possible conflicts, it never edits them. Values
+// matching a secret pattern are refused for both origins, and every
+// proposal needs an evidence summary: the fact must be able to answer
+// from the store alone (design §2).
 func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in factProposeIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" || in.Value == "" || in.Kind == "" || in.Origin == "" {

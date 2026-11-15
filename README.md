@@ -16,8 +16,10 @@ data home and every write into repos are gone. Later phases add
 
 - **Read-only over the world.** memorAI never writes, commits or
   pushes anything outside its data home — not a repo, not an agent
-  config file. A changed fact is stored, and its stale copies are
-  *reported* with the exact location; you or your agent fix them.
+  config file. A changed fact is stored, and its stale copies or
+  possible conflicts are *reported* with the exact location; only a
+  verified value marks a copy stale, an unverified one lists the
+  conflict with both sources. You or your agent fix them.
 - **Supersede, never delete.** A changed fact is a new row; the old
   row is kept as `superseded`. Every change and its audit event commit
   in one transaction.
@@ -103,9 +105,11 @@ memorai guard <repo>
 ```
 
 - `fact set` stores the value (superseding any previous one) and
-  reports the copies that drifted from it, one line each. `--origin`
-  is `stated` (you said it), `file` (read from a file) or `inferred`
-  (a guess).
+  reports the copies that drifted from it, one line each: a stale
+  line (`stale: <repo>:<path>:<line>: <old> -> <new>`) for a verified
+  value, a possible-conflict line (`conflict: ...`) while the value
+  is unverified. `--origin` is `stated` (you said it), `file` (read
+  from a file) or `inferred` (a guess).
 - `fact history` prints the fact's whole chain, newest first.
 - `check` prints every drifted copy and every lost pattern; exit 1
   while anything needs attention.
@@ -115,10 +119,10 @@ memorai guard <repo>
 ## The approval model
 
 Agents work through the MCP server. A `stated` proposal stores the
-fact and reports its stale copies; an `inferred` proposal is only
-queued for you (`memorai pending`, then `approve` / `reject`). The MCP
-server has no approve, reject or edited tool, so an agent cannot
-approve its own work through it.
+fact and reports its stale copies or possible conflicts; an
+`inferred` proposal is only queued for you (`memorai pending`, then
+`approve` / `reject`). The MCP server has no approve, reject or
+edited tool, so an agent cannot approve its own work through it.
 
 The no-self-approval guarantee is a property of the MCP server, not of
 the machine: any process with a shell can run `memorai approve`, and
@@ -156,9 +160,12 @@ store has no history to migrate (docs/design.md §10).
 
 Values matching a secret pattern (PEM keys, cloud and platform
 tokens, URL credentials, `key = value` assignments) are refused at
-the boundary: in a fact's value, kind or evidence, and in an agent's
-proposed fact. None of it can be stored or proposed through the CLI
-or the MCP server.
+the boundary: in a fact's value, kind, scope and evidence (summary,
+quote and locator), in a registered copy's repo, path and pattern,
+and in an agent's proposed fact. Repo remotes are stripped of their
+userinfo, query and fragment before they are stored, and a remote
+that still matches a secret pattern is refused. None of it can be
+stored or proposed through the CLI or the MCP server.
 
 Every agent-facing and CLI surface hides matching text as
 `[hidden]` — drift output, pending and fact proposals, `fact get` and

@@ -1,11 +1,13 @@
 package repos
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/StefVanG/memorai/internal/db"
@@ -230,6 +232,138 @@ func TestCleanRemoteFailsClosed(t *testing.T) {
 	// A token embedded in a scheme-less remote fails closed.
 	if got := cleanRemote("ghp_" + strings.Repeat("a", 36) + "@github.com:org/repo.git"); got != "" {
 		t.Errorf("cleanRemote = %q, want \"\" for a remote containing a token", got)
+	}
+}
+
+// TestScanDropsRemoteQueryAndFragment: a remote URL with a scheme
+// loses its query, force-query and fragment as well as its userinfo —
+// a ?token=... in an origin URL is a credential, and a secret that
+// survives the cleanup (in the host or path) fails the remote to "".
+func TestScanDropsRemoteQueryAndFragment(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "a")
+	newRepo(t, p, map[string]string{"a.txt": "a"})
+	// Built at runtime so the source line itself matches no rule.
+	token := "abcdef" + "123456"
+	git(t, p, "remote", "add", "origin", "https://host/org/repo.git?token="+token)
+
+	repos, errs := Scan([]string{root})
+	if len(repos) != 1 || len(errs) != 0 {
+		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(repos), len(errs), repos, errs)
+	}
+	if repos[0].Remote != "https://host/org/repo.git" {
+		t.Errorf("Remote = %q, want %q (a remote's query is credential material and never reaches the data home)",
+			repos[0].Remote, "https://host/org/repo.git")
+	}
+	if strings.Contains(repos[0].Remote, token) {
+		t.Errorf("Remote = %q carries the token", repos[0].Remote)
+	}
+	// A secret that survives the query/fragment/userinfo cleanup
+	// (it sits in the path) cannot be proven credential-free: "".
+	if got := cleanRemote("https://host/token=" + token + "/repo.git"); got != "" {
+		t.Errorf("cleanRemote = %q, want \"\" for a remote that still matches a secret pattern", got)
+	}
+	// A fragment-only URL keeps nothing of its fragment.
+	if got := cleanRemote("https://host/org/repo.git#ref=spec"); got != "https://host/org/repo.git" {
+		t.Errorf("cleanRemote = %q, want the URL without its fragment", got)
+	}
+}
+
+// TestSetRoleConcurrentAuditChains: N goroutines (two *db.DB on one
+// file, like two memorai processes) each SetRole the same repo to a
+// distinct role. The audit Before of each set-role event must be the
+// row as it stood when that change committed — with the old row read
+// inside the write transaction, the events chain: every Before role
+// equals the previous event's After role, and the final role is the
+// last event's After role. A read outside the transaction let two
+// writers read the same old role, so the second event recorded a
+// Before that was never current.
+func TestSetRoleConcurrentAuditChains(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memorai.db")
+	var ds [2]*db.DB
+	for i := range ds {
+		d, err := db.Open(path)
+		if err != nil {
+			t.Fatalf("db.Open %d: %v", i, err)
+		}
+		ds[i] = d
+	}
+	for _, d := range ds {
+		t.Cleanup(func() { d.Close() })
+	}
+
+	id := strings.Repeat("b", 40)
+	if err := Save(ds[0], "cli", []Repo{{ID: id, Name: "app", Path: "/srv/app", Role: "unknown"}}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	roles := []string{"docs", "service", "image", "site", "tooling", "host-config"}
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = SetRole(ds[i%2], "cli", "/srv/app", roles[i%len(roles)])
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent SetRole %d failed (want all serialized, none failing): %v", i, err)
+		}
+	}
+
+	rows, err := ds[0].SQL().Query(
+		`SELECT before, after FROM audit WHERE tbl='repos' AND op='set-role' AND record_id=? ORDER BY id`, id)
+	if err != nil {
+		t.Fatalf("query audit: %v", err)
+	}
+	defer rows.Close()
+	type roleJSON struct {
+		Role string `json:"role"`
+	}
+	var prevAfter string
+	sawFirst := false
+	events := 0
+	for rows.Next() {
+		var before, after string
+		if err := rows.Scan(&before, &after); err != nil {
+			t.Fatalf("scan audit: %v", err)
+		}
+		var b, a roleJSON
+		if err := json.Unmarshal([]byte(before), &b); err != nil {
+			t.Fatalf("unmarshal before %q: %v", before, err)
+		}
+		if err := json.Unmarshal([]byte(after), &a); err != nil {
+			t.Fatalf("unmarshal after %q: %v", after, err)
+		}
+		if !sawFirst {
+			// The first set-role starts from the saved role.
+			if b.Role != "unknown" {
+				t.Errorf("first event Before role = %q, want \"unknown\" (the saved role)", b.Role)
+			}
+			sawFirst = true
+		} else if b.Role != prevAfter {
+			t.Errorf("event %d Before role = %q, want %q (the previous event's After role)", events, b.Role, prevAfter)
+		}
+		prevAfter = a.Role
+		events++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("audit rows: %v", err)
+	}
+	if events != n {
+		t.Fatalf("audit has %d set-role events, want %d (every concurrent SetRole commits one)", events, n)
+	}
+	// The stored role is what the last event recorded as After.
+	loaded, err := Load(ds[0])
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if r := loaded[id]; r.Role != prevAfter {
+		t.Errorf("stored role = %q, want %q (the last committed change)", r.Role, prevAfter)
 	}
 }
 

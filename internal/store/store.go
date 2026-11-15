@@ -61,6 +61,19 @@ func Home() string {
 	return filepath.Join(home, ".memorai")
 }
 
+// RequireInitialized reports an error when home has never been
+// initialized: it has no config.json, and init alone writes that file.
+// Every command except init must pass it before opening the database:
+// refusing the uninitialized home at the open makes init's inside-a-
+// repo and phase-1 checks unavoidable — a command that created
+// memorai.db in a folder never init'd would bypass both.
+func RequireInitialized(home string) error {
+	if _, err := os.Stat(filepath.Join(home, "config.json")); err != nil {
+		return fmt.Errorf("memorai: %s is not initialized; run memorai init", home)
+	}
+	return nil
+}
+
 // Init prepares the data home at home for use. It first refuses the
 // two layouts it cannot adopt — a home that carries the phase-1
 // layout (a .git directory or facts/ from the git-backed era) and a

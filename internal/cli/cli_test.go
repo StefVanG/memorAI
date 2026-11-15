@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -570,6 +571,58 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], "pending: 45") {
 		t.Fatalf("first line %q does not carry the pending count", lines[0])
+	}
+}
+
+// TestUninitializedHomeRefuses: every command except init requires an
+// initialized home — a home without config.json has never been init'd,
+// so the command refuses and creates no memorai.db. Only init runs the
+// inside-a-repo and phase-1 checks; refusing the uninitialized home at
+// the open makes those checks unavoidable.
+func TestUninitializedHomeRefuses(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir() // an existing, empty, never-initialized dir
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	rc := cli.Run([]string{"fact", "set", "app.port", "8080",
+		"--kind", "service", "--origin", "stated", "--evidence", "test"},
+		&out, &errOut, now)
+	if rc == 0 {
+		t.Fatalf("fact set in an uninitialized home exited 0, want non-zero: %s", out.String())
+	}
+	if !strings.Contains(errOut.String(), home+" is not initialized; run memorai init") {
+		t.Fatalf("stderr %q does not carry the not-initialized error", errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "memorai.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("memorai.db was created in an uninitialized home (stat err = %v)", err)
+	}
+}
+
+// TestFactGetMissingPrintsErrorOnce: the error the store packages
+// return already carries the "memorai: " prefix, and the CLI prints
+// its own — the text must appear exactly once, never doubled.
+func TestFactGetMissingPrintsErrorOnce(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"fact", "get", "nope"}, &out, &errOut, now); rc == 0 {
+		t.Fatalf("fact get (missing) exited 0, want non-zero")
+	}
+	if strings.Contains(errOut.String(), "memorai: memorai:") {
+		t.Fatalf("stderr doubles the memorai prefix: %q", errOut.String())
+	}
+	lines := strings.Split(strings.TrimRight(errOut.String(), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("stderr has %d lines, want exactly one: %q", len(lines), errOut.String())
+	}
+	if !strings.HasPrefix(lines[0], "memorai: no fact nope") {
+		t.Fatalf("stderr line = %q, want it to start with \"memorai: no fact nope\"", lines[0])
 	}
 }
 

@@ -265,9 +265,11 @@ func TestListsExactlySixTools(t *testing.T) {
 }
 
 // TestProposeStatedReportsStaleCopies: an origin stated proposal
-// stores the fact immediately and reports the registered copy as
-// stale: memorAI never edits the repo, so the file keeps the old
-// value and the report points at it.
+// stores the fact immediately and reports the registered copy: the
+// stored value is stated-unverified (phase 0 cannot verify), so the
+// report carries the copy as a possible conflict with both sources,
+// not a stale fix — memorAI never edits the repo, so the file keeps
+// the old value and the report points at it.
 func TestProposeStatedReportsStaleCopies(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -287,9 +289,12 @@ func TestProposeStatedReportsStaleCopies(t *testing.T) {
 	if f.Value != "9090" {
 		t.Fatalf("fact value = %q, want 9090", f.Value)
 	}
-	// The registered copy is reported as stale, old -> new.
-	if !strings.Contains(text, "stale: app:notes.txt:1: 8080 -> 9090") {
-		t.Fatalf("propose output has no stale line for the registered copy: %q", text)
+	// The registered copy is reported as a possible conflict with
+	// both sources (the stored value is unverified, design §5).
+	want := "conflict: app:notes.txt:1: the file has 8080, memorAI has 9090 " +
+		"(unverified; evidence: the user says the port is 9090)"
+	if !strings.Contains(text, want) {
+		t.Fatalf("propose output has no conflict line for the registered copy: %q", text)
 	}
 	if strings.Contains(text, "queued:") || strings.Contains(text, "applied:") {
 		t.Fatalf("propose output mentions a queued or applied change: %q", text)
@@ -313,8 +318,10 @@ func TestStatedProposalNeverAutoApplies(t *testing.T) {
 	if strings.Contains(text, "applied:") {
 		t.Fatalf("propose output auto-applied a copy: %q", text)
 	}
-	if !strings.Contains(text, "stale:") {
-		t.Fatalf("propose output does not report the stale copy: %q", text)
+	// The stored value is unverified, so the drifted copy is the
+	// possible-conflict form, not a stale fix (design §5).
+	if !strings.Contains(text, "conflict:") {
+		t.Fatalf("propose output does not report the conflict: %q", text)
 	}
 	data, err := os.ReadFile(filepath.Join(repoPath, "notes.txt"))
 	if err != nil {
