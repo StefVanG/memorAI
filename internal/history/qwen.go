@@ -85,13 +85,17 @@ func parseQwenReaderAt(r io.Reader, path string) (Session, error) {
 // only the fields the doc names are decoded. Unknown extra fields
 // are fine; unknown entry types are not.
 type qwenEntry struct {
-	Type      string           `json:"type"`
-	SessionID string           `json:"sessionId"`
-	Timestamp string           `json:"timestamp"`
-	CWD       string           `json:"cwd"`
-	GitBranch string           `json:"gitBranch"`
-	Version   string           `json:"version"`
-	Message   *json.RawMessage `json:"message"`
+	Type      string `json:"type"`
+	SessionID string `json:"sessionId"`
+	Timestamp string `json:"timestamp"`
+	CWD       string `json:"cwd"`
+	GitBranch string `json:"gitBranch"`
+	Version   string `json:"version"`
+	// Provenance is a user entry's origin: real_user (the person
+	// typed or pasted it) or system (harness text such as
+	// <task-notification> blocks). It is user-entry-only.
+	Provenance string           `json:"provenance"`
+	Message    *json.RawMessage `json:"message"`
 }
 
 // qwenMessage is a carrier's required message field.
@@ -175,6 +179,11 @@ func decodeQwenMessage(raw *json.RawMessage, n int) (qwenMessage, error) {
 	return m, nil
 }
 
+// user normalizes a user entry: its provenance decides whose words
+// its text parts are (docs/history-formats.md, Qwen Code) —
+// real_user is the person's, system is harness text (task
+// notifications, …) and so meta; any other value, or a missing
+// provenance, fails the session (design §7).
 func (p *qwenParse) user(n int, e qwenEntry) error {
 	m, err := decodeQwenMessage(e.Message, n)
 	if err != nil {
@@ -183,7 +192,16 @@ func (p *qwenParse) user(n int, e qwenEntry) error {
 	if m.Role != "user" {
 		return fmt.Errorf("unknown role %q at line %d", m.Role, n)
 	}
-	return p.parts(n, e.Timestamp, m, User)
+	var kind Kind
+	switch e.Provenance {
+	case "real_user":
+		kind = User
+	case "system":
+		kind = Meta
+	default:
+		return fmt.Errorf("unknown provenance %q at line %d", e.Provenance, n)
+	}
+	return p.parts(n, e.Timestamp, m, kind)
 }
 
 func (p *qwenParse) assistant(n int, e qwenEntry) error {

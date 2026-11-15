@@ -23,8 +23,9 @@ func TestQwenParsesTurns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	// The thought part is recognized but carries no say: skipped.
-	want := []Kind{User, Assistant, ToolCall, ToolResult}
+	// The thought part is recognized but carries no say: skipped; the
+	// system-provenance user entry is harness text, never the user's words.
+	want := []Kind{User, Meta, Assistant, ToolCall, ToolResult}
 	if len(s.Turns) != len(want) {
 		t.Fatalf("got %d turns, want %d: %v", len(s.Turns), len(want), kinds(s.Turns))
 	}
@@ -33,11 +34,14 @@ func TestQwenParsesTurns(t *testing.T) {
 			t.Errorf("turn %d kind = %q, want %q (all: %v)", i, s.Turns[i].Kind, k, kinds(s.Turns))
 		}
 	}
-	if got := s.Turns[1].Text; got != "let me run the tests" {
-		t.Errorf("turn 1 Text = %q, want the text part (the thought part is skipped)", got)
+	if got := s.Turns[1].Text; got != "<task-notification>background task finished</task-notification>" {
+		t.Errorf("turn 1 Text = %q, want the system-provenance harness text", got)
 	}
-	if got := s.Turns[2].Tool; got != "run_shell_command" {
-		t.Errorf("turn 2 Tool = %q, want run_shell_command", got)
+	if got := s.Turns[2].Text; got != "let me run the tests" {
+		t.Errorf("turn 2 Text = %q, want the text part (the thought part is skipped)", got)
+	}
+	if got := s.Turns[3].Tool; got != "run_shell_command" {
+		t.Errorf("turn 3 Tool = %q, want run_shell_command", got)
 	}
 	if n := s.Ignored["system"]; n != 2 {
 		t.Errorf("Ignored[\"system\"] = %d, want 2", n)
@@ -70,6 +74,44 @@ func TestQwenParsesTurns(t *testing.T) {
 	}
 }
 
+func TestQwenProvenance(t *testing.T) {
+	// A user entry's provenance decides whose words its text is
+	// (docs/history-formats.md, Qwen Code): real_user is the person,
+	// system is the harness (task notifications, …); any other value,
+	// or a missing one, fails the session visibly.
+	t.Run("real_user and system", func(t *testing.T) {
+		s, err := parseQwenReader(strings.NewReader(
+			`{"type":"user","sessionId":"s","provenance":"real_user","message":{"role":"user","parts":[{"text":"typed"}]}}` + "\n" +
+				`{"type":"user","sessionId":"s","provenance":"system","message":{"role":"user","parts":[{"text":"harness"}]}}` + "\n"))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if len(s.Turns) != 2 {
+			t.Fatalf("got %d turns, want 2: %v", len(s.Turns), kinds(s.Turns))
+		}
+		if s.Turns[0].Kind != User {
+			t.Errorf("turn 0 kind = %q, want user (provenance real_user)", s.Turns[0].Kind)
+		}
+		if s.Turns[1].Kind != Meta {
+			t.Errorf("turn 1 kind = %q, want meta (provenance system)", s.Turns[1].Kind)
+		}
+	})
+	t.Run("unknown value fails", func(t *testing.T) {
+		_, err := parseQwenReader(strings.NewReader(
+			`{"type":"user","sessionId":"s","provenance":"delegated","message":{"role":"user","parts":[{"text":"x"}]}}` + "\n"))
+		if err == nil || err.Error() != `unknown provenance "delegated" at line 1` {
+			t.Fatalf("err = %v, want unknown provenance \"delegated\" at line 1", err)
+		}
+	})
+	t.Run("missing fails", func(t *testing.T) {
+		_, err := parseQwenReader(strings.NewReader(
+			`{"type":"user","sessionId":"s","message":{"role":"user","parts":[{"text":"x"}]}}` + "\n"))
+		if err == nil || err.Error() != `unknown provenance "" at line 1` {
+			t.Fatalf("err = %v, want unknown provenance \"\" at line 1", err)
+		}
+	})
+}
+
 func TestQwenUnknownTypeFails(t *testing.T) {
 	_, err := QwenCode().Parse(qwenFixture(t, "qx.jsonl"))
 	if err == nil || err.Error() != `unknown entry type "brand-new-type" at line 2` {
@@ -86,7 +128,7 @@ func TestQwenUnknownPartFails(t *testing.T) {
 
 func TestQwenMissingMessageFails(t *testing.T) {
 	_, err := parseQwenReader(strings.NewReader(
-		`{"type":"user","sessionId":"s","message":{"role":"user","parts":[{"text":"hello"}]}}` + "\n" +
+		`{"type":"user","sessionId":"s","provenance":"real_user","message":{"role":"user","parts":[{"text":"hello"}]}}` + "\n" +
 			`{"type":"assistant","sessionId":"s"}` + "\n"))
 	if err == nil || err.Error() != "missing message at line 2" {
 		t.Fatalf("err = %v, want 'missing message at line 2'", err)

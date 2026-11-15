@@ -6,11 +6,12 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: phase 0 of [`docs/design.md`](docs/design.md)** — the core
-rework: the store is SQLite with a transactional audit, the git-backed
-data home and every write into repos are gone. Later phases add
-`brief`, `note`, `decision`, `lesson`, `rule`, `query`, `backup` /
-`restore` and the history adapters.
+**Status: phase 0/0b of [`docs/design.md`](docs/design.md)** — the
+core rework: the store is SQLite with a transactional audit, the
+git-backed data home and every write into repos are gone. Phase 0b
+adds the read-only history adapters and `memorai history survey`
+(docs/history-formats.md). Later phases add `brief`, `note`,
+`decision`, `lesson`, `rule`, `query` and `backup` / `restore`.
 
 ## Principles
 
@@ -63,10 +64,10 @@ memorai init && $EDITOR $MEMORAI_HOME/config.json
 }
 ```
 
-Paths in `roots` and `live_config_dirs` may start with `~` (or be a
-bare `~`); they are expanded at read time against your home
-directory, so the stored config stays portable to a machine with a
-different home path. `~user/` is left as is.
+Paths in `roots`, `live_config_dirs` and the `history` roots may start
+with `~` (or be a bare `~`); they are expanded at read time against
+your home directory, so the stored config stays portable to a machine
+with a different home path. `~user/` is left as is.
 
 Then discover the repos, register a fact and a copy to watch:
 
@@ -102,6 +103,7 @@ memorai reject fact-<id>
 memorai session-start
 memorai mcp
 memorai guard <repo>
+memorai history survey
 ```
 
 - `fact set` stores the value (superseding any previous one) and
@@ -115,6 +117,14 @@ memorai guard <repo>
   while anything needs attention.
 - `pending` lists the fact proposals an agent queued; `approve` /
   `reject` decide them (human-only).
+- `history survey` reads the configured agent-history roots
+  (read-only: no database, and turn text never reaches the output)
+  and reports per root the sessions found, parsed, incomplete,
+  failed and skipped, the parsed turns per kind and the parsed
+  sessions per origin (`interactive`, `delegated`, `subagent`), plus
+  one line per failed session (file name and reason, at most 20).
+  A missing root is a line, not an error: the agent may not be
+  installed.
 
 ## The approval model
 
@@ -151,6 +161,7 @@ mode serialises the writers. It is never pushed.
 | `live_config_dirs` | Folders treated as live configuration (a hard floor for any future autonomy). `~` allowed. |
 | `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
+| `history` | The agent-history roots `history survey` reads: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
 move it away and run `init` again — there is no migration, the new

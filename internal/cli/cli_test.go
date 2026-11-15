@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -784,5 +785,138 @@ func TestGuardSkipsOwnRepoName(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "blueorchid") {
 		t.Fatalf("guard on the other repo did not flag the term: %s", out.String())
+	}
+}
+
+// copyTree copies the file tree at src to dst (test setup only).
+func copyTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+	if err != nil {
+		t.Fatalf("copy %s: %v", src, err)
+	}
+}
+
+// historySurveyHome sets HOME to a fake user home holding copies of
+// the three history fixture trees and MEMORAI_HOME to a fresh,
+// initialized data home.
+func historySurveyHome(t *testing.T) (home string, now time.Time) {
+	t.Helper()
+	now = time.Now()
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	for _, name := range []string{"claude", "codex", "qwen"} {
+		copyTree(t, filepath.Join("..", "history", "testdata", name), filepath.Join(userHome, name))
+	}
+	home = t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	return home, now
+}
+
+// TestHistorySurveyCounts (design §7, pass 1): history survey reports
+// per configured root the sessions found, parsed, incomplete, failed
+// and skipped, the parsed turns per kind, the parsed sessions per
+// origin, and one line per failed session — the file base name and
+// the reason. Roots are printed as written in the config (their ~/
+// form); a missing root is a line, not an error.
+func TestHistorySurveyCounts(t *testing.T) {
+	home, now := historySurveyHome(t)
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.History = []store.HistoryRoot{
+		{Adapter: "claude-code", Root: "~/claude"},
+		{Adapter: "codex", Root: "~/codex"},
+		{Adapter: "qwen-code", Root: "~/qwen"},
+		{Adapter: "qwen-code", Root: "~/missing"},
+	}
+	writeConfigFile(t, home, cfg)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"history", "survey"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("history survey exited %d: %s", rc, errOut.String())
+	}
+	want := `claude-code ~/claude: 6 sessions, 4 parsed, 1 incomplete, 2 failed, 0 skipped (symlink)
+  turns: user 5, meta 4, assistant 4, tool_call 1, tool_result 1, summary 1
+  origins: interactive 2, delegated 1, subagent 1
+  failed badblock.jsonl: unknown block type "hologram" at line 1
+  failed unknown.jsonl: unknown entry type "brand-new-type" at line 2
+codex ~/codex: 5 sessions, 3 parsed, 0 incomplete, 2 failed, 0 skipped (symlink)
+  turns: user 2, meta 9, assistant 1, tool_call 4, tool_result 3, summary 1
+  origins: interactive 3, delegated 0, subagent 0
+  failed rollout-badrole.jsonl: unknown role "oracle" at line 2
+  failed rollout-unknown.jsonl: unknown entry type "response_item/brand-new-item" at line 3
+qwen-code ~/qwen: 3 sessions, 1 parsed, 0 incomplete, 2 failed, 0 skipped (symlink)
+  turns: user 1, meta 1, assistant 1, tool_call 1, tool_result 1, summary 0
+  origins: interactive 1, delegated 0, subagent 0
+  failed qpart.jsonl: unknown part at line 2
+  failed qx.jsonl: unknown entry type "brand-new-type" at line 2
+qwen-code ~/missing: not found
+`
+	if out.String() != want {
+		t.Errorf("history survey output =\n%s\nwant:\n%s", out.String(), want)
+	}
+	if errOut.String() != "" {
+		t.Errorf("history survey printed to stderr: %s", errOut.String())
+	}
+}
+
+// TestHistorySurveyPrintsNoContent: the survey prints counts, adapter
+// names, reasons and file base names only — no turn text from the
+// fixtures may reach stdout or stderr.
+func TestHistorySurveyPrintsNoContent(t *testing.T) {
+	home, now := historySurveyHome(t)
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.History = []store.HistoryRoot{
+		{Adapter: "claude-code", Root: "~/claude"},
+		{Adapter: "codex", Root: "~/codex"},
+		{Adapter: "qwen-code", Root: "~/qwen"},
+	}
+	writeConfigFile(t, home, cfg)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"history", "survey"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("history survey exited %d: %s", rc, errOut.String())
+	}
+	s := out.String() + errOut.String()
+	for _, text := range []string{
+		"hello qwen",
+		"use port 8080",
+		"let me run the tests",
+		"build the project",
+		"can you summarize the build log?",
+		"the build log says the tests are green",
+		"check the flaky test before rerunning",
+		"summarize the repo",
+		"check whether port 8080 is free",
+		"port 8080 is free",
+		"background task finished",
+	} {
+		if strings.Contains(s, text) {
+			t.Errorf("survey output carries turn text %q:\n%s", text, s)
+		}
 	}
 }

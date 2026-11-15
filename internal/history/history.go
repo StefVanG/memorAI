@@ -128,6 +128,21 @@ func Discover(a Adapter, root string) (Found, error) {
 	return f, nil
 }
 
+// ByName returns the adapter registered under name, the config
+// history key's adapter values: "claude-code", "codex" and
+// "qwen-code".
+func ByName(name string) (Adapter, bool) {
+	switch name {
+	case claudeAdapterName:
+		return ClaudeCode(), true
+	case codexAdapterName:
+		return Codex(), true
+	case qwenAdapterName:
+		return QwenCode(), true
+	}
+	return nil, false
+}
+
 // openSession opens a session file for reading without following
 // symlinks: O_NOFOLLOW on the open, then a regular-file requirement
 // on the opened file (design §8). A symlink or non-regular file

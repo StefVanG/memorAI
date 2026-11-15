@@ -11,6 +11,7 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
+	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
@@ -68,6 +70,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runMCP(rest, stdout, stderr)
 	case "guard":
 		return runGuard(rest, stdout, stderr)
+	case "history":
+		return runHistory(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -186,6 +190,7 @@ Usage:
   memorai session-start
   memorai mcp
   memorai guard <repo>
+  memorai history survey
 `)
 }
 
@@ -858,5 +863,96 @@ func runGuardPush(repo string, terms []string, stdin io.Reader, stdout, stderr i
 		return 1
 	}
 	fmt.Fprintln(stdout, "guard: no findings")
+	return 0
+}
+
+// --- history ---
+
+func runHistory(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) == 0 {
+		return usageErr(stderr, "usage: memorai history survey")
+	}
+	switch rest[0] {
+	case "survey":
+		return runHistorySurvey(rest[1:], stdout, stderr)
+	default:
+		return usageErr(stderr, "unknown history command %q (want survey)", rest[0])
+	}
+}
+
+// runHistorySurvey reports, per configured history root, how many of
+// that agent's sessions memorAI can read (design §7, pass 1): the
+// sessions found, parsed, incomplete, failed and skipped, the parsed
+// turns per kind, the parsed sessions per origin, and one line per
+// failed session (file base name and reason — never turn text, at
+// most 20 per root, then a "… more" line). It is read-only: it needs
+// only config.json and opens no database. A missing root is a line,
+// not an error: the agent may not be installed. Exit 0 unless the
+// config cannot be read.
+func runHistorySurvey(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("history survey", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai history survey")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, h := range cfg.History {
+		a, ok := history.ByName(h.Adapter)
+		if !ok {
+			// LoadConfig rejects unknown adapters; unreachable.
+			return fail(fmt.Errorf("config.json: unknown history adapter %q", h.Adapter), stderr)
+		}
+		found, err := history.Discover(a, h.Path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// A missing root is not an error: the agent may
+				// not be installed.
+				fmt.Fprintf(stdout, "%s %s: not found\n", h.Adapter, h.Root)
+				continue
+			}
+			return fail(err, stderr)
+		}
+		parsed, incomplete, failed := 0, 0, 0
+		kinds := map[history.Kind]int{}
+		origins := map[history.Origin]int{}
+		var failures []string
+		for _, p := range found.Sessions {
+			s, err := a.Parse(p)
+			if err != nil {
+				failed++
+				failures = append(failures, filepath.Base(p)+": "+err.Error())
+				continue
+			}
+			parsed++
+			if s.Incomplete {
+				incomplete++
+			}
+			origins[s.Origin]++
+			for _, tr := range s.Turns {
+				kinds[tr.Kind]++
+			}
+		}
+		fmt.Fprintf(stdout, "%s %s: %d sessions, %d parsed, %d incomplete, %d failed, %d skipped (symlink)\n",
+			h.Adapter, h.Root, len(found.Sessions), parsed, incomplete, failed, found.Skipped["symlink"])
+		fmt.Fprintf(stdout, "  turns: user %d, meta %d, assistant %d, tool_call %d, tool_result %d, summary %d\n",
+			kinds[history.User], kinds[history.Meta], kinds[history.Assistant],
+			kinds[history.ToolCall], kinds[history.ToolResult], kinds[history.Summary])
+		fmt.Fprintf(stdout, "  origins: interactive %d, delegated %d, subagent %d\n",
+			origins[history.Interactive], origins[history.Delegated], origins[history.Subagent])
+		for i, fl := range failures {
+			if i == 20 {
+				fmt.Fprintf(stdout, "  … %d more\n", len(failures)-20)
+				break
+			}
+			fmt.Fprintf(stdout, "  failed %s\n", fl)
+		}
+	}
 	return 0
 }

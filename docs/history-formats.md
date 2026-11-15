@@ -50,7 +50,7 @@ Reasoning/thinking blocks are skipped: they are not what was said.
 - One JSON object per line. Envelope: `type`, `sessionId`, `uuid`, `parentUuid`, `timestamp`, `cwd`, `gitBranch`, `version`.
 - Session identity: `sessionId`.
 - Entry `type`s:
-  - `user`: `message.role` `user`, `message.parts[]` with `text`.
+  - `user`: `message.role` `user`, `message.parts[]` with `text`; top-level `provenance`: `real_user` (the person typed or pasted it → `user`) or `system` (harness text such as `<task-notification>` blocks → `meta`); any other value, or a missing `provenance`, fails the session (`unknown provenance "<v>"`).
   - `assistant`: `message.role` `model`, `message.parts[]` with `text` (a part with `thought: true` is skipped) or `functionCall` (`id`, `name`, `args`): `tool_call`.
   - `tool_result`: `message.parts[]` with `functionResponse` (`id`, `name`, `response`).
   - `system`: ignored (`subtype` `ui_telemetry`, `attribution_snapshot`, `file_history_snapshot`, `memory_catalog_snapshot`, `notification`, `chat_compression`).

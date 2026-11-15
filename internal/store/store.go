@@ -17,19 +17,40 @@ import (
 	"strings"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/history"
 )
 
 // Config holds the user-tunable settings stored in config.json.
 type Config struct {
-	Roots               []string `json:"roots"`
-	LiveConfigDirs      []string `json:"live_config_dirs"`
-	GraduationThreshold int      `json:"graduation_threshold"`
-	PrivateTerms        []string `json:"private_terms"`
+	Roots               []string      `json:"roots"`
+	LiveConfigDirs      []string      `json:"live_config_dirs"`
+	GraduationThreshold int           `json:"graduation_threshold"`
+	PrivateTerms        []string      `json:"private_terms"`
+	History             []HistoryRoot `json:"history"`
+}
+
+// HistoryRoot is one entry of the config's history key: the adapter
+// that reads the root, and the root's path. Root keeps the path
+// exactly as written in config.json (what the CLI prints); Path is
+// its ~ expansion at read time (what is opened), so a ~/ root stays
+// portable to another machine (docs/design.md §8).
+type HistoryRoot struct {
+	Adapter string `json:"adapter"`
+	Root    string `json:"root"`
+	Path    string `json:"-"`
 }
 
 func defaultConfig() Config {
 	return Config{
 		GraduationThreshold: 10,
+		// The default history roots (docs/history-formats.md): one
+		// per installed agent, codex in its two locations.
+		History: []HistoryRoot{
+			{Adapter: "claude-code", Root: "~/.claude/projects"},
+			{Adapter: "codex", Root: "~/.codex/sessions"},
+			{Adapter: "codex", Root: "~/.codex/archived_sessions"},
+			{Adapter: "qwen-code", Root: "~/.qwen/projects"},
+		},
 	}
 }
 
@@ -42,6 +63,7 @@ var configKeys = map[string]bool{
 	"live_config_dirs":     true,
 	"graduation_threshold": true,
 	"private_terms":        true,
+	"history":              true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with
@@ -245,11 +267,13 @@ func writeConfig(path string, v any) error {
 // rework removed), so a stale phase-1 config fails loudly instead of
 // being silently ignored.
 //
-// Paths in roots and live_config_dirs starting with ~/ (or a bare ~)
-// are expanded against the user's home directory here, at read time:
-// the stored config keeps ~ and stays portable across machines (a
-// different home folder needs no edit, docs/design.md §8). ~user/ is
-// left as is.
+// Paths in roots, live_config_dirs and the history roots starting
+// with ~/ (or a bare ~) are expanded against the user's home
+// directory here, at read time: the stored config keeps ~ and stays
+// portable across machines (a different home folder needs no edit,
+// docs/design.md §8). ~user/ is left as is. Each history entry keeps
+// the root as written (Root) and the expanded one (Path), and its
+// adapter name is checked against the known adapters.
 func LoadConfig(home string) (Config, error) {
 	cfg := defaultConfig()
 	data, err := os.ReadFile(filepath.Join(home, "config.json"))
@@ -290,6 +314,16 @@ func LoadConfig(home string) (Config, error) {
 			return cfg, fmt.Errorf("memorai: config.json: live_config_dirs: %w", err)
 		}
 		cfg.LiveConfigDirs[i] = expanded
+	}
+	for i := range cfg.History {
+		if _, ok := history.ByName(cfg.History[i].Adapter); !ok {
+			return cfg, fmt.Errorf("memorai: config.json: unknown history adapter %q", cfg.History[i].Adapter)
+		}
+		expanded, err := expandHome(cfg.History[i].Root)
+		if err != nil {
+			return cfg, fmt.Errorf("memorai: config.json: history: %w", err)
+		}
+		cfg.History[i].Path = expanded
 	}
 	return cfg, nil
 }

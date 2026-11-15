@@ -193,6 +193,75 @@ func TestLoadConfigRejectsRemovedKey(t *testing.T) {
 	}
 }
 
+// TestLoadConfigHistoryDefaults: init writes the default history
+// roots into config.json, and a config without the key (written by an
+// older init) gets the same defaults at read time. Each entry keeps
+// the root as written (Root) plus its ~ expansion (Path), expanded
+// against the user's home at read time.
+func TestLoadConfigHistoryDefaults(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	want := []HistoryRoot{
+		{Adapter: "claude-code", Root: "~/.claude/projects", Path: filepath.Join(userHome, ".claude", "projects")},
+		{Adapter: "codex", Root: "~/.codex/sessions", Path: filepath.Join(userHome, ".codex", "sessions")},
+		{Adapter: "codex", Root: "~/.codex/archived_sessions", Path: filepath.Join(userHome, ".codex", "archived_sessions")},
+		{Adapter: "qwen-code", Root: "~/.qwen/projects", Path: filepath.Join(userHome, ".qwen", "projects")},
+	}
+	check := func(cfg Config) {
+		if len(cfg.History) != len(want) {
+			t.Fatalf("History = %v, want %v", cfg.History, want)
+		}
+		for i := range want {
+			if cfg.History[i] != want[i] {
+				t.Errorf("History[%d] = %+v, want %+v", i, cfg.History[i], want[i])
+			}
+		}
+	}
+
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (init defaults): %v", err)
+	}
+	check(cfg)
+
+	// A config written by an older init carries no history key: the
+	// defaults apply when it is loaded.
+	old := t.TempDir()
+	if err := os.WriteFile(filepath.Join(old, "config.json"),
+		[]byte("{\n  \"graduation_threshold\": 5\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfgOld, err := LoadConfig(old)
+	if err != nil {
+		t.Fatalf("LoadConfig (no history key): %v", err)
+	}
+	check(cfgOld)
+}
+
+// TestLoadConfigRejectsUnknownAdapter: an adapter name the history
+// key does not know is a config error naming it.
+func TestLoadConfigRejectsUnknownAdapter(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"history\": [\n    {\"adapter\": \"nope\", \"root\": \"~/x\"}\n  ]\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	_, err := LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted an unknown history adapter; want an error")
+	}
+	if !strings.Contains(err.Error(), `unknown history adapter "nope"`) {
+		t.Fatalf("error %q does not name the unknown adapter", err)
+	}
+}
+
 // TestLoadConfigExpandsTilde (design §8): ~ in a config path is
 // expanded at read time against the user's home directory, so the
 // stored config keeps ~ and stays portable. A leading ~/ and a bare ~
