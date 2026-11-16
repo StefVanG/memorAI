@@ -147,13 +147,14 @@ func scanFact(rows rowScanner) (Fact, error) {
 	return f, err
 }
 
-// loadEvidence returns every evidence row recorded for the facts row
-// row, in storage order.
-func loadEvidence(q Querier, row int64) ([]Evidence, error) {
+// LoadEvidence returns every evidence row recorded for the row at
+// table/row ('facts' or 'records'), in storage order. Exported so
+// records load their evidence from the same table.
+func LoadEvidence(q Querier, table string, row int64) ([]Evidence, error) {
 	rows, err := q.Query(`SELECT source_class, kind, COALESCE(repo_id, ''), COALESCE(rel_path, ''), `+
 		`COALESCE(adapter, ''), COALESCE(session_fp, ''), COALESCE(fingerprint, ''), observed_at, `+
 		`summary, COALESCE(quote, ''), COALESCE(line_start, 0), COALESCE(line_end, 0), agents_account `+
-		`FROM evidence WHERE record_tbl='facts' AND record_row=? ORDER BY id`, row)
+		`FROM evidence WHERE record_tbl=? AND record_row=? ORDER BY id`, table, row)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +188,7 @@ func CurrentRow(q Querier, key string) (Fact, error) {
 	if err != nil {
 		return Fact{}, fmt.Errorf("memorai: read fact %s: %w", key, err)
 	}
-	f.Evidence, err = loadEvidence(q, f.Row)
+	f.Evidence, err = LoadEvidence(q, "facts", f.Row)
 	return f, err
 }
 
@@ -234,7 +235,7 @@ func List(d *db.DB) ([]Fact, error) {
 		return nil, err
 	}
 	for i := range out {
-		out[i].Evidence, err = loadEvidence(d.SQL(), out[i].Row)
+		out[i].Evidence, err = LoadEvidence(d.SQL(), "facts", out[i].Row)
 		if err != nil {
 			return nil, err
 		}
@@ -270,7 +271,7 @@ func History(d *db.DB, key string) ([]Fact, error) {
 		return nil, fmt.Errorf("memorai: no fact %s", key)
 	}
 	for i := range out {
-		out[i].Evidence, err = loadEvidence(d.SQL(), out[i].Row)
+		out[i].Evidence, err = LoadEvidence(d.SQL(), "facts", out[i].Row)
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +301,51 @@ func rowJSON(f Fact) string {
 		ValidTo: f.ValidTo, Supersedes: f.Supersedes,
 	})
 	return string(b)
+}
+
+// ValidateEvidence checks ev the way Validate checks a fact's
+// evidence: the kinds, secrets in every evidence string field (the
+// error names the field only, never the value), and at least one
+// evidence with a non-empty summary: the record must answer from the
+// store alone (design §2). Shared by facts and records.
+func ValidateEvidence(ev []Evidence) error {
+	summarised := false
+	for i := range ev {
+		if !evidenceKinds[ev[i].Kind] {
+			return fmt.Errorf("memorai: invalid evidence kind %q", ev[i].Kind)
+		}
+		// The evidence locator is stored too: a secret in any of
+		// these fields would reach the audit and agent-facing
+		// output, so each one is gated like the value.
+		if secrets.Contains(ev[i].RepoID) {
+			return fmt.Errorf("memorai: evidence repo_id matches a secret pattern; not stored")
+		}
+		if secrets.Contains(ev[i].RelPath) {
+			return fmt.Errorf("memorai: evidence rel_path matches a secret pattern; not stored")
+		}
+		if secrets.Contains(ev[i].Adapter) {
+			return fmt.Errorf("memorai: evidence adapter matches a secret pattern; not stored")
+		}
+		if secrets.Contains(ev[i].SessionFP) {
+			return fmt.Errorf("memorai: evidence session_fp matches a secret pattern; not stored")
+		}
+		if secrets.Contains(ev[i].Fingerprint) {
+			return fmt.Errorf("memorai: evidence fingerprint matches a secret pattern; not stored")
+		}
+		if secrets.Contains(ev[i].Summary) {
+			return fmt.Errorf("memorai: summary matches a secret pattern; not stored")
+		}
+		if secrets.Contains(ev[i].Quote) {
+			return fmt.Errorf("memorai: quote matches a secret pattern; not stored")
+		}
+		if strings.TrimSpace(ev[i].Summary) != "" {
+			summarised = true
+		}
+	}
+	if !summarised {
+		return fmt.Errorf("memorai: a fact needs evidence with a summary")
+	}
+	return nil
 }
 
 // Validate checks f the way Set checks it before the write: the key
@@ -332,43 +378,7 @@ func Validate(f Fact) error {
 	if secrets.Contains(f.Scope) {
 		return fmt.Errorf("memorai: scope matches a secret pattern; not stored")
 	}
-	summarised := false
-	for i := range f.Evidence {
-		if !evidenceKinds[f.Evidence[i].Kind] {
-			return fmt.Errorf("memorai: invalid evidence kind %q", f.Evidence[i].Kind)
-		}
-		// The evidence locator is stored too: a secret in any of
-		// these fields would reach the audit and agent-facing
-		// output, so each one is gated like the value.
-		if secrets.Contains(f.Evidence[i].RepoID) {
-			return fmt.Errorf("memorai: evidence repo_id matches a secret pattern; not stored")
-		}
-		if secrets.Contains(f.Evidence[i].RelPath) {
-			return fmt.Errorf("memorai: evidence rel_path matches a secret pattern; not stored")
-		}
-		if secrets.Contains(f.Evidence[i].Adapter) {
-			return fmt.Errorf("memorai: evidence adapter matches a secret pattern; not stored")
-		}
-		if secrets.Contains(f.Evidence[i].SessionFP) {
-			return fmt.Errorf("memorai: evidence session_fp matches a secret pattern; not stored")
-		}
-		if secrets.Contains(f.Evidence[i].Fingerprint) {
-			return fmt.Errorf("memorai: evidence fingerprint matches a secret pattern; not stored")
-		}
-		if secrets.Contains(f.Evidence[i].Summary) {
-			return fmt.Errorf("memorai: summary matches a secret pattern; not stored")
-		}
-		if secrets.Contains(f.Evidence[i].Quote) {
-			return fmt.Errorf("memorai: quote matches a secret pattern; not stored")
-		}
-		if strings.TrimSpace(f.Evidence[i].Summary) != "" {
-			summarised = true
-		}
-	}
-	if !summarised {
-		return fmt.Errorf("memorai: a fact needs evidence with a summary")
-	}
-	return nil
+	return ValidateEvidence(f.Evidence)
 }
 
 // SetTx stores f as the current row of its key, inside the already
@@ -450,10 +460,27 @@ func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []
 		Actor: actor, Op: "set", Table: "facts",
 		RecordID: strconv.FormatInt(newRow, 10), After: rowJSON(newFact),
 	})
-	for i := range f.Evidence {
-		e := f.Evidence[i]
+	evEvents, err := InsertEvidence(tx, actor, "facts", newRow, f.SourceClass, f.Evidence, now)
+	if err != nil {
+		return old, nil, err
+	}
+	events = append(events, evEvents...)
+	return cur, events, nil
+}
+
+// InsertEvidence stores ev for the row at table/row ('facts' or
+// 'records') inside the already open write transaction tx and returns
+// the change's audit events: one "evidence" event per row (design §3).
+// An empty SourceClass falls back to sourceClass, an empty ObservedAt
+// to now. Exported so records store their evidence in the same table
+// with the same accounting.
+func InsertEvidence(tx *sql.Tx, actor, table string, row int64, sourceClass string, ev []Evidence, now time.Time) ([]db.Event, error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	var events []db.Event
+	for i := range ev {
+		e := ev[i]
 		if e.SourceClass == "" {
-			e.SourceClass = f.SourceClass
+			e.SourceClass = sourceClass
 		}
 		if e.ObservedAt == "" {
 			e.ObservedAt = nowStr
@@ -461,16 +488,16 @@ func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []
 		res, err := tx.Exec(
 			`INSERT INTO evidence(record_tbl, record_row, source_class, kind, repo_id, rel_path, `+
 				`adapter, session_fp, line_start, line_end, fingerprint, observed_at, summary, quote, agents_account) `+
-				`VALUES ('facts', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			newRow, e.SourceClass, e.Kind, e.RepoID, e.RelPath, e.Adapter,
+				`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			table, row, e.SourceClass, e.Kind, e.RepoID, e.RelPath, e.Adapter,
 			e.SessionFP, e.LineStart, e.LineEnd, e.Fingerprint, e.ObservedAt,
 			e.Summary, e.Quote, agentsAccount(e.AgentsAccount))
 		if err != nil {
-			return old, nil, err
+			return nil, err
 		}
 		evID, err := res.LastInsertId()
 		if err != nil {
-			return old, nil, err
+			return nil, err
 		}
 		b, _ := json.Marshal(e)
 		events = append(events, db.Event{
@@ -478,7 +505,7 @@ func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []
 			RecordID: strconv.FormatInt(evID, 10), After: string(b),
 		})
 	}
-	return cur, events, nil
+	return events, nil
 }
 
 // Set stores f as the current row of its key. It validates f with

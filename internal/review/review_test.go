@@ -17,6 +17,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/records"
 )
 
 // newDB opens a fresh database for the test and closes it on cleanup.
@@ -410,5 +411,192 @@ func TestConcurrentProposeSameKeySerializes(t *testing.T) {
 	}
 	if len(open) != 1 {
 		t.Fatalf("Open = %d items, want exactly one", len(open))
+	}
+}
+
+// proposedRecord builds the decision a record proposal carries:
+// source class S3 (mined, a candidate only) with one statement
+// evidence.
+func proposedRecord(key, choice, reason, whyChanged string) records.Record {
+	return records.Record{
+		Kind: "decision", Key: key, Scope: "global",
+		Text: choice, Question: "which sqlite driver?", Reason: reason,
+		WhyChanged: whyChanged, SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}
+}
+
+// TestProposeRecordThenApprove: the record happy path. A proposal by
+// mcp, a decision by the user: the record is stored with the S3
+// source class kept, the item closes, and the record insert and the
+// item update commit in one write — their audit rows carry the same
+// timestamp (design §3).
+func TestProposeRecordThenApprove(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	it, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if it.Target != "decision" || it.Scope != "global" {
+		t.Fatalf("item target %q scope %q, want decision global", it.Target, it.Scope)
+	}
+	if it.BaseRow != 0 {
+		t.Fatalf("base row = %d, want 0 (no current record at proposal time)", it.BaseRow)
+	}
+
+	if err := Approve(d, "user", "checked the build", it.ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	r, err := records.Get(d, "decision", "db.driver", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.Text != "modernc" {
+		t.Fatalf("record choice = %q, want modernc", r.Text)
+	}
+	if r.SourceClass != "S3" {
+		t.Fatalf("record source class = %q, want S3", r.SourceClass)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "approved" {
+		t.Fatalf("item state = %q, want approved", got.State)
+	}
+	if got.DecidedBy != "user" || got.Checked != "checked the build" {
+		t.Fatalf("item decided_by %q checked %q, want user / checked the build", got.DecidedBy, got.Checked)
+	}
+	// The record insert and the item update are audit rows of the
+	// same write, so they carry the same at.
+	rows, err := d.Audit(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	var recordAt, itemAt string
+	for _, row := range rows {
+		switch {
+		case row.Table == "records" && row.Op == "set":
+			recordAt = row.At
+		case row.Table == "review_items" && row.Op == "approve":
+			itemAt = row.At
+		}
+	}
+	if recordAt == "" || itemAt == "" {
+		t.Fatalf("audit has record insert at %q and item update at %q; want both present", recordAt, itemAt)
+	}
+	if recordAt != itemAt {
+		t.Fatalf("record insert at %s and item update at %s, want one write (same at)", recordAt, itemAt)
+	}
+}
+
+// TestProposeRecordSecondOpenRefused: an open record proposal for the
+// same (target, key, scope) refuses a second proposal with the exact
+// error text, and the first proposal stays unchanged.
+func TestProposeRecordSecondOpenRefused(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	first, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+
+	_, err = ProposeRecord(d, "mcp", proposedRecord("db.driver", "mattn", "faster", ""), now)
+	if err == nil {
+		t.Fatal("second ProposeRecord succeeded, want a refusal")
+	}
+	want := "memorai: a proposal for decision db.driver is already pending; ask the user to approve or reject it first"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	got, gerr := Get(d, first.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.Record.Text != "modernc" || got.Record.Evidence[0].Summary != "guessed in session" {
+		t.Fatalf("first proposal changed: %+v", got.Record)
+	}
+	open, oerr := Open(d)
+	if oerr != nil {
+		t.Fatalf("Open: %v", oerr)
+	}
+	if len(open) != 1 {
+		t.Fatalf("Open = %d items, want exactly one", len(open))
+	}
+}
+
+// TestFactAndRecordSameKeyCanBothBeOpen: the open-item uniqueness is
+// per (target, key, scope), not per key alone: a fact proposal and a
+// record proposal for the same key are two different decisions.
+func TestFactAndRecordSameKeyCanBothBeOpen(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	if _, err := Propose(d, "mcp", proposedFact("db.driver", "8080", "guessed"), now); err != nil {
+		t.Fatalf("Propose fact: %v", err)
+	}
+	if _, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now); err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	open, err := Open(d)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if len(open) != 2 {
+		t.Fatalf("Open = %d items, want the fact and the record both open", len(open))
+	}
+}
+
+// TestApproveRecordRefusedAfterSameTextChange: the proposal freezes
+// the row of the current record of (kind, key, scope) at proposal
+// time (base row). When the record has moved on since — here only its
+// reason, so a new row — the approval is refused with the same error
+// text as for facts; the proposal does not land.
+func TestApproveRecordRefusedAfterSameTextChange(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	base := proposedRecord("db.driver", "modernc", "the pure Go driver", "")
+	base.SourceClass = "S1"
+	base.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}}
+	if _, err := records.Add(d, "cli", base, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	it, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "mattn", "the cgo driver", "revisited"), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if it.BaseRow == 0 {
+		t.Fatal("base row = 0, want the row of the current decision")
+	}
+	// The current record changes after the proposal: the same choice,
+	// a new reason — a new row via the normal write path.
+	changed := base
+	changed.Reason = "the team standard changed"
+	changed.WhyChanged = "revised"
+	if _, err := records.Add(d, "cli", changed, now.Add(time.Hour)); err != nil {
+		t.Fatalf("records.Add changed: %v", err)
+	}
+
+	err = Approve(d, "user", "checked the build", it.ID, now)
+	if err == nil {
+		t.Fatal("Approve accepted a proposal whose base row is stale, want a refusal")
+	}
+	want := "memorai: the fact changed since this proposal; reject it and propose again"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	got, gerr := Get(d, it.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open (a refused approval changes nothing)", got.State)
+	}
+	cur, cerr := records.Get(d, "decision", "db.driver", "global")
+	if cerr != nil {
+		t.Fatalf("records.Get: %v", cerr)
+	}
+	if cur.Text != "modernc" || cur.Reason != "the team standard changed" {
+		t.Fatalf("record = %q %q, want the unchanged modernc / the team standard changed", cur.Text, cur.Reason)
 	}
 }

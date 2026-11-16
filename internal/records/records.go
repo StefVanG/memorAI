@@ -1,0 +1,492 @@
+// Package records stores the four kinds of memory a session can hold
+// and an agent can recall: notes, decisions, lessons and rules
+// (design §4).
+//
+// Records supersede, never delete (design §4): a changed record is a
+// new row; the old row becomes superseded with valid_to set, so "what
+// was it before, and when did it change" stays answerable. A decision
+// or lesson that replaces another must say why it changed (Review
+// Focus 1); a record without a reason is stored as-is and shown as
+// "reason not recorded" later, never invented. Evidence is
+// self-contained (design §2): a record answers from the store alone.
+// Every write goes through db.Write, so a change and its audit events
+// commit in one transaction (design §3).
+//
+// The FTS5 index (migration 2) is kept in sync by triggers, so
+// Search finds a record by a word in any indexed column; it filters
+// to current rows and their scopes in SQL before ranking and
+// limiting (Review Focus 3).
+package records
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/secrets"
+)
+
+// kinds is the set of record kinds the schema accepts.
+var kinds = map[string]bool{
+	"note": true, "decision": true, "lesson": true, "rule": true,
+}
+
+// idRe is the key syntax, shared with the facts key syntax.
+var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+// repoScopeRe is a repo scope: "repo:" plus the 40 lowercase hex of
+// the repo's root commit. Records refer to repos by identity, never
+// by path.
+var repoScopeRe = regexp.MustCompile(`^repo:[0-9a-f]{40}$`)
+
+// Record is one versioned piece of memory. Text is the note text, the
+// decision choice, what the lesson tried, or the rule text; Question
+// is the decision's; Outcome and Conditions the lesson's; Reason is
+// the decision reason or why the lesson's attempt failed or worked.
+type Record struct {
+	Row         int64
+	Kind        string
+	Key         string
+	Scope       string
+	Text        string
+	Question    string
+	Reason      string
+	Outcome     string
+	Conditions  string
+	WhyChanged  string
+	SourceClass string
+	Status      string
+	DecidedBy   string
+	ValidFrom   string
+	ValidTo     string
+	Supersedes  int64
+	Evidence    []facts.Evidence
+}
+
+// recordColumns is the column list every records-row scan shares; the
+// nullable columns are COALESCEd so the row scans into plain fields.
+const recordColumns = `row, kind, key, scope, text, question, reason, outcome, conditions, ` +
+	`why_changed, source_class, status, decided_by, valid_from, ` +
+	`COALESCE(valid_to, ''), COALESCE(supersedes, 0)`
+
+// searchColumns is recordColumns with every column qualified for the
+// Search query, which joins the FTS table (whose columns share the
+// names key, text, question, reason, outcome and conditions).
+const searchColumns = `records.row, records.kind, records.key, records.scope, records.text, ` +
+	`records.question, records.reason, records.outcome, records.conditions, ` +
+	`records.why_changed, records.source_class, records.status, records.decided_by, ` +
+	`records.valid_from, COALESCE(records.valid_to, ''), COALESCE(records.supersedes, 0)`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRecord(s rowScanner) (Record, error) {
+	var r Record
+	err := s.Scan(&r.Row, &r.Kind, &r.Key, &r.Scope, &r.Text, &r.Question, &r.Reason,
+		&r.Outcome, &r.Conditions, &r.WhyChanged, &r.SourceClass, &r.Status,
+		&r.DecidedBy, &r.ValidFrom, &r.ValidTo, &r.Supersedes)
+	return r, err
+}
+
+// Validate checks r the way Add checks it before the write: the kind,
+// the key syntax, the scope (global, or the repo's root commit), the
+// non-empty text, the decision's question, the lesson's outcome, the
+// source class, secrets in every string field (the error names the
+// field only, never the value) and the evidence, shared with facts
+// (design §2). An empty scope is legal and becomes global on write,
+// as in facts. Exported so review can run the same checks on a
+// proposed record before it becomes a review item.
+func Validate(r Record) error {
+	if !kinds[r.Kind] {
+		return fmt.Errorf("memorai: invalid record kind %q", r.Kind)
+	}
+	if !idRe.MatchString(r.Key) {
+		return fmt.Errorf("memorai: invalid record key %q", r.Key)
+	}
+	if r.Scope != "" && r.Scope != "global" && !repoScopeRe.MatchString(r.Scope) {
+		return fmt.Errorf("memorai: invalid scope %q for record %s", r.Scope, r.Key)
+	}
+	if r.Text == "" {
+		return fmt.Errorf("memorai: record %s needs text", r.Key)
+	}
+	if r.Kind == "decision" && r.Question == "" {
+		return fmt.Errorf("memorai: decision %s needs a question", r.Key)
+	}
+	if r.Kind == "lesson" && r.Outcome == "" {
+		return fmt.Errorf("memorai: lesson %s needs an outcome", r.Key)
+	}
+	if r.SourceClass != "S1" && r.SourceClass != "S2" && r.SourceClass != "S3" {
+		return fmt.Errorf("memorai: invalid source class %q for record %s", r.SourceClass, r.Key)
+	}
+	// Every string field that will be stored is checked, in a fixed
+	// order, so the reported field is deterministic.
+	fields := []struct{ name, value string }{
+		{"kind", r.Kind}, {"key", r.Key}, {"scope", r.Scope}, {"text", r.Text},
+		{"question", r.Question}, {"reason", r.Reason}, {"outcome", r.Outcome},
+		{"conditions", r.Conditions}, {"why_changed", r.WhyChanged},
+		{"source_class", r.SourceClass}, {"decided_by", r.DecidedBy},
+	}
+	for _, f := range fields {
+		if secrets.Contains(f.value) {
+			return fmt.Errorf("memorai: %s matches a secret pattern; not stored", f.name)
+		}
+	}
+	return facts.ValidateEvidence(r.Evidence)
+}
+
+// CurrentRow returns the current row of (kind, key, scope) with its
+// evidence, or a zero Record when there is none. The read goes through
+// q (the database handle or a write transaction), so a caller that
+// changes the same record inside its own transaction reads the row as
+// it stands in that transaction (design §3).
+func CurrentRow(q facts.Querier, kind, key, scope string) (Record, error) {
+	r, err := scanRecord(q.QueryRow(
+		`SELECT `+recordColumns+` FROM records WHERE kind=? AND key=? AND scope=? `+
+			`AND status NOT IN ('superseded','retracted')`,
+		kind, key, scope))
+	if err == sql.ErrNoRows {
+		return Record{}, nil
+	}
+	if err != nil {
+		return Record{}, fmt.Errorf("memorai: read %s %s: %w", kind, key, err)
+	}
+	r.Evidence, err = facts.LoadEvidence(q, "records", r.Row)
+	return r, err
+}
+
+// validateCoords checks the kind, key and scope a Get, History or
+// Search coordinate must satisfy.
+func validateCoords(kind, key, scope string) error {
+	if !kinds[kind] {
+		return fmt.Errorf("memorai: invalid record kind %q", kind)
+	}
+	if !idRe.MatchString(key) {
+		return fmt.Errorf("memorai: invalid record key %q", key)
+	}
+	if scope != "" && scope != "global" && !repoScopeRe.MatchString(scope) {
+		return fmt.Errorf("memorai: invalid scope %q for record %s", scope, key)
+	}
+	return nil
+}
+
+// Get returns the current row of (kind, key, scope) with its
+// evidence. A record with no current row is an error naming it.
+func Get(d *db.DB, kind, key, scope string) (Record, error) {
+	if err := validateCoords(kind, key, scope); err != nil {
+		return Record{}, err
+	}
+	r, err := CurrentRow(d.SQL(), kind, key, scope)
+	if err != nil {
+		return Record{}, err
+	}
+	if r.Key == "" {
+		return Record{}, fmt.Errorf("memorai: no %s %s in %s", kind, key, scope)
+	}
+	return r, nil
+}
+
+// History returns every row of (kind, key, scope), newest first: the
+// current row plus the superseded and retracted rows it replaced
+// (supersede, never delete, design §4). A record that was never
+// stored is an error naming it.
+func History(d *db.DB, kind, key, scope string) ([]Record, error) {
+	if err := validateCoords(kind, key, scope); err != nil {
+		return nil, err
+	}
+	rows, err := d.SQL().Query(
+		`SELECT `+recordColumns+` FROM records WHERE kind=? AND key=? AND scope=? ORDER BY row DESC`,
+		kind, key, scope)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: read %s %s: %w", kind, key, err)
+	}
+	defer rows.Close()
+	var out []Record
+	for rows.Next() {
+		r, err := scanRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("memorai: no %s %s in %s", kind, key, scope)
+	}
+	for i := range out {
+		out[i].Evidence, err = facts.LoadEvidence(d.SQL(), "records", out[i].Row)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// recordRow is the JSON shape of a records row in audit Before/After
+// fields.
+type recordRow struct {
+	Row         int64  `json:"row"`
+	Kind        string `json:"kind"`
+	Key         string `json:"key"`
+	Scope       string `json:"scope"`
+	Text        string `json:"text"`
+	Question    string `json:"question"`
+	Reason      string `json:"reason"`
+	Outcome     string `json:"outcome"`
+	Conditions  string `json:"conditions"`
+	WhyChanged  string `json:"why_changed"`
+	SourceClass string `json:"source_class"`
+	Status      string `json:"status"`
+	DecidedBy   string `json:"decided_by"`
+	ValidFrom   string `json:"valid_from"`
+	ValidTo     string `json:"valid_to,omitempty"`
+	Supersedes  int64  `json:"supersedes,omitempty"`
+}
+
+func rowJSON(r Record) string {
+	b, _ := json.Marshal(recordRow{
+		Row: r.Row, Kind: r.Kind, Key: r.Key, Scope: r.Scope, Text: r.Text,
+		Question: r.Question, Reason: r.Reason, Outcome: r.Outcome,
+		Conditions: r.Conditions, WhyChanged: r.WhyChanged, SourceClass: r.SourceClass,
+		Status: r.Status, DecidedBy: r.DecidedBy, ValidFrom: r.ValidFrom,
+		ValidTo: r.ValidTo, Supersedes: r.Supersedes,
+	})
+	return string(b)
+}
+
+// AddTx stores r as the current row of (kind, key, scope), inside the
+// already open write transaction tx, and returns the change's audit
+// events: it reads the current row through tx, marks it superseded
+// with valid_to = now when the content changed (design §4), and
+// inserts the new row with its supersedes link and every evidence
+// row. A changed decision or lesson that replaces a current row must
+// say why it changed (Review Focus 1); notes and rules do not. The
+// stored status is always stated-unverified. An Add with the same
+// content as the current row is a no-op: zero changes, zero events.
+// The caller validates r with Validate and commits the transaction;
+// the events it returns commit the change and its audit rows together
+// (design §3). Exported so review can add the record inside its own
+// decision write, record set and item close in one transaction.
+func AddTx(tx *sql.Tx, actor string, r Record, now time.Time) (old Record, events []db.Event, err error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	validFrom := r.ValidFrom
+	if validFrom == "" {
+		validFrom = nowStr
+	}
+	scope := r.Scope
+	if scope == "" {
+		scope = "global"
+	}
+	const status = "stated-unverified"
+
+	// The current row is read inside the write transaction, not
+	// before it: Write begins IMMEDIATE, so concurrent Adds of the
+	// same record serialize on the write lock and each one sees the
+	// row the previous one committed. A read before the write let
+	// two concurrent Adds see the same "current"; the second then
+	// inserted a second current row and hit the records_current
+	// unique index (constraint failed).
+	cur, err := CurrentRow(tx, r.Kind, r.Key, scope)
+	if err != nil {
+		return old, nil, err
+	}
+	if cur.Key != "" && cur.Text == r.Text && cur.Question == r.Question &&
+		cur.Reason == r.Reason && cur.Outcome == r.Outcome && cur.Conditions == r.Conditions {
+		// Same content as current: a no-op — zero changes, zero
+		// events.
+		return cur, nil, nil
+	}
+	if cur.Key != "" && (r.Kind == "decision" || r.Kind == "lesson") && r.WhyChanged == "" {
+		return old, nil, fmt.Errorf("memorai: %s %s replaces an earlier one; say why it changed", r.Kind, r.Key)
+	}
+	supersedes := int64(0)
+	var superseded any // NULL for a first row: the FK only holds for existing rows
+	if cur.Key != "" {
+		superseded = cur.Row
+		supersedes = cur.Row
+		before := rowJSON(cur)
+		if _, err := tx.Exec(`UPDATE records SET status='superseded', valid_to=? WHERE row=?`,
+			nowStr, cur.Row); err != nil {
+			return old, nil, err
+		}
+		after := cur
+		after.Status = "superseded"
+		after.ValidTo = nowStr
+		events = append(events, db.Event{
+			Actor: actor, Op: "supersede", Table: "records",
+			RecordID: strconv.FormatInt(cur.Row, 10),
+			Before:   before, After: rowJSON(after),
+		})
+	}
+	res, err := tx.Exec(
+		`INSERT INTO records(kind, key, scope, text, question, reason, outcome, conditions, `+
+			`why_changed, source_class, status, decided_by, valid_from, supersedes) `+
+			`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.Kind, r.Key, scope, r.Text, r.Question, r.Reason, r.Outcome, r.Conditions,
+		r.WhyChanged, r.SourceClass, status, r.DecidedBy, validFrom, superseded)
+	if err != nil {
+		return old, nil, err
+	}
+	newRow, err := res.LastInsertId()
+	if err != nil {
+		return old, nil, err
+	}
+	newRecord := Record{
+		Kind: r.Kind, Key: r.Key, Scope: scope, Text: r.Text, Question: r.Question,
+		Reason: r.Reason, Outcome: r.Outcome, Conditions: r.Conditions,
+		WhyChanged: r.WhyChanged, SourceClass: r.SourceClass, Status: status,
+		DecidedBy: r.DecidedBy, ValidFrom: validFrom, Row: newRow, Supersedes: supersedes,
+	}
+	events = append(events, db.Event{
+		Actor: actor, Op: "set", Table: "records",
+		RecordID: strconv.FormatInt(newRow, 10), After: rowJSON(newRecord),
+	})
+	evEvents, err := facts.InsertEvidence(tx, actor, "records", newRow, r.SourceClass, r.Evidence, now)
+	if err != nil {
+		return old, nil, err
+	}
+	events = append(events, evEvents...)
+	return cur, events, nil
+}
+
+// Add stores r as the current row of (kind, key, scope). It validates
+// r with Validate, then in one Write runs AddTx: the current row
+// becomes superseded with valid_to = now (design §4), the new row and
+// its evidence are inserted, and the change and its audit events
+// commit together (design §3). A changed decision or lesson without
+// a WhyChanged is refused (Review Focus 1). An Add with the same
+// content as the current row is a no-op returning the old record: it
+// changes nothing, so it commits zero changes and adds no audit
+// event.
+func Add(d *db.DB, actor string, r Record, now time.Time) (Record, error) {
+	if err := Validate(r); err != nil {
+		return Record{}, err
+	}
+	var old Record
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var ev []db.Event
+		var werr error
+		old, ev, werr = AddTx(tx, actor, r, now)
+		return ev, werr
+	})
+	return old, err
+}
+
+// Current returns the current records of kind (all kinds when kind is
+// empty) whose scope is in scopes, sorted by kind, key, each with its
+// evidence.
+func Current(d *db.DB, kind string, scopes []string) ([]Record, error) {
+	if kind != "" && !kinds[kind] {
+		return nil, fmt.Errorf("memorai: invalid record kind %q", kind)
+	}
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+	query := `SELECT ` + recordColumns + ` FROM records WHERE status NOT IN ('superseded','retracted') ` +
+		`AND scope IN (` + placeholders(len(scopes)) + `) `
+	args := make([]any, 0, len(scopes)+1)
+	for _, s := range scopes {
+		args = append(args, s)
+	}
+	if kind != "" {
+		query += `AND kind=? `
+		args = append(args, kind)
+	}
+	query += `ORDER BY kind, key, scope`
+	rows, err := d.SQL().Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: list records: %w", err)
+	}
+	defer rows.Close()
+	var out []Record
+	for rows.Next() {
+		r, err := scanRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Evidence, err = facts.LoadEvidence(d.SQL(), "records", out[i].Row)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// matchExpr builds the FTS5 match expression for text: the
+// whitespace-separated terms, each a double-quoted string literal
+// (every embedded " doubled, the FTS5 string escape), joined by spaces
+// (implicit AND). Empty text matches nothing.
+func matchExpr(text string) string {
+	var terms []string
+	for _, term := range strings.Fields(text) {
+		terms = append(terms, `"`+strings.ReplaceAll(term, `"`, `""`)+`"`)
+	}
+	return strings.Join(terms, " ")
+}
+
+// Search finds the current records whose scope is in scopes and whose
+// indexed columns match every term of text, ranked by bm25 (best
+// first) and limited to limit rows. The scope and current-row filters
+// run in SQL before the ranking and the LIMIT, so rows out of scope
+// can never displace in-scope matches. Empty text or no scopes return
+// no results, no error.
+func Search(d *db.DB, text string, scopes []string, limit int) ([]Record, error) {
+	expr := matchExpr(text)
+	if expr == "" || len(scopes) == 0 {
+		return nil, nil
+	}
+	query := `SELECT ` + searchColumns + ` FROM records ` +
+		`JOIN records_fts ON records_fts.rowid = records.row ` +
+		`WHERE records_fts MATCH ? AND records.status NOT IN ('superseded','retracted') ` +
+		`AND records.scope IN (` + placeholders(len(scopes)) + `) ` +
+		`ORDER BY bm25(records_fts) LIMIT ?`
+	args := make([]any, 0, len(scopes)+2)
+	args = append(args, expr)
+	for _, s := range scopes {
+		args = append(args, s)
+	}
+	args = append(args, limit)
+	rows, err := d.SQL().Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: search records: %w", err)
+	}
+	defer rows.Close()
+	var out []Record
+	for rows.Next() {
+		r, err := scanRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Evidence, err = facts.LoadEvidence(d.SQL(), "records", out[i].Row)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// placeholders renders n "?"s joined by commas.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}

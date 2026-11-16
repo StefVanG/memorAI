@@ -86,4 +86,50 @@ CREATE TABLE review_items(
 
 CREATE UNIQUE INDEX review_open ON review_items(fact_key) WHERE state='open';
 `,
+	`
+CREATE TABLE records(
+	row INTEGER PRIMARY KEY,
+	kind TEXT NOT NULL CHECK(kind IN ('note','decision','lesson','rule')),
+	key TEXT NOT NULL,
+	scope TEXT NOT NULL DEFAULT 'global',
+	text TEXT NOT NULL,                 -- note text / decision choice / lesson: what was tried / rule text
+	question TEXT NOT NULL DEFAULT '',  -- decision
+	reason TEXT NOT NULL DEFAULT '',    -- decision reason / lesson: why it failed or worked
+	outcome TEXT NOT NULL DEFAULT '',   -- lesson
+	conditions TEXT NOT NULL DEFAULT '',-- lesson
+	why_changed TEXT NOT NULL DEFAULT '',
+	source_class TEXT NOT NULL CHECK(source_class IN ('S1','S2','S3')),
+	status TEXT NOT NULL CHECK(status IN ('verified','stated-unverified','disputed','superseded','retracted')),
+	decided_by TEXT NOT NULL DEFAULT '',
+	valid_from TEXT NOT NULL,
+	valid_to TEXT,
+	supersedes INTEGER REFERENCES records(row)
+);
+CREATE UNIQUE INDEX records_current ON records(kind, key, scope) WHERE status NOT IN ('superseded','retracted');
+CREATE VIRTUAL TABLE records_fts USING fts5(key, text, question, reason, outcome, conditions, content='records', content_rowid='row');
+CREATE TRIGGER records_ai AFTER INSERT ON records BEGIN
+	INSERT INTO records_fts(rowid, key, text, question, reason, outcome, conditions)
+		VALUES (new.row, new.key, new.text, new.question, new.reason, new.outcome, new.conditions);
+END;
+CREATE TRIGGER records_ad AFTER DELETE ON records BEGIN
+	INSERT INTO records_fts(records_fts, rowid, key, text, question, reason, outcome, conditions)
+		VALUES ('delete', old.row, old.key, old.text, old.question, old.reason, old.outcome, old.conditions);
+END;
+CREATE TRIGGER records_au AFTER UPDATE ON records BEGIN
+	INSERT INTO records_fts(records_fts, rowid, key, text, question, reason, outcome, conditions)
+		VALUES ('delete', old.row, old.key, old.text, old.question, old.reason, old.outcome, old.conditions);
+	INSERT INTO records_fts(rowid, key, text, question, reason, outcome, conditions)
+		VALUES (new.row, new.key, new.text, new.question, new.reason, new.outcome, new.conditions);
+END;
+ALTER TABLE review_items ADD COLUMN target TEXT NOT NULL DEFAULT 'fact';
+ALTER TABLE review_items ADD COLUMN scope TEXT NOT NULL DEFAULT 'global';
+ALTER TABLE review_items ADD COLUMN base_row INTEGER NOT NULL DEFAULT 0;
+DROP INDEX review_open;
+CREATE UNIQUE INDEX review_open ON review_items(target, fact_key, scope) WHERE state='open';
+`,
 }
+
+// SchemaV1 returns the migration-1 SQL. Exported for tests in other
+// packages that create a version-1 database by hand before opening it
+// with the current code (the migration-2 test in package records).
+func SchemaV1() string { return migrations[0] }
