@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"math/rand"
 	"strings"
 	"testing"
 )
@@ -126,6 +127,59 @@ func TestCleanDropsEachClass(t *testing.T) {
 				if strings.Contains(got, part) {
 					t.Fatalf("Clean leaked canary %q in %q", part, got)
 				}
+			}
+		})
+	}
+
+	// slashed-base64: a base64 blob that contains a "/" must still be
+	// caught even though rules (a)/(b) now judge "/"-separated
+	// segments. A neutral prefix keeps the drop in the uncertain class
+	// (an "api_key=" prefix would be swallowed by the certain
+	// assignment rule instead).
+	t.Run("slashed-base64", func(t *testing.T) {
+		var tok string
+		for seed := 7; seed < 7+1000; seed++ {
+			r := rand.New(rand.NewSource(int64(seed)))
+			var raw [30]byte
+			r.Read(raw[:])
+			cand := base64.StdEncoding.EncodeToString(raw[:])
+			if strings.Contains(cand, "/") && strings.ContainsAny(cand, "0123456789") {
+				tok = cand
+				break
+			}
+		}
+		if tok == "" {
+			t.Fatal("no base64 blob with a slash and a digit found in 1000 seeds")
+		}
+		got, d := Clean("attachment: " + tok)
+		if strings.Contains(got, tok) {
+			t.Fatalf("Clean leaked token in %q", got)
+		}
+		if d.Uncertain < 1 {
+			t.Fatalf("Dropped = %+v, want Uncertain >= 1", d)
+		}
+	})
+}
+
+// TestCleanKeepsIdentifiersAndPaths: identifiers and paths are not
+// secrets. Long letters-only names, plain paths, module paths and
+// date-stamped spec paths come back unchanged with nothing dropped.
+func TestCleanKeepsIdentifiersAndPaths(t *testing.T) {
+	cases := []string{
+		"run TestRestoreRefusesDeclaredSizeLargerThanData again",
+		"see /Users/xyzabc/Documents/Foundation/StefVanG/memorAI/ for it",
+		"open /Users/x/Foundation/org/executor/docs/specs/2026-11-02-memorai-open-brief.md now",
+		"the key lives in github.com/StefVanG/memorai/internal/store today",
+		"it should pass TestLoadConfigReviewFallbackMinutesDefault now",
+	}
+	for _, text := range cases {
+		t.Run(text, func(t *testing.T) {
+			got, d := Clean(text)
+			if got != text {
+				t.Fatalf("Clean changed non-secret text:\n got %q\nwant %q", got, text)
+			}
+			if d != (Dropped{}) {
+				t.Fatalf("Dropped = %+v, want zero", d)
 			}
 		})
 	}

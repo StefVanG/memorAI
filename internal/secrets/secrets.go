@@ -180,34 +180,66 @@ func mergeSpans(in []span) []span {
 	return out
 }
 
-// uncertain reports whether tok is likely a credential: (a) within 40
-// chars of a context word, at 3.5 bits/char of entropy or more;
-// (b) out of context, at 4.3 bits/char or more and mixing upper,
-// lower and digits; (c) standard base64 of 40+ chars that decodes to
-// at least 50% non-printable bytes.
+// uncertain reports whether tok is likely a credential. Identifiers
+// and paths are not secrets, and a path's entropy comes from joining
+// its pieces, so rules (a) and (b) are judged on each "/"-separated
+// segment of the token; random tokens of 24 or more chars almost
+// always contain a digit, so a segment is considered only when it is
+// at least 24 chars and mixes digits and letters. When any segment
+// matches, the whole token is dropped as one span.
+//
+// (a) a segment within 40 chars of a context word, at 3.5 bits/char
+// of entropy or more; (b) a segment out of context, at 4.3 bits/char
+// or more and mixing upper, lower and digits; (c) the whole token as
+// standard base64 of 40+ chars that mixes digits and letters and
+// decodes to at least 50% non-printable bytes.
 func uncertain(tok, before string) bool {
 	if len(before) > 40 {
 		before = before[len(before)-40:]
 	}
-	h := shannon(tok)
-	if nearKeyword(before) && h >= 3.5 {
-		return true
-	}
-	var upper, lower, digit bool
-	for i := 0; i < len(tok); i++ {
-		switch c := tok[i]; {
-		case c >= 'A' && c <= 'Z':
-			upper = true
-		case c >= 'a' && c <= 'z':
-			lower = true
-		case c >= '0' && c <= '9':
-			digit = true
+	near := nearKeyword(before)
+	for _, seg := range strings.Split(tok, "/") {
+		if len(seg) < 24 || !hasDigitAndLetter(seg) {
+			continue
+		}
+		h := shannon(seg)
+		if near && h >= 3.5 {
+			return true
+		}
+		var upper, lower, digit bool
+		for i := 0; i < len(seg); i++ {
+			switch c := seg[i]; {
+			case c >= 'A' && c <= 'Z':
+				upper = true
+			case c >= 'a' && c <= 'z':
+				lower = true
+			case c >= '0' && c <= '9':
+				digit = true
+			}
+		}
+		if h >= 4.3 && upper && lower && digit {
+			return true
 		}
 	}
-	if h >= 4.3 && upper && lower && digit {
-		return true
-	}
 	return opaqueBase64(tok)
+}
+
+// hasDigitAndLetter reports whether s contains at least one ASCII
+// digit and at least one ASCII letter.
+func hasDigitAndLetter(s string) bool {
+	var digit, letter bool
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			digit = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			letter = true
+		}
+		if digit && letter {
+			return true
+		}
+	}
+	return false
 }
 
 func nearKeyword(before string) bool {
@@ -239,9 +271,11 @@ func shannon(s string) float64 {
 }
 
 // opaqueBase64 reports whether tok is standard base64 of 40 or more
-// chars that decodes to at least half non-printable bytes.
+// chars that decodes to at least half non-printable bytes. It also
+// requires a digit and a letter: a pure-letter blob is
+// indistinguishable from a long identifier.
 func opaqueBase64(tok string) bool {
-	if len(tok) < 40 || !b64Re.MatchString(tok) {
+	if len(tok) < 40 || !hasDigitAndLetter(tok) || !b64Re.MatchString(tok) {
 		return false
 	}
 	raw, err := base64.StdEncoding.DecodeString(tok)
