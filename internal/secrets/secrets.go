@@ -4,8 +4,11 @@
 package secrets
 
 import (
+	"encoding/base64"
+	"math"
 	"regexp"
 	"sort"
+	"strings"
 )
 
 // Match reports one detected pattern. Start and End are byte offsets
@@ -63,4 +66,193 @@ func Redact(text string) string {
 		return "[hidden]"
 	}
 	return text
+}
+
+// Dropped counts the spans Clean removed, by class.
+type Dropped struct {
+	Certain   int // known patterns, including PEM blocks
+	Uncertain int // high-entropy tokens
+}
+
+const droppedSpan = "[dropped]"
+
+type span struct {
+	start   int
+	end     int
+	certain bool
+}
+
+var (
+	// pemBeginRe captures the label of a PEM private-key header. The
+	// footer is searched separately for the same label: RE2 has no
+	// backreferences.
+	pemBeginRe = regexp.MustCompile(`-----BEGIN ([A-Z ]*PRIVATE KEY)-----`)
+
+	// tokenRe is the maximal run of characters a secret token is
+	// made of.
+	tokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]+`)
+
+	// Kept shapes: commit IDs and digests, and UUIDs, are legitimate
+	// identifiers, never secret tokens.
+	hexDigestRe = regexp.MustCompile(`^[0-9a-f]{40}$|^[0-9a-f]{64}$`)
+	uuidRe      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+	// b64Re is standard base64 with optional padding, no dash or
+	// underscore.
+	b64Re = regexp.MustCompile(`^[A-Za-z0-9+/]+={0,2}$`)
+)
+
+// contextWords near a token suggest the token is a credential.
+var contextWords = []string{
+	"key", "token", "secret", "pass", "auth", "bearer", "credential", "cookie",
+}
+
+// Clean returns text with each secret span replaced by [dropped], and
+// the count of spans dropped per class. Certain spans are the known
+// patterns plus whole PEM private-key blocks; uncertain spans are
+// high-entropy tokens. Overlapping spans merge into one. Values are
+// never kept in redacted form: they are dropped and counted.
+func Clean(text string) (string, Dropped) {
+	var spans []span
+	for _, m := range Find(text) {
+		spans = append(spans, span{start: m.Start, end: m.End, certain: true})
+	}
+	for _, m := range pemBeginRe.FindAllStringSubmatchIndex(text, -1) {
+		label := text[m[2]:m[3]]
+		footer := regexp.MustCompile(`-----END ` + regexp.QuoteMeta(label) + `-----`)
+		if em := footer.FindStringIndex(text[m[1]:]); em != nil {
+			spans = append(spans, span{start: m[0], end: m[1] + em[1], certain: true})
+		}
+	}
+	for _, idx := range tokenRe.FindAllStringIndex(text, -1) {
+		tok := text[idx[0]:idx[1]]
+		if len(tok) < 24 || hexDigestRe.MatchString(tok) || uuidRe.MatchString(tok) {
+			continue
+		}
+		if uncertain(tok, text[:idx[0]]) {
+			spans = append(spans, span{start: idx[0], end: idx[1]})
+		}
+	}
+	spans = mergeSpans(spans)
+
+	var d Dropped
+	var b strings.Builder
+	b.Grow(len(text))
+	last := 0
+	for _, sp := range spans {
+		if sp.certain {
+			d.Certain++
+		} else {
+			d.Uncertain++
+		}
+		b.WriteString(text[last:sp.start])
+		b.WriteString(droppedSpan)
+		last = sp.end
+	}
+	b.WriteString(text[last:])
+	return b.String(), d
+}
+
+// mergeSpans sorts spans and merges overlapping ones; a merged span is
+// certain when any of its parts is certain.
+func mergeSpans(in []span) []span {
+	if len(in) == 0 {
+		return nil
+	}
+	sort.Slice(in, func(i, j int) bool {
+		if in[i].start != in[j].start {
+			return in[i].start < in[j].start
+		}
+		return in[i].end > in[j].end
+	})
+	out := []span{in[0]}
+	for _, sp := range in[1:] {
+		last := &out[len(out)-1]
+		if sp.start < last.end {
+			if sp.end > last.end {
+				last.end = sp.end
+			}
+			last.certain = last.certain || sp.certain
+		} else {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// uncertain reports whether tok is likely a credential: (a) within 40
+// chars of a context word, at 3.5 bits/char of entropy or more;
+// (b) out of context, at 4.3 bits/char or more and mixing upper,
+// lower and digits; (c) standard base64 of 40+ chars that decodes to
+// at least 50% non-printable bytes.
+func uncertain(tok, before string) bool {
+	if len(before) > 40 {
+		before = before[len(before)-40:]
+	}
+	h := shannon(tok)
+	if nearKeyword(before) && h >= 3.5 {
+		return true
+	}
+	var upper, lower, digit bool
+	for i := 0; i < len(tok); i++ {
+		switch c := tok[i]; {
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= '0' && c <= '9':
+			digit = true
+		}
+	}
+	if h >= 4.3 && upper && lower && digit {
+		return true
+	}
+	return opaqueBase64(tok)
+}
+
+func nearKeyword(before string) bool {
+	lb := strings.ToLower(before)
+	for _, w := range contextWords {
+		if strings.Contains(lb, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// shannon is the byte entropy of s in bits per character.
+func shannon(s string) float64 {
+	n := len(s)
+	var c [256]int
+	for i := 0; i < n; i++ {
+		c[s[i]]++
+	}
+	h := 0.0
+	for _, k := range c {
+		if k == 0 {
+			continue
+		}
+		p := float64(k) / float64(n)
+		h -= p * math.Log2(p)
+	}
+	return h
+}
+
+// opaqueBase64 reports whether tok is standard base64 of 40 or more
+// chars that decodes to at least half non-printable bytes.
+func opaqueBase64(tok string) bool {
+	if len(tok) < 40 || !b64Re.MatchString(tok) {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(tok)
+	if err != nil {
+		return false
+	}
+	non := 0
+	for _, b := range raw {
+		if b < 0x20 || b > 0x7e {
+			non++
+		}
+	}
+	return non*2 >= len(raw)
 }

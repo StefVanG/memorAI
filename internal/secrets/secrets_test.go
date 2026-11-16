@@ -1,6 +1,10 @@
 package secrets
 
 import (
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
@@ -67,5 +71,112 @@ func TestRedact(t *testing.T) {
 	}
 	if got := Redact("8080"); got != "8080" {
 		t.Fatalf("Redact(plain) = %q, want 8080", got)
+	}
+}
+
+// TestCleanDropsEachClass plants one canary per class: a whole PEM
+// block (certain), a context token, a high-entropy token and a
+// base64 blob (uncertain). Each canary is gone from the result,
+// replaced by a single [dropped], and Dropped counts it in its own
+// class.
+func TestCleanDropsEachClass(t *testing.T) {
+	// Canary bodies are built at runtime so no source line itself
+	// carries a secret: this repo will be public.
+	pem := "-----BEGIN " + "RSA PRIVATE KEY-----\n" +
+		"MIIEpAIBAAKCAQEA7v5x\nqR3mT8wY1zB4cD6fG9hJ\n" +
+		"-----END " + "RSA PRIVATE KEY-----"
+
+	contextToken := "a1b2c3d4e5f6g7h8i9j0k1l2" // 12 distinct pairs: H = log2(12) ~ 3.59
+
+	entropyToken := "Xk9Lm2Np4Qr7St1Uv6Wz8Yb3Cd" // 26 distinct chars: H = log2(26) ~ 4.7
+
+	var raw [36]byte
+	for i := range raw {
+		raw[i] = byte(i) // 0x00-0x1f are non-printable: 32 of 36 bytes
+	}
+	blob := base64.StdEncoding.EncodeToString(raw[:]) // 48 chars, decodes 89% non-printable
+
+	cases := []struct {
+		name    string
+		text    string
+		certain int
+		uncert  int
+	}{
+		{"pem", "key material follows:\n" + pem + "\nend of material", 1, 0},
+		{"context", "my key: " + contextToken, 0, 1},
+		{"entropy", "the checksum was " + entropyToken, 0, 1},
+		{"base64", "attachment: " + blob, 0, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, d := Clean(tc.text)
+			if strings.Count(got, "[dropped]") != 1 {
+				t.Fatalf("Clean(%q) = %q, want exactly one [dropped]", tc.text, got)
+			}
+			if d.Certain != tc.certain || d.Uncertain != tc.uncert {
+				t.Fatalf("Dropped = %+v, want {Certain: %d, Uncertain: %d}", d, tc.certain, tc.uncert)
+			}
+			for _, part := range []string{
+				"MIIEpAIBAAKCAQEA7v5x",
+				"RSA PRIVATE KEY",
+				contextToken,
+				entropyToken,
+				blob,
+			} {
+				if strings.Contains(got, part) {
+					t.Fatalf("Clean leaked canary %q in %q", part, got)
+				}
+			}
+		})
+	}
+}
+
+// TestCleanKeepsLegitTokens: commit IDs, digests, UUIDs, file paths,
+// credential-free URLs and prose pass through with nothing dropped.
+func TestCleanKeepsLegitTokens(t *testing.T) {
+	var csum = sha1.Sum(nil)
+	commit := hex.EncodeToString(csum[:])
+	var dsum = sha256.Sum256(nil)
+	digest := hex.EncodeToString(dsum[:])
+	uuid := "550e8400-e29b-41d4-a716-446655440000"
+	path := "/Users/x/Documents/Foundation/StefVanG/memorAI/internal/history/history.go"
+	url := "https://github.com/org/repo"
+
+	text := "commit " + commit + " and digest " + digest +
+		" with id " + uuid +
+		" at " + path +
+		" and repo url " + url
+	got, d := Clean(text)
+	if got != text {
+		t.Fatalf("Clean changed legit text:\n got %q\nwant %q", got, text)
+	}
+	if d != (Dropped{}) {
+		t.Fatalf("Dropped = %+v, want zero", d)
+	}
+}
+
+// TestCleanIdempotent: a second clean pass over cleaned text changes
+// nothing, so Clean can be applied at every boundary.
+func TestCleanIdempotent(t *testing.T) {
+	pem := "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7v5x\n-----END " + "RSA PRIVATE KEY-----"
+	var raw [36]byte
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	text := "commit abc123 and my key: " + "a1b2c3d4e5f6g7h8i9j0k1l2" +
+		" plus " + "Xk9Lm2Np4Qr7St1Uv6Wz8Yb3Cd" +
+		" and " + base64.StdEncoding.EncodeToString(raw[:]) +
+		"\n" + pem
+
+	once, d1 := Clean(text)
+	twice, d2 := Clean(once)
+	if twice != once {
+		t.Fatalf("Clean is not idempotent:\n first %q\n second %q", once, twice)
+	}
+	if d2 != (Dropped{}) {
+		t.Fatalf("second pass dropped %+v, want zero", d2)
+	}
+	if d1.Certain != 1 || d1.Uncertain != 3 {
+		t.Fatalf("Dropped = %+v, want {Certain: 1, Uncertain: 3}", d1)
 	}
 }
