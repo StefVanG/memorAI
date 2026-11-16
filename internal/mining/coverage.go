@@ -1,6 +1,7 @@
 // Package mining is pass 1 over the world's sources (design §7):
-// this file covers the agent session history; later tasks add the
-// instruction and memory files and the repos' mistake signals. It is
+// this file covers the agent session history; from task 4 on the
+// instruction and memory files are sources too (files.go); the
+// repos' mistake signals arrive in a later task. It is
 // read-only over the world: sources are only read, and everything it
 // writes — the coverage state, and from task 3 on the mined review
 // proposals — goes to the data home through db.Write. When the
@@ -41,7 +42,10 @@ const (
 // and the session file's path for failed ones: a session that cannot
 // be parsed yields no id, so its path is the only identity it has.
 // When a failed session later parses, its row moves from the path key
-// to the fingerprint key in one write.
+// to the fingerprint key in one write. For the file sources (task 4)
+// the source is file:<path relative to the user's home> for a file
+// (or the pattern, as written, for a no-match pattern), and the
+// digest is the file's SHA-256 (empty when the file was never read).
 type covRow struct {
 	Source           string `json:"source"`
 	Kind             string `json:"kind"`
@@ -75,11 +79,16 @@ type Options struct {
 // counts the sources that share a session id with a longer file (or a
 // file whose path sorts last on a tie): they are not processed and
 // not written, because the winner already carries their content.
-// With extraction on, Candidates counts the marked user sentences
-// the extractor produced, Proposed the ones proposed as mined review
-// items, DroppedCandidates the ones the secret cleaning dropped, and
+// Sources also counts the file sources discovered in the file phase
+// (task 4): the matched instruction and memory files, the patterns
+// that matched no file and the files that vanished since the last
+// run. With extraction on, Candidates counts the marked user
+// sentences the extractor produced and the file units, Proposed the
+// ones proposed as mined review items (retractions included),
+// DroppedCandidates the ones the secret cleaning dropped, and
 // TurnSkips the user turns and lines the extractor skipped, by
-// reason.
+// reason, plus the file lines and files skipped by the opening
+// rules and the unit extraction.
 type Report struct {
 	Sources           int            // sources discovered
 	Parsed            int            // rows written as parsed
@@ -147,18 +156,26 @@ type Summary struct {
 // sources left to process are recorded as pending (reason queue
 // full), resumed by a later run.
 //
+// The file phase (phase 2, task 4) runs after the sessions, when
+// userHome is given: the configured instruction files (source class
+// S2, user-written) and memory files (source class S3, model-written)
+// are read as sources through the same coverage table (kind file),
+// the same mined path and the same run caps — the file sources
+// continue the sessions' processed count and queue-full state. A
+// pattern that matches no file is recorded skipped with reason no
+// match; a file the opening check refuses (a symlink, never a
+// credential path, over the size cap) is skipped and counted, never
+// read; an unchanged file (same SHA-256 digest) is left alone. When
+// a file changes or is removed, the current records backed only by
+// it whose quoted line is gone are sent back to review as
+// retractions through the mined path (see files.go).
+//
 // Every row and the last-run settings (time, discovered count,
 // duplicates count, root errors) are audited. The function never
 // returns a partial error from a source: a read failure becomes the
 // source's failed state, and a root it cannot read is a root error,
 // not a stop.
 func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time.Time) (Report, error) {
-	// userHome is the user's home folder: file sources and
-	// home_file evidence are relative to it (tasks 3-5). It is
-	// carried here so the later tasks need not change the
-	// signature.
-	_ = userHome
-
 	stored, err := readCoverage(d)
 	if err != nil {
 		return Report{}, err
@@ -442,7 +459,21 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 		}
 	}
 
-	if err := writeRunSettings(d, len(metas), rep.Duplicates, rep.RootErrors, nowStr); err != nil {
+	// The file phase (phase 2, task 4): the instruction and memory
+	// files are sources in their own right, read after the sessions
+	// through the same coverage table, the same mined path and the
+	// same run caps. A userHome of "" (no home to look under) skips
+	// it: the sessions alone are covered.
+	discovered := len(metas)
+	if userHome != "" {
+		if n, err := filePhase(d, cfg, userHome, stored, opt, now, &rep, &processed, &queueFull); err != nil {
+			return rep, err
+		} else {
+			discovered += n
+		}
+	}
+
+	if err := writeRunSettings(d, discovered, rep.Duplicates, rep.RootErrors, nowStr); err != nil {
 		return rep, err
 	}
 	return rep, nil

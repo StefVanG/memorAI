@@ -278,6 +278,43 @@ memorai restore --check
   are recorded `pending` (reason `queue full`), resumed by the next
   run — `memorai pending --mined` and `memorai coverage` show the
   queue and the remaining sources.
+
+  After the sessions, `backfill` also reads the file sources: the
+  instruction files you write (source class S2) and the agents'
+  native memory files (source class S3 — written by a model, not
+  you), listed in `instruction_files` and `memory_files` (the config
+  table, below). Each file is one coverage row under
+  `file:<path relative to your home>` with the file's SHA-256
+  digest; a pattern that matches no file gets its own row
+  `skipped` (reason `no match`) — a missing file is visible, never
+  silently absent — and a file that appears later supersedes its
+  pattern's no-match row. Opening is the ingest boundary: a symlink
+  is skipped and counted, never read, credential paths (`.env*`,
+  `*.pem`, `*.key`, …) are never opened, and a file over 1 MiB is
+  skipped (`too large`). After the secret cleaning, an instruction
+  file yields a unit per list item and per non-heading paragraph
+  line of at least 20 chars, a memory file list items only; fenced
+  code blocks and memorAI's own startup snippet are skipped and
+  counted. A rule or decision marker on a unit gives that kind, any
+  other unit a rule (instruction file) or a note (memory file); each
+  unit goes through the mined path with its own `home_file`
+  evidence — the relative path, the file's fingerprint, the line and
+  the cleaned line as quote — so the same caps and the same
+  idempotency apply: an unchanged file is not re-read, a unit already
+  stored is never proposed again, and at `mining_queue_max` the
+  remaining files stay `pending` (reason `queue full`).
+
+  When a file changes or is removed, the current records backed only
+  by it — every piece of evidence a `home_file` of that file — whose
+  quoted line is gone are sent back to review as retractions
+  (proposer `memorai-mining`, deduplicated like every mined item, so
+  a rejection is remembered): the proposal carries the record with
+  the retracted status and the reason naming the file. Approving it
+  marks the current row `retracted`, supersede-style with
+  `valid_to`: the record leaves the current view, not the store —
+  `memorai query` still finds it, shown as retracted. A rejected
+  retraction is kept as is: the record stays current until the next
+  change of the file.
 - `coverage` summarises the coverage table — the source count, the
   counts per kind, adapter, state and reason, and the totals of the
   dropped secret spans — and ends with the verdict: `coverage:
@@ -501,6 +538,8 @@ mode serialises the writers. It is never pushed.
 | `mining_max_turn_chars` | The longest user turn the extractor reads; a longer turn is probably pasted and is skipped (`long_turn`, default 2000; 0 keeps the default). |
 | `mining_skip_prefixes` | User-turn prefixes that are program-driven prompts (a slash command, an automation): a turn starting with one is skipped (`skip_prefix`). Default: empty. |
 | `mining_queue_max` | The most mined items open at once before the backfill stops proposing and leaves the remaining sources pending (reason `queue full`), resumed by the next run (default 200; 0 keeps the default). |
+| `instruction_files` | The paths or globs of the instruction files you write (source class S2) that `backfill` reads as sources after the sessions: under your home, `~` allowed, `*` matching within one path component. A pattern matching no file is recorded `skipped` (reason `no match`), never silently absent. Default: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.qwen/QWEN.md`. |
+| `memory_files` | The paths or globs of the agents' native memory files (source class S3 — written by a model, not you), same syntax and rules as `instruction_files`. Default: `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/MEMORY.md`, `~/.codex/memories/memory_summary.md`, `~/.codex/memories/raw_memories.md`, `~/.qwen/memories/*.md`, `~/.qwen/memories/*/*.md`. The codex rollout summaries are deliberately not a source: they are per-session summaries, read by the next phase. |
 | `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes` — and, for the mined candidates, at once: a mined item waits only for this client. Empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |

@@ -164,6 +164,42 @@ func TestCandidateSecretDropped(t *testing.T) {
 	}
 }
 
+// TestMinedKeyWithSecretLikeSlug: the mined key is built from the
+// user's own words, and a slug can form a secret pattern of its own
+// (the word "sk" followed by dash-joined words looks like an
+// openai-style key): the key must not match one, or the proposal is
+// refused and the whole run aborts. Such a candidate falls back to
+// the pattern-free key mined-<hash6> and is proposed as usual.
+func TestMinedKeyWithSecretLikeSlug(t *testing.T) {
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	sid := "cccccccc-0000-4000-8000-000000000003"
+	const line = "Sk deploy rollback procedure always runs before release."
+	writeSession(t, root, "c.jsonl", sid, []string{line})
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, testNow())
+	if err != nil {
+		t.Fatalf("Backfill (the key would have matched a secret pattern): %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 {
+		t.Fatalf("report = %+v, want 1 candidate, 1 proposed", rep)
+	}
+	items := openReviewItems(t, d)
+	if len(items) != 1 {
+		t.Fatalf("open items = %d, want 1", len(items))
+	}
+	if items[0].Record.Text != line {
+		t.Errorf("record text = %q, want the sentence", items[0].Record.Text)
+	}
+	// The key carries no secret pattern and no slug: the fallback.
+	if secrets.Contains(items[0].FactKey) {
+		t.Errorf("key %q matches a secret pattern", items[0].FactKey)
+	}
+	if !strings.HasPrefix(items[0].FactKey, "mined-") {
+		t.Errorf("key = %q, want the pattern-free mined- fallback", items[0].FactKey)
+	}
+}
+
 // TestBackfillIdempotentAndRejectedRemembered (review focus 3): a
 // second run over unchanged history proposes nothing; a rejected
 // candidate is remembered and never proposed again; a session that

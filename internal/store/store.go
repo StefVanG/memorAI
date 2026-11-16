@@ -76,6 +76,20 @@ type Config struct {
 	// a decision frees a slot (phase 2, task 3). Zero keeps the
 	// built-in default (200).
 	MiningQueueMax int `json:"mining_queue_max"`
+	// InstructionFiles are the paths or globs of the instruction
+	// files the user writes (source class S2), under the user's
+	// home: ~ allowed, * matching within one path component
+	// (phase 2, task 4). The backfill reads them as sources after
+	// the sessions (design §2, phase 2). Default: the three agent
+	// instruction files.
+	InstructionFiles []string `json:"instruction_files"`
+	// MemoryFiles are the paths or globs of the agents' native
+	// memory files (source class S3: written by a model, not the
+	// user), same syntax and rules as instruction_files. Default:
+	// the claude projects' memories, the codex memory files and
+	// the qwen memories; the codex rollout summaries are not a
+	// source — the next phase (chat summaries) reads them.
+	MemoryFiles []string `json:"memory_files"`
 }
 
 // HistoryRoot is one entry of the config's history key: the adapter
@@ -89,6 +103,7 @@ type HistoryRoot struct {
 	Path    string `json:"-"`
 }
 
+// defaultConfig returns the config a fresh data home carries.
 func defaultConfig() Config {
 	return Config{
 		GraduationThreshold:   10,
@@ -102,8 +117,37 @@ func defaultConfig() Config {
 			{Adapter: "codex", Root: "~/.codex/archived_sessions"},
 			{Adapter: "qwen-code", Root: "~/.qwen/projects"},
 		},
+		// The default file sources (phase 2, task 4): a config that
+		// does not list either key keeps these — the backfill
+		// applies them, so a missing root shows up as a no-match
+		// coverage row, never silently absent.
+		InstructionFiles: DefaultInstructionFiles,
+		MemoryFiles:      DefaultMemoryFiles,
 	}
 }
+
+// DefaultInstructionFiles and DefaultMemoryFiles are the file source
+// patterns of a fresh config (phase 2, task 4): the instruction
+// files the user writes (S2) and the agents' native memory files
+// (S3), under the user's home, ~ allowed, * matching within one path
+// component. The codex rollout summaries are deliberately not a
+// source: they are per-session summaries, and the next phase (chat
+// summaries) reads them.
+var (
+	DefaultInstructionFiles = []string{
+		"~/.claude/CLAUDE.md",
+		"~/.codex/AGENTS.md",
+		"~/.qwen/QWEN.md",
+	}
+	DefaultMemoryFiles = []string{
+		"~/.claude/projects/*/memory/*.md",
+		"~/.codex/memories/MEMORY.md",
+		"~/.codex/memories/memory_summary.md",
+		"~/.codex/memories/raw_memories.md",
+		"~/.qwen/memories/*.md",
+		"~/.qwen/memories/*/*.md",
+	}
+)
 
 // configKeys is the complete set of keys config.json may carry.
 // Anything else — including the keys the phase-0 rework removed — is
@@ -124,6 +168,8 @@ var configKeys = map[string]bool{
 	"mining_max_turn_chars":   true,
 	"mining_skip_prefixes":    true,
 	"mining_queue_max":        true,
+	"instruction_files":       true,
+	"memory_files":            true,
 }
 
 // miningMarkerKinds are the marker kinds mining_markers may carry
@@ -460,6 +506,42 @@ func LoadConfig(home string) (Config, error) {
 	for _, prefix := range cfg.MiningSkipPrefixes {
 		if prefix == "" {
 			return cfg, fmt.Errorf("memorai: config.json: mining_skip_prefixes carries an empty prefix")
+		}
+	}
+	// instruction_files and memory_files: patterns under the
+	// user's home, ~ allowed, * within one component (phase 2,
+	// task 4). An empty pattern, a ~user/ style one, or one that
+	// leaves the home is a config error naming the key — the
+	// files are read under the ingest boundary's rules (design §8).
+	userHome, herr := os.UserHomeDir()
+	if herr != nil {
+		return cfg, herr
+	}
+	userHome = filepath.Clean(userHome)
+	for _, list := range []struct {
+		name string
+		pats []string
+	}{
+		{"instruction_files", cfg.InstructionFiles},
+		{"memory_files", cfg.MemoryFiles},
+	} {
+		for _, p := range list.pats {
+			if p == "" {
+				return cfg, fmt.Errorf("memorai: config.json: %s carries an empty pattern", list.name)
+			}
+			if p == "~" || strings.HasPrefix(p, "~/") {
+				continue
+			}
+			if strings.HasPrefix(p, "~") {
+				return cfg, fmt.Errorf("memorai: config.json: %s: %q must start with ~ or ~/", list.name, p)
+			}
+			expanded := p
+			if !filepath.IsAbs(expanded) {
+				expanded = filepath.Join(userHome, expanded)
+			}
+			if cleaned := filepath.Clean(expanded); cleaned != userHome && !strings.HasPrefix(cleaned, userHome+string(filepath.Separator)) {
+				return cfg, fmt.Errorf("memorai: config.json: %s: %q is not under the user's home", list.name, p)
+			}
 		}
 	}
 	return cfg, nil

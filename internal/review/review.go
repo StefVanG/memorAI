@@ -677,11 +677,21 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 			if err := records.Validate(it.Record); err != nil {
 				return nil, err
 			}
-			// The approver is the second party that decided the
-			// change: record who made the decision, not only who
-			// proposed it.
-			it.Record.DecidedBy = decidedBy
-			_, changeEvents, err = records.AddTx(tx, decidedBy, it.Record, now)
+			if it.Record.Status == "retracted" {
+				// A retraction proposal (phase 2, task 4): the
+				// record's only backing source line changed or was
+				// removed. The approval marks the current row
+				// retracted — supersede-style, with valid_to — so
+				// the record leaves the current view, not the
+				// store.
+				_, changeEvents, err = records.RetractTx(tx, decidedBy, it.Record.Kind, it.Record.Key, it.Record.Scope, now)
+			} else {
+				// The approver is the second party that decided the
+				// change: record who made the decision, not only who
+				// proposed it.
+				it.Record.DecidedBy = decidedBy
+				_, changeEvents, err = records.AddTx(tx, decidedBy, it.Record, now)
+			}
 		}
 		if err != nil {
 			return nil, err

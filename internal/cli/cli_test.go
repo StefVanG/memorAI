@@ -1742,7 +1742,10 @@ coverage: cannot prove complete: no backfill has run yet
 	}
 
 	// The run: one line per counter; the missing root is
-	// conclusively empty, so it is not a root error.
+	// conclusively empty, so it is not a root error. The nine
+	// default file patterns (three instruction, six memory) match
+	// nothing under the test home: nine no-match rows — a visible
+	// hole, never silently absent (task 4).
 	out.Reset()
 	errOut.Reset()
 	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
@@ -1752,9 +1755,9 @@ coverage: cannot prove complete: no backfill has run yet
 	// id: the longer file (s1.jsonl) is the winner, the shorter
 	// (tail.jsonl) is a duplicate — counted, not written — so parsed
 	// drops by one versus distinct files and duplicates is 1.
-	want = `backfill: sources 14
+	want = `backfill: sources 23
 backfill: parsed 5
-backfill: skipped 2
+backfill: skipped 11
 backfill: failed 6
 backfill: pending 0
 backfill: duplicates 1
@@ -1770,7 +1773,8 @@ backfill: dropped uncertain 0
 	}
 
 	// The summary ends with the verdict: the sessions that failed to
-	// read keep the coverage from being complete.
+	// read keep the coverage from being complete. It carries the
+	// nine no-match file rows of the default patterns (task 4).
 	out.Reset()
 	errOut.Reset()
 	if rc := cli.Run([]string{"coverage"}, &out, &errOut, now); rc != 0 {
@@ -1779,11 +1783,11 @@ backfill: dropped uncertain 0
 	// The summary is unchanged in its per-state counts (the winner's
 	// row is still one parsed row) but gains the duplicates line: the
 	// shorter file that shares a session id with the longer one.
-	want = `coverage: 13 sources
-  by kind: session 13
+	want = `coverage: 22 sources
+  by kind: file 9, session 13
   by adapter: claude-code 5, codex 5, qwen-code 3
-  by state: failed 6, parsed 5, skipped 2
-  reasons: delegated 1, subagent 1, unknown block type "hologram" at line 1 1, unknown entry type "brand-new-type" at line 2 2, unknown entry type "response_item/brand-new-item" at line 3 1, unknown part at line 2 1, unknown role "oracle" at line 2 1
+  by state: failed 6, parsed 5, skipped 11
+  reasons: delegated 1, no match 9, subagent 1, unknown block type "hologram" at line 1 1, unknown entry type "brand-new-type" at line 2 2, unknown entry type "response_item/brand-new-item" at line 3 1, unknown part at line 2 1, unknown role "oracle" at line 2 1
   duplicates: 1 file(s) share a session id with a longer file (the longest is used)
   dropped: certain 0, uncertain 0
 coverage: cannot prove complete: 6 source(s) failed to read

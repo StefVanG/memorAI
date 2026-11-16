@@ -394,6 +394,45 @@ func Add(d *db.DB, actor string, r Record, now time.Time) (old Record, changed b
 	return old, changed, err
 }
 
+// RetractTx marks the current row of (kind, key, scope) retracted —
+// supersede-style, with valid_to — inside the already open write
+// transaction tx, and returns the change's audit event. A retracted
+// record leaves the current view, not the store (design §4): it is
+// kept, shown as retracted, recallable through History. It is the
+// write behind the review approval of a retraction proposal (phase 2,
+// task 4): a record whose every evidence is a home_file of a changed
+// or removed file goes back to review, and an approved retraction
+// takes it out of the current view. The caller commits the
+// transaction; the events it returns commit the change and its audit
+// row together (design §3).
+func RetractTx(tx *sql.Tx, actor string, kind, key, scope string, now time.Time) (old Record, events []db.Event, err error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	if scope == "" {
+		scope = "global"
+	}
+	cur, err := CurrentRow(tx, kind, key, scope)
+	if err != nil {
+		return old, nil, err
+	}
+	if cur.Key == "" {
+		return old, nil, fmt.Errorf("memorai: no current %s %s in %s to retract", kind, key, scope)
+	}
+	before := rowJSON(cur)
+	if _, err := tx.Exec(`UPDATE records SET status='retracted', valid_to=? WHERE row=?`,
+		nowStr, cur.Row); err != nil {
+		return old, nil, err
+	}
+	after := cur
+	after.Status = "retracted"
+	after.ValidTo = nowStr
+	events = append(events, db.Event{
+		Actor: actor, Op: "retract", Table: "records",
+		RecordID: strconv.FormatInt(cur.Row, 10),
+		Before:   before, After: rowJSON(after),
+	})
+	return cur, events, nil
+}
+
 // Current returns the current records of kind (all kinds when kind is
 // empty) whose scope is in scopes, sorted by kind, key, each with its
 // evidence.

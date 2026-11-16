@@ -105,8 +105,9 @@ func processSession(d *db.DB, cfg store.Config, s history.Session, now time.Time
 
 // oneCandidate turns one candidate into its outcome. The known hash,
 // the duplicate and the queue-full checks run inside the same
-// transaction as the write they guard, and a proposed candidate's
-// review item, audit events and mined row land in one db.Write.
+// transaction as the write they guard (minedProposalTx), and a
+// proposed candidate's review item, audit events and mined row land
+// in one db.Write.
 func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, queueMax int, now time.Time) (candOutcome, int, int, error) {
 	text, dt := secrets.Clean(cand.Text)
 	ctx, dc := secrets.Clean(cand.Context)
@@ -120,7 +121,7 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 	}
 	rec := recordOf(cand, text, ctx)
 	hash := minedHash(rec.Kind, scope, text)
-	rec.Key = "mined." + minedSlug(text, rec.Kind) + "-" + hash
+	rec.Key = minedKey(minedSlug(text, rec.Kind), hash)
 	rec.Scope = scope
 	rec.SourceClass = "S1"
 	rec.Evidence = []facts.Evidence{{
@@ -130,6 +131,26 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 		Summary: evidenceSummary(s.Adapter, cand.Time),
 		Quote:   text,
 	}}
+	outcome, err := minedProposalTx(d, rec, hash, queueMax, now)
+	if err != nil {
+		return candNoop, certain, uncertain, err
+	}
+	return outcome, certain, uncertain, nil
+}
+
+// minedProposalTx is the mined write path shared by the session
+// sentences (oneCandidate) and the instruction and memory file units
+// (mineFile, phase 2, task 4): a known hash is never
+// proposed again, whatever its state — re-runs stay idempotent and a
+// rejection is remembered — a duplicate of a current record in the
+// scope is stored as duplicate, not proposed, an open item for the
+// same key guards the 6-hex hash and slug collisions, the queue cap
+// stops the run, and a proposed candidate's review item, audit
+// events and mined row land in the one transaction this write is.
+// rec must already be cleaned, keyed and scoped; hash is the mined
+// row's identity (the retraction proposals of task 4 use their own
+// hash through the same path).
+func minedProposalTx(d *db.DB, rec records.Record, hash string, queueMax int, now time.Time) (candOutcome, error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	outcome := candNoop
 	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
@@ -144,9 +165,9 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 		}
 		// 2. A duplicate of a current record in the scope is stored,
 		// not proposed: mining never re-asks what memory holds.
-		norm := normalizeText(text)
+		norm := normalizeText(rec.Text)
 		rows, err := tx.Query(
-			`SELECT text FROM records WHERE scope=? AND status NOT IN ('superseded','retracted')`, scope)
+			`SELECT text FROM records WHERE scope=? AND status NOT IN ('superseded','retracted')`, rec.Scope)
 		if err != nil {
 			return nil, err
 		}
@@ -168,7 +189,7 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 		}
 		rows.Close()
 		if dup {
-			return minedDuplicate(tx, hash, rec.Kind, scope, nowStr)
+			return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
 		}
 		// 3. The key is already open (a 6-hex hash or slug collision
 		// with a different statement): store this candidate as a
@@ -176,11 +197,11 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 		var openKey int
 		if err := tx.QueryRow(
 			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
-			rec.Kind, rec.Key, scope).Scan(&openKey); err != nil {
+			rec.Kind, rec.Key, rec.Scope).Scan(&openKey); err != nil {
 			return nil, err
 		}
 		if openKey > 0 {
-			return minedDuplicate(tx, hash, rec.Kind, scope, nowStr)
+			return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
 		}
 		// 4. The mined queue is at its cap: not proposed; the source
 		// stays pending and the run stops.
@@ -198,17 +219,14 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 		if err != nil {
 			return nil, err
 		}
-		if err := insertMinedRowTx(tx, hash, rec.Kind, scope, it.ID, "open", nowStr); err != nil {
+		if err := insertMinedRowTx(tx, hash, rec.Kind, rec.Scope, it.ID, "open", nowStr); err != nil {
 			return nil, err
 		}
 		outcome = candProposed
 		evs = append(evs, minedEvent("mine", "open", hash, it.ID))
 		return evs, nil
 	})
-	if err != nil {
-		return candNoop, certain, uncertain, err
-	}
-	return outcome, certain, uncertain, nil
+	return outcome, err
 }
 
 // minedDuplicate stores the mined row as duplicate and returns its
@@ -298,6 +316,23 @@ func minedSlug(text, fallback string) string {
 func minedHash(kind, scope, text string) string {
 	sum := sha256.Sum256([]byte(kind + "|" + scope + "|" + normalizeText(text)))
 	return hex.EncodeToString(sum[:])[:6]
+}
+
+// minedKey is the candidate's key: mined.<slug>-<hash6>. The key is
+// built from the user's own words and is checked for secret patterns
+// at the proposal — so it must never match one: a slug that happens
+// to form one (the word "sk" followed by dash-joined words reads as
+// an openai-style key) would refuse the proposal and abort the run.
+// Such a key falls back to mined-<hash6>: the same words give the
+// same fallback (idempotency kept), and no rule matches that shape —
+// a rule needs more characters after its marker than the key
+// carries, or a character the key has not.
+func minedKey(slug, hash string) string {
+	key := "mined." + slug + "-" + hash
+	if secrets.Contains(key) {
+		return "mined-" + hash
+	}
+	return key
 }
 
 // normalizeText is the text the key hash and the duplicate check run
