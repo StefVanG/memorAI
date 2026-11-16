@@ -133,9 +133,30 @@ CREATE TABLE settings(
 	value TEXT NOT NULL
 );
 `,
+	`
+CREATE TABLE coverage(
+	source TEXT PRIMARY KEY,
+	kind TEXT NOT NULL CHECK(kind IN ('session','file','repo')),
+	adapter TEXT NOT NULL DEFAULT '',
+	digest TEXT NOT NULL,
+	state TEXT NOT NULL CHECK(state IN ('parsed','skipped','failed','pending')),
+	reason TEXT NOT NULL DEFAULT '',
+	units INTEGER NOT NULL DEFAULT 0,
+	candidates INTEGER NOT NULL DEFAULT 0,
+	dropped_certain INTEGER NOT NULL DEFAULT 0,
+	dropped_uncertain INTEGER NOT NULL DEFAULT 0,
+	scanned_at TEXT NOT NULL
+);
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other
 // packages that create a version-1 database by hand before opening it
 // with the current code (the migration-2 test in package records).
 func SchemaV1() string { return migrations[0] }
+
+// CurrentVersion returns the number of migrations: the PRAGMA
+// user_version of a fully current database. Exported for the same
+// tests: they build an old database by hand and expect the current
+// version after opening it, without counting migrations themselves.
+func CurrentVersion() int { return len(migrations) }

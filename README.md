@@ -158,6 +158,8 @@ memorai mcp
 memorai setup <agent>
 memorai guard <repo>
 memorai history survey
+memorai backfill [--max N]
+memorai coverage
 memorai backup <file>
 memorai restore <file> [--force]
 memorai restore --check
@@ -237,6 +239,36 @@ memorai restore --check
   one line per failed session (file name and reason, at most 20).
   A missing root is a line, not an error: the agent may not be
   installed.
+- `backfill [--max N]` runs one bounded, resumable pass over the
+  configured history roots (read-only over the world): every session
+  is read and recorded as one coverage row under its fingerprint —
+  `parsed` (its user turns become the mining units), `skipped`
+  (reason `delegated` or `subagent`, by origin) or `failed` (the
+  adapter's safe error, recorded under the session file's path). A
+  source whose stored digest still matches and whose state is
+  `parsed` or `skipped` is unchanged: it is not re-read and nothing
+  is written, so a re-run over unchanged history records nothing,
+  and a stop mid-run loses nothing. `--max N` caps the sources the
+  run processes; the ones it stops at are recorded `pending` and
+  re-read in full by the next run. A missing root is conclusively
+  empty; a root that cannot be read is reported as a root error and
+  the run continues.
+- `coverage` summarises the coverage table — the source count, the
+  counts per kind, adapter, state and reason, and the totals of the
+  dropped secret spans — and ends with the verdict: `coverage:
+  complete`, or `coverage: cannot prove complete: <the reasons>` —
+  no backfill has run yet, a root failed to read in the last run,
+  sources failed to read, or sources are still pending (the last
+  run stopped early at `--max`). Run `backfill` again (perhaps
+  without `--max`) and check again; the verdict is a proof, not a
+  guess.
+- Scheduling: `backfill` is a standing job, and it is idempotent and
+  resumable, so a missed day or an overlapping run loses nothing —
+  schedule it the way you keep the machine: cron
+  (`0 4 * * * /path/to/memorai backfill`, once a day) or a launchd
+  agent with a `StartCalendarInterval` (daily), both running the
+  binary with the data home in the environment. Check the result
+  with `memorai coverage`.
 - `backup <file>` writes the whole data home (store and config) to
   `<file>` as an age-encrypted archive — the one write memorAI makes
   outside the home. The file is mode `0600` and is never overwritten.
@@ -391,7 +423,7 @@ mode serialises the writers. It is never pushed.
 | `live_config_dirs` | Folders treated as live configuration (a hard floor for any future autonomy). `~` allowed. |
 | `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
-| `history` | The agent-history roots `history survey` reads: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
+| `history` | The agent-history roots `history survey` and `backfill` read: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
 | `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes`; empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |

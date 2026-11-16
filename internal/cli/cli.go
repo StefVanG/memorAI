@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
+	"github.com/StefVanG/memorai/internal/mining"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
@@ -97,6 +99,10 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runGuard(rest, stdout, stderr)
 	case "history":
 		return runHistory(rest, stdout, stderr)
+	case "backfill":
+		return runBackfill(rest, stdout, stderr, now)
+	case "coverage":
+		return runCoverage(rest, stdout, stderr)
 	case "backup":
 		return runBackup(rest, stdout, stderr)
 	case "restore":
@@ -219,6 +225,8 @@ Usage:
   memorai setup <agent>
   memorai guard <repo>
   memorai history survey
+  memorai backfill [--max N]
+  memorai coverage
   memorai backup <file>
   memorai restore <file> [--force]
   memorai restore --check
@@ -1579,6 +1587,122 @@ func runHistorySurvey(rest []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+// --- backfill / coverage ---
+
+// runBackfill runs one bounded, resumable pass of pass 1 over the
+// configured history roots (design §7, task 2: coverage only — the
+// mined candidates come with the extractors) and prints one line per
+// counter, then one line per root that failed to read. Exit 0 on a
+// finished run; the failed and pending sources are reported by
+// `memorai coverage`.
+func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("backfill", stderr)
+	max := fs.Int("max", 0, "the most sources to process in this run (0: no limit)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 || *max < 0 {
+		return usageErr(stderr, "usage: memorai backfill [--max N]")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	// The user's home folder: file sources and home_file evidence
+	// are relative to it, never to the data home.
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return fail(fmt.Errorf("memorai: the user home: %w", err), stderr)
+	}
+	rep, err := mining.Backfill(d, cfg, userHome, mining.Options{MaxSources: *max}, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "backfill: sources %d\n", rep.Sources)
+	fmt.Fprintf(stdout, "backfill: parsed %d\n", rep.Parsed)
+	fmt.Fprintf(stdout, "backfill: skipped %d\n", rep.Skipped)
+	fmt.Fprintf(stdout, "backfill: failed %d\n", rep.Failed)
+	fmt.Fprintf(stdout, "backfill: pending %d\n", rep.Pending)
+	fmt.Fprintf(stdout, "backfill: candidates %d\n", rep.Candidates)
+	fmt.Fprintf(stdout, "backfill: dropped certain %d\n", rep.DroppedCertain)
+	fmt.Fprintf(stdout, "backfill: dropped uncertain %d\n", rep.DroppedUncertain)
+	for _, e := range rep.RootErrors {
+		fmt.Fprintf(stdout, "backfill: root error: %s\n", e)
+	}
+	return 0
+}
+
+// runCoverage prints the coverage summary — the sources per kind,
+// adapter and state, the reasons with their counts, the totals of
+// dropped secret spans — and ends with the verdict (design §7):
+// either `coverage: complete` or
+// `coverage: cannot prove complete: <why>`.
+func runCoverage(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("coverage", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai coverage")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	s, err := mining.Coverage(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	total := 0
+	for _, n := range s.ByState {
+		total += n
+	}
+	fmt.Fprintf(stdout, "coverage: %d sources\n", total)
+	if len(s.ByKind) > 0 {
+		fmt.Fprintf(stdout, "  by kind: %s\n", joinPairs(s.ByKind))
+	}
+	if len(s.ByAdapter) > 0 {
+		fmt.Fprintf(stdout, "  by adapter: %s\n", joinPairs(s.ByAdapter))
+	}
+	if len(s.ByState) > 0 {
+		fmt.Fprintf(stdout, "  by state: %s\n", joinPairs(s.ByState))
+	}
+	if len(s.Reasons) > 0 {
+		fmt.Fprintf(stdout, "  reasons: %s\n", joinPairs(s.Reasons))
+	}
+	fmt.Fprintf(stdout, "  dropped: certain %d, uncertain %d\n", s.DroppedCertain, s.DroppedUncertain)
+	if s.Complete {
+		fmt.Fprintln(stdout, "coverage: complete")
+	} else {
+		fmt.Fprintf(stdout, "coverage: cannot prove complete: %s\n", strings.Join(s.Why, "; "))
+	}
+	return 0
+}
+
+// joinPairs renders a count map as "k n, k n" with the keys sorted.
+func joinPairs(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s %d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // --- backup / restore ---

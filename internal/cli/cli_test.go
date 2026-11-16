@@ -1703,3 +1703,99 @@ func TestUnattendedCLI(t *testing.T) {
 		t.Fatalf("unattended maybe exited %d, want 2 (usage): %s%s", rc, out.String(), errOut.String())
 	}
 }
+
+// TestBackfillAndCoverageCLI (design §7, phase 2 task 2): before a
+// backfill has run, coverage says so; backfill prints one line per
+// counter over the configured roots (a missing root is not an
+// error); coverage then summarises the table and ends with the
+// verdict — "cannot prove complete" while a session failed to read.
+func TestBackfillAndCoverageCLI(t *testing.T) {
+	home, now := historySurveyHome(t)
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.History = []store.HistoryRoot{
+		{Adapter: "claude-code", Root: "~/claude"},
+		{Adapter: "codex", Root: "~/codex"},
+		{Adapter: "qwen-code", Root: "~/qwen"},
+		{Adapter: "qwen-code", Root: "~/missing"},
+	}
+	writeConfigFile(t, home, cfg)
+
+	var out, errOut bytes.Buffer
+
+	// No backfill has run: an empty table and the verdict that says
+	// so.
+	if rc := cli.Run([]string{"coverage"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("coverage exited %d: %s", rc, errOut.String())
+	}
+	want := `coverage: 0 sources
+  dropped: certain 0, uncertain 0
+coverage: cannot prove complete: no backfill has run yet
+`
+	if out.String() != want {
+		t.Errorf("coverage before a run =\n%s\nwant:\n%s", out.String(), want)
+	}
+	if errOut.String() != "" {
+		t.Errorf("coverage printed to stderr: %s", errOut.String())
+	}
+
+	// The run: one line per counter; the missing root is
+	// conclusively empty, so it is not a root error.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("backfill exited %d: %s", rc, errOut.String())
+	}
+	want = `backfill: sources 14
+backfill: parsed 6
+backfill: skipped 2
+backfill: failed 6
+backfill: pending 0
+backfill: candidates 0
+backfill: dropped certain 0
+backfill: dropped uncertain 0
+`
+	if out.String() != want {
+		t.Errorf("backfill output =\n%s\nwant:\n%s", out.String(), want)
+	}
+	if errOut.String() != "" {
+		t.Errorf("backfill printed to stderr: %s", errOut.String())
+	}
+
+	// The summary ends with the verdict: the sessions that failed to
+	// read keep the coverage from being complete.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"coverage"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("coverage exited %d: %s", rc, errOut.String())
+	}
+	want = `coverage: 13 sources
+  by kind: session 13
+  by adapter: claude-code 5, codex 5, qwen-code 3
+  by state: failed 6, parsed 5, skipped 2
+  reasons: delegated 1, subagent 1, unknown block type "hologram" at line 1 1, unknown entry type "brand-new-type" at line 2 2, unknown entry type "response_item/brand-new-item" at line 3 1, unknown part at line 2 1, unknown role "oracle" at line 2 1
+  dropped: certain 0, uncertain 0
+coverage: cannot prove complete: 6 source(s) failed to read
+`
+	if out.String() != want {
+		t.Errorf("coverage output =\n%s\nwant:\n%s", out.String(), want)
+	}
+	if errOut.String() != "" {
+		t.Errorf("coverage printed to stderr: %s", errOut.String())
+	}
+
+	// Usage errors, exit 2, for both commands.
+	for _, args := range [][]string{
+		{"backfill", "--max", "-1"},
+		{"backfill", "extra"},
+		{"coverage", "extra"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run(args, &out, &errOut, now); rc != 2 {
+			t.Errorf("Run(%q) exited %d, want 2 (usage): %s%s", args, rc, out.String(), errOut.String())
+		}
+	}
+}
