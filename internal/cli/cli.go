@@ -214,11 +214,11 @@ Usage:
   memorai use add <id> <repo-path> <file> <pattern>
   memorai find <literal>
   memorai check
-  memorai pending
+  memorai pending [--mined]
   memorai show <id>
   memorai approve <id>
   memorai reject <id>
-  memorai summary [--days N]
+  memorai summary [--days N] [--all]
   memorai unattended [until <HH:MM> | off]
   memorai session-start
   memorai mcp
@@ -965,12 +965,16 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 
 // runPending lists the open review items, one line each: the user
 // must be able to see every item that awaits a decision, including
-// proposals the agent made.
+// proposals the agent made. By default it lists the user's queue;
+// --mined lists the mined candidates, the items proposed by a
+// machine proposer that wait for the configured reviewer agent
+// (phase 2, task 3).
 func runPending(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("pending", stderr)
+	mined := fs.Bool("mined", false, "list the mined candidates (the reviewer agent's queue) instead of the user's queue")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 0 {
-		return usageErr(stderr, "usage: memorai pending")
+		return usageErr(stderr, "usage: memorai pending [--mined]")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
@@ -982,6 +986,9 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	for _, it := range items {
+		if review.IsMachineProposer(it.Proposer) != *mined {
+			continue
+		}
 		fmt.Fprintln(stdout, review.Line(it))
 	}
 	return 0
@@ -1068,21 +1075,28 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	return 0
 }
 
+// decidedCap caps the summary's decided section: a busy week must
+// not flood the summary, and --all reaches the rest.
+const decidedCap = 20
+
 // runSummary reports the memory that changed in the window — the
 // records and facts created or superseded, one line each from the
 // audit table, newest first — then, under "Decided for you by the
 // reviewer agent:", the items the reviewer agent decided in the
-// window, with the way to reverse one, and, under "Needs your eye:",
-// every open review item older than review_max_age_days: the queue
-// must not pile up silently, and a decision made while the user was
-// away must be seen (design §6). Quiet when there is nothing to
-// report, like check when everything is in sync.
+// window, with the way to reverse one (the section caps at 20
+// lines; --all lifts the cap), and the mined decisions reduced to
+// one count line per decider, and, under "Needs your eye:", every
+// open review item older than review_max_age_days: the queue must
+// not pile up silently, and a decision made while the user was away
+// must be seen (design §6). Quiet when there is nothing to report,
+// like check when everything is in sync.
 func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("summary", stderr)
 	days := fs.Int("days", 7, "the window in days (default 7)")
+	all := fs.Bool("all", false, "do not cap the decided section at 20 lines")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 0 {
-		return usageErr(stderr, "usage: memorai summary [--days N]")
+		return usageErr(stderr, "usage: memorai summary [--days N] [--all]")
 	}
 	home := store.Home()
 	d, err := openDB(home)
@@ -1124,15 +1138,34 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	// (design §6, task 8): the decisions are made while the user is
 	// away, and the user must see them, with the way to reverse one.
 	// Items the user decided are not reported (they are the user's
-	// own).
+	// own). The mined items do not list out: the count lines (phase
+	// 2, task 3). The section caps at 20 lines, the rest named by
+	// the more line; --all lifts the cap.
 	decided, err := review.DecidedByOthers(d, since)
 	if err != nil {
 		return fail(err, stderr)
 	}
-	if len(decided) > 0 {
+	var listed []review.Item
+	for _, it := range decided {
+		if !review.IsMachineProposer(it.Proposer) {
+			listed = append(listed, it)
+		}
+	}
+	minedLines := review.MinedDecisionLines(decided)
+	if len(listed) > 0 || len(minedLines) > 0 {
 		fmt.Fprintln(stdout, "Decided for you by the reviewer agent:")
-		for i := range decided {
-			fmt.Fprintln(stdout, review.DecidedLine(decided[i]))
+		shown := listed
+		if !*all && len(shown) > decidedCap {
+			shown = shown[:decidedCap]
+		}
+		for i := range shown {
+			fmt.Fprintln(stdout, review.DecidedLine(shown[i]))
+		}
+		if !*all && len(listed) > decidedCap {
+			fmt.Fprintf(stdout, "… %d more (memorai summary --all)\n", len(listed)-decidedCap)
+		}
+		for _, l := range minedLines {
+			fmt.Fprintln(stdout, l)
 		}
 		fmt.Fprintln(stdout, "To reverse one, record the previous version again (memorai record history shows it); memorai undo comes in a later phase.")
 	}
@@ -1592,11 +1625,12 @@ func runHistorySurvey(rest []string, stdout, stderr io.Writer) int {
 // --- backfill / coverage ---
 
 // runBackfill runs one bounded, resumable pass of pass 1 over the
-// configured history roots (design §7, task 2: coverage only — the
-// mined candidates come with the extractors) and prints one line per
-// counter, then one line per root that failed to read. Exit 0 on a
-// finished run; the failed and pending sources are reported by
-// `memorai coverage`.
+// configured history roots (design §7) and prints one line per
+// counter — sources, parsed, skipped, failed, pending, duplicates,
+// the mined candidates (proposed, dropped, the turn skips by
+// reason), the dropped secret spans — then one line per root that
+// failed to read. Exit 0 on a finished run; the failed and pending
+// sources are reported by `memorai coverage`.
 func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("backfill", stderr)
 	max := fs.Int("max", 0, "the most sources to process in this run (0: no limit)")
@@ -1623,7 +1657,7 @@ func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if err != nil {
 		return fail(fmt.Errorf("memorai: the user home: %w", err), stderr)
 	}
-	rep, err := mining.Backfill(d, cfg, userHome, mining.Options{MaxSources: *max}, now)
+	rep, err := mining.Backfill(d, cfg, userHome, mining.Options{MaxSources: *max, Extract: true}, now)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -1634,6 +1668,15 @@ func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fmt.Fprintf(stdout, "backfill: pending %d\n", rep.Pending)
 	fmt.Fprintf(stdout, "backfill: duplicates %d\n", rep.Duplicates)
 	fmt.Fprintf(stdout, "backfill: candidates %d\n", rep.Candidates)
+	if rep.Proposed > 0 {
+		fmt.Fprintf(stdout, "backfill: proposed %d\n", rep.Proposed)
+	}
+	if rep.DroppedCandidates > 0 {
+		fmt.Fprintf(stdout, "backfill: candidates dropped %d\n", rep.DroppedCandidates)
+	}
+	if len(rep.TurnSkips) > 0 {
+		fmt.Fprintf(stdout, "backfill: turn skips: %s\n", joinPairs(rep.TurnSkips))
+	}
 	fmt.Fprintf(stdout, "backfill: dropped certain %d\n", rep.DroppedCertain)
 	fmt.Fprintf(stdout, "backfill: dropped uncertain %d\n", rep.DroppedUncertain)
 	for _, e := range rep.RootErrors {

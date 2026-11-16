@@ -145,13 +145,13 @@ memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [-
 memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
 memorai rule <key> <text> [--repo <path>] [--evidence <text>]
 memorai record history <kind> <key> [--repo <path>]
-memorai pending
+memorai pending [--mined]
 memorai show <id>
 memorai approve <id>
 memorai reject <id>
 memorai query <text> [--repo <path>]
 memorai brief [--repo <path>]
-memorai summary [--days N]
+memorai summary [--days N] [--all]
 memorai unattended [until <HH:MM> | off]
 memorai session-start
 memorai mcp
@@ -181,7 +181,10 @@ memorai restore --check
 - `check` prints every drifted copy and every lost pattern; exit 1
   while anything needs attention.
 - `pending` lists the fact and record proposals queued for a
-  decision; `show`, `approve` and `reject` take the item's id —
+  decision; `--mined` lists the mined candidates instead — the items
+  the backfill proposed (proposer `memorai-mining`) that wait for the
+  configured reviewer agent. `show`, `approve` and `reject` take the
+  item's id —
   `fact-<n>`, `note-<n>`, `decision-<n>`, `lesson-<n>` or
   `rule-<n>` — and an id with the wrong prefix is refused. `show`
   prints the item's full detail: the header line, every field of the
@@ -203,7 +206,10 @@ memorai restore --check
   (at most 10), each as `- <key>: <text> [<evidence citation>]` — a
   lesson's line is `- <key>: <tried> → <outcome> [<citation>]` — then
   what the reviewer agent decided for you in the last 7 days (the
-  approval model, below), plus the pending review count. It is
+  approval model, below; the mined ones reduced to a count line per
+  decider), plus the two pending counts, each printed only when
+  non-zero: `Pending review: <n>` for your queue and `Mined
+  candidates with the reviewer agent: <n>` for the mined queue. It is
   bounded in bytes (8192 by default); a brief that does not fit ends
   with `… more: run memorai query`.
 - `summary [--days N]` (default 7) reports the memory changes of the
@@ -211,10 +217,12 @@ memorai restore --check
   from the audit table — then, under `Decided for you by the
   reviewer agent:`, the items the reviewer agent approved or rejected
   in the window (the decider, the decision time, the checked note,
-  and the way to reverse one), and, under `Needs your eye:`, the
-  open review items older than `review_max_age_days`: a queue that
-  has been waiting gets your attention instead of piling up
-  silently.
+  and the way to reverse one), with the mined decisions reduced to a
+  count line per decider (`mined: <a> approved, <r> rejected by
+  <agent>`) and the section capped at 20 lines — `--all` lifts the
+  cap — and, under `Needs your eye:`, the open review items older
+  than `review_max_age_days`: a queue that has been waiting gets your
+  attention instead of piling up silently.
 - `unattended [until <HH:MM> | off]` switches unattended mode on or
   off: while it is on, the client named in `reviewer_agent` may
   decide review items (the approval model, below). `until 23:00`
@@ -253,13 +261,32 @@ memorai restore --check
   re-read in full by the next run. A missing root is conclusively
   empty; a root that cannot be read is reported as a root error and
   the run continues.
+
+  From this task on, `backfill` also mines: the marked user
+  sentences of the `parsed` interactive sessions become candidates
+  (the markers, below) and are proposed as review items for the
+  reviewer agent (proposer `memorai-mining`), one transaction per
+  candidate — the review item, its audit events and its `mined`
+  row. Every candidate text passes the secret cleaning first: a
+  candidate the cleaning empties, or of which it drops more than half
+  the words, is dropped and counted, never stored. The same
+  statement, re-mined, is a no-op (its hash is remembered, a
+  rejection included); a statement that duplicates a current record
+  in its scope is stored as a duplicate, not proposed. The mined
+  queue is capped at `mining_queue_max` open items (default 200): at
+  the cap the run stops proposing and the sources left to process
+  are recorded `pending` (reason `queue full`), resumed by the next
+  run — `memorai pending --mined` and `memorai coverage` show the
+  queue and the remaining sources.
 - `coverage` summarises the coverage table — the source count, the
   counts per kind, adapter, state and reason, and the totals of the
   dropped secret spans — and ends with the verdict: `coverage:
   complete`, or `coverage: cannot prove complete: <the reasons>` —
   no backfill has run yet, a root failed to read in the last run,
   sources failed to read, or sources are still pending (the last
-  run stopped early at `--max`). Run `backfill` again (perhaps
+  run stopped early at `--max`, or the mined queue is full — work
+  the queue down with `memorai pending --mined` and run again). Run
+  `backfill` again (perhaps
   without `--max`) and check again; the verdict is a proof, not a
   guess.
 - Scheduling: `backfill` is a standing job, and it is idempotent and
@@ -269,6 +296,37 @@ memorai restore --check
   agent with a `StartCalendarInterval` (daily), both running the
   binary with the data home in the environment. Check the result
   with `memorai coverage`.
+- What the mining picks up — the markers. The extractor reads only
+  the user turns of interactive sessions: assistant, meta, tool and
+  summary turns are never attributed to you, and delegated or
+  subagent sessions (their "user" turns written by a program) are
+  never mined. A turn longer than `mining_max_turn_chars` (default
+  2000) is probably pasted and is skipped (`long_turn`); a turn
+  starting with one of `mining_skip_prefixes` (default: none) is a
+  program-driven prompt (`skip_prefix`); quoted material — fenced
+  code blocks, `>` lines, role-labelled lines (`user:`, `claude:`,
+  …), log-prefixed lines — is dropped and counted before any
+  sentence is read. The kept sentences are matched
+  case-insensitively as substrings, first kind wins in the order
+  rule, decision, correction, note:
+  - `rule`: `always `, `never `, `from now on`, `don't ever`,
+    `do not ever`, `must `, `sempre `, `mai `, `d'ora in poi`
+  - `decision`: `we decided`, `i decided`, `let's go with`,
+    `we'll use`, `we use `, `decision:`, `abbiamo deciso`,
+    `ho deciso`, `usiamo `
+  - `correction`: `that's wrong`, `that is wrong`, `not what i
+    asked`, `you shouldn't`, `you should not`, `wrong,`, `no, `,
+    `non è corretto`, `sbagliato` — counted only when your turn
+    follows an assistant turn (you are correcting the agent, whose
+    first sentence becomes the lesson's "tried")
+  - `note`: `remember`, `keep in mind`, `ricorda`, `tieni presente`
+  Tune the phrases with `mining_markers` (a kind you list replaces
+  that kind's built-in phrases; a kind you don't list keeps
+  theirs), and the rest with `mining_max_turn_chars`,
+  `mining_skip_prefixes` and `mining_queue_max` (the config table,
+  below). A sentence that follows a candidate and starts with
+  `because`/`perché` is joined to it: one candidate carries the
+  reason.
 - `backup <file>` writes the whole data home (store and config) to
   `<file>` as an age-encrypted archive — the one write memorAI makes
   outside the home. The file is mode `0600` and is never overwritten.
@@ -341,8 +399,11 @@ inside one.
   current decisions (newest first, at most 20) and lessons (at most
   10), each line carrying its first evidence summary in brackets as
   the citation, then what the reviewer agent decided for you in the
-  last 7 days (the approval model, below), then the pending review
-  count. It is capped in bytes; what the cap cut stays reachable
+  last 7 days (the approval model, below; the mined ones reduced to
+  a count line per decider), then the two pending counts, each
+  printed only when non-zero: `Pending review: <n>` and `Mined
+  candidates with the reviewer agent: <n>`. It is capped in bytes;
+  what the cap cut stays reachable
   through `memorai query`.
 - **Rules in the MCP instructions.** The MCP server's initialize
   response carries a fixed preamble — call `memorai_brief` at the
@@ -377,6 +438,18 @@ waits for the user` — and, when `reviewer_agent` is set, tells you
 the reviewer agent may decide it after the fallback minutes or
 while you are away. Scope plays no part in deciding: a repo item
 and a global item wait for the same user.
+
+One class of item the reviewer agent decides even while you are
+present: the mined candidates — the items proposed by a machine
+proposer (`memorai-mining`, and `memorai-probe` from the probe task
+on). Their text is your own, typed in an interactive session (S1),
+and they reach memory only through a decision, so the queue is the
+reviewer agent's to work: it may decide a mined item at once, no
+age, no unattended mode — `memorai_review_next` is its batch entry
+point. You still see it all: `memorai pending --mined` lists the
+queue, `memorai summary` reports what it approved and rejected
+(one count line per decider), and every decision is reversible the
+same way.
 
 `reviewer_agent` is empty by default: with it empty, no MCP client
 may decide anything — only you, through the CLI. In his own config,
@@ -424,7 +497,11 @@ mode serialises the writers. It is never pushed.
 | `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `history` | The agent-history roots `history survey` and `backfill` read: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
-| `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes`; empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
+| `mining_markers` | The marker phrases per kind (`rule`, `decision`, `correction`, `note`) the backfill matches in your user turns — a map of kind to a list of phrases. A kind you list replaces that kind's built-in phrases (the defaults, above); a kind you don't list keeps its built-ins. An unknown kind or an empty phrase is refused at config read. |
+| `mining_max_turn_chars` | The longest user turn the extractor reads; a longer turn is probably pasted and is skipped (`long_turn`, default 2000; 0 keeps the default). |
+| `mining_skip_prefixes` | User-turn prefixes that are program-driven prompts (a slash command, an automation): a turn starting with one is skipped (`skip_prefix`). Default: empty. |
+| `mining_queue_max` | The most mined items open at once before the backfill stops proposing and leaves the remaining sources pending (reason `queue full`), resumed by the next run (default 200; 0 keeps the default). |
+| `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes` — and, for the mined candidates, at once: a mined item waits only for this client. Empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
 | `repo_names` | Maps a repo folder (`~` allowed) to a name that joins the repo's identity (`<root-commit>-<name>`): two projects sharing a first commit (a started-as-copy site) then keep separate memory. Default: empty; a name must match `^[a-z0-9][a-z0-9._-]*$`. |
@@ -450,16 +527,27 @@ Every agent-facing and CLI surface hides matching text as
 
 ## MCP server
 
-The server speaks MCP on stdin/stdout and exposes fifteen tools:
+The server speaks MCP on stdin/stdout and exposes sixteen tools:
 `memorai_session_start`, `memorai_fact_get`, `memorai_fact_search`,
 `memorai_fact_propose`, `memorai_find`, `memorai_pending`, the four
 record tools `memorai_note`, `memorai_decision`, `memorai_lesson`,
-`memorai_rule`, the three review tools `memorai_review_approve`,
-`memorai_review_reject`, `memorai_review_show`, and the two recall
-tools `memorai_query` and `memorai_brief`. `memorai_review_show`
+`memorai_rule`, the four review tools `memorai_review_approve`,
+`memorai_review_reject`, `memorai_review_show`,
+`memorai_review_next`, and the two recall tools `memorai_query` and
+`memorai_brief`. `memorai_review_show`
 prints a queued change in full — every field of the proposal, its
 evidence, and the current version it would replace — read-only, open
 to any client, redacted; it is how a decider sees what they approve.
+`memorai_review_next` is the reviewer agent's batch entry point for
+the mined candidates: the oldest open items the client may decide
+now, each in full detail, capped at `limit` (default 20) — a mined
+candidate may be decided at once, everything else waits for you.
+Point the reviewer agent at it:
+
+```sh
+codex exec "Review memorAI's mined candidates: call memorai_review_next, compare each quote with the proposed record, approve with what you checked or reject with why."
+```
+
 The server records the client's initialize
 name as its agent identity (the decision rule applies to it), and
 resolves the repo it runs in from its working directory once, at
@@ -484,8 +572,8 @@ qwen mcp add -s user memorai /path/to/memorai mcp
 
 `memorai session-start` reports the brief for the working
 directory's scopes (the current rules, decisions and lessons, what
-the reviewer agent decided for you, the pending count), then the
-drift count, in at most 40 lines. It never fails a session: any
+the reviewer agent decided for you, the two pending counts), then
+the drift count, in at most 40 lines. It never fails a session: any
 error is one line on stdout and the exit code stays 0, so register
 it as a session-start hook as plain stdout.
 

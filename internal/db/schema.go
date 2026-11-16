@@ -148,6 +148,17 @@ CREATE TABLE coverage(
 	scanned_at TEXT NOT NULL
 );
 `,
+	`
+CREATE TABLE mined(
+	hash TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	item_id INTEGER,
+	state TEXT NOT NULL CHECK(state IN ('open','approved','rejected','duplicate')),
+	first_seen TEXT NOT NULL
+);
+CREATE INDEX mined_open ON mined(state) WHERE state='open';
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

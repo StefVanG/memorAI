@@ -323,12 +323,14 @@ func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Statu
 // then the current decisions (newest first, at most 20) and
 // lessons (newest first, at most 10), then what the reviewer agent
 // decided for the user in the last 7 days (DecidedByOthers — the
-// session-start brief says what happened while the agent was away),
-// then the pending count. Each line is the short form "- <key>:
-// <text> [<first evidence summary>]" — the citation on the same
-// line (design §4: only current, scoped rules go into the brief,
-// with citations). The output — headers, lines and the more line —
-// never exceeds maxBytes: a line is added only while there is still
+// session-start brief says what happened while the agent was away,
+// the mined ones reduced to count lines), then the two pending
+// counts: the user's queue ("Pending review") and the mined
+// candidates that wait for the reviewer agent. Each line is the
+// short form "- <key>: <text> [<first evidence summary>]" — the
+// citation on the same line (design §4: only current, scoped rules
+// go into the brief, with citations). The output — headers, lines
+// and the more line — never exceeds maxBytes: a line is added only while there is still
 // room for it and for the more line, and the more line is appended
 // when the cap cut anything.
 func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, error) {
@@ -373,17 +375,38 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 		return "", err
 	}
 	if len(decided) > 0 {
-		all = append(all, "Decided for you by the reviewer agent:")
-		for i := range decided {
-			all = append(all, review.DecidedLine(decided[i]))
+		// The mined items do not list out here: the user's brief
+		// carries what the agent decided about the user's own
+		// proposals line by line, and the mined queue is reduced to
+		// one count line per decider.
+		var listed []review.Item
+		for _, it := range decided {
+			if !review.IsMachineProposer(it.Proposer) {
+				listed = append(listed, it)
+			}
+		}
+		minedLines := review.MinedDecisionLines(decided)
+		if len(listed) > 0 || len(minedLines) > 0 {
+			all = append(all, "Decided for you by the reviewer agent:")
+			for i := range listed {
+				all = append(all, review.DecidedLine(listed[i]))
+			}
+			all = append(all, minedLines...)
 		}
 	}
-	items, err := review.Open(d)
+	// The pending queue in two counts (phase 2, task 3): the user's
+	// own queue waits for the user, the mined candidates wait for
+	// the configured reviewer agent — each line prints only when
+	// its count is non-zero.
+	forUser, mined, err := review.Counts(d)
 	if err != nil {
 		return "", err
 	}
-	if len(items) > 0 {
-		all = append(all, fmt.Sprintf("Pending review: %d", len(items)))
+	if forUser > 0 {
+		all = append(all, fmt.Sprintf("Pending review: %d", forUser))
+	}
+	if mined > 0 {
+		all = append(all, fmt.Sprintf("Mined candidates with the reviewer agent: %d", mined))
 	}
 	var b strings.Builder
 	cut := false

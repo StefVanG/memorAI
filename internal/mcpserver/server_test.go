@@ -256,9 +256,10 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 
 // TestListsEveryTool: the server exposes the six phase-0 tools plus
 // the four record tools, the three scoped review tools (approve,
-// reject, show) and the two recall tools (query, brief) — and no bare
-// approve, reject or edited tool: a decision tool must carry the
-// "memorai_review_" prefix that scopes it (design §6).
+// reject, show), the mined-queue tool (review_next) and the two
+// recall tools (query, brief) — and no bare approve, reject or edited
+// tool: a decision tool must carry the "memorai_review_" prefix that
+// scopes it (design §6).
 func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -290,6 +291,7 @@ func TestListsEveryTool(t *testing.T) {
 		"memorai_review_approve",
 		"memorai_review_reject",
 		"memorai_review_show",
+		"memorai_review_next",
 		"memorai_query",
 		"memorai_brief",
 	}

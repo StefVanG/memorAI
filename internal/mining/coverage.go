@@ -62,9 +62,10 @@ type Options struct {
 	// coverage row for; 0 means no limit. A source stopped at the
 	// limit stays pending and is re-read in full by a later run.
 	MaxSources int
-	// Extract switches on the extractors that turn read sources
-	// into candidates. False is coverage only (this task); tasks
-	// 3-5 plug the extractors in.
+	// Extract switches on the extractors: with it on, the marked
+	// user sentences of interactive sessions are mined into review
+	// candidates as the sessions are read (task 3). False is
+	// coverage only.
 	Extract bool
 }
 
@@ -74,17 +75,25 @@ type Options struct {
 // counts the sources that share a session id with a longer file (or a
 // file whose path sorts last on a tie): they are not processed and
 // not written, because the winner already carries their content.
+// With extraction on, Candidates counts the marked user sentences
+// the extractor produced, Proposed the ones proposed as mined review
+// items, DroppedCandidates the ones the secret cleaning dropped, and
+// TurnSkips the user turns and lines the extractor skipped, by
+// reason.
 type Report struct {
-	Sources          int      // sources discovered
-	Parsed           int      // rows written as parsed
-	Skipped          int      // rows written as skipped
-	Failed           int      // rows written as failed
-	Pending          int      // rows written as pending at the cap
-	Duplicates       int      // sources that share a session id with a longer file
-	Candidates       int      // candidates the extractors produced
-	DroppedCertain   int      // certain secret spans dropped
-	DroppedUncertain int      // uncertain secret spans dropped
-	RootErrors       []string // roots that failed to read
+	Sources           int            // sources discovered
+	Parsed            int            // rows written as parsed
+	Skipped           int            // rows written as skipped
+	Failed            int            // rows written as failed
+	Pending           int            // rows written as pending at the cap
+	Duplicates        int            // sources that share a session id with a longer file
+	Candidates        int            // candidates the extractors produced
+	Proposed          int            // candidates proposed as mined review items
+	DroppedCandidates int            // candidates the secret cleaning dropped
+	TurnSkips         map[string]int // turns and lines skipped, by reason
+	DroppedCertain    int            // certain secret spans dropped
+	DroppedUncertain  int            // uncertain secret spans dropped
+	RootErrors        []string       // roots that failed to read
 }
 
 // Summary is the coverage table's state plus the completeness
@@ -128,6 +137,15 @@ type Summary struct {
 //     its file path), or to parsed with units = its user turns;
 //   - a source the run stops at because of MaxSources is recorded as
 //     pending (reason max reached) and re-read in full next time.
+//
+// With extraction on (Options.Extract), the marked user sentences of
+// the parsed interactive sessions are mined as the sessions are read:
+// each candidate is proposed as a review item for the reviewer agent
+// or stored as a mined row (a known hash is a no-op, a duplicate of
+// a current record is stored as duplicate). When the open mined
+// items reach mining_queue_max, the run stops proposing and the
+// sources left to process are recorded as pending (reason queue
+// full), resumed by a later run.
 //
 // Every row and the last-run settings (time, discovered count,
 // duplicates count, root errors) are audited. The function never
@@ -245,6 +263,7 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 	// re-parse; a winner that changed is re-parsed so the extractors
 	// (task 3) read its turn text.
 	var processed int
+	queueFull := false
 	for i, m := range metas {
 		if isDup[i] {
 			// A duplicate of a longer file: its content is in the
@@ -271,6 +290,32 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 		if have && row.Digest == m.digest && (row.State == "parsed" || row.State == "skipped") {
 			// Unchanged and already covered: no write, nothing
 			// counted, nothing re-proposed, no re-parse.
+			continue
+		}
+		if queueFull {
+			// The mined queue reached its cap at an earlier source:
+			// this one was read but not processed; it stays pending
+			// (reason queue full) and is re-read in full next time,
+			// which resumes the proposals.
+			r := covRow{
+				Source: m.fp, Kind: "session", Adapter: m.adapter.Name(),
+				Digest: m.digest, State: "pending", Reason: "queue full", ScannedAt: nowStr,
+			}
+			supersede := ""
+			if _, ok := stored[m.path]; ok {
+				// This session failed before its file was fixed:
+				// drop the stale path-keyed row with the new one.
+				supersede = m.path
+			}
+			if changed, err := upsertCoverage(d, r, supersede); err != nil {
+				return rep, err
+			} else if changed {
+				stored[m.fp] = r
+				if supersede != "" {
+					delete(stored, supersede)
+				}
+				rep.Pending++
+			}
 			continue
 		}
 		if opt.MaxSources > 0 && processed >= opt.MaxSources {
@@ -326,16 +371,56 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 			state, reason = "skipped", "subagent"
 		}
 		units := 0
+		candidates := 0
+		droppedC, droppedU := 0, 0
 		if state == "parsed" {
 			for _, tr := range s.Turns {
 				if tr.Kind == history.User {
 					units++
 				}
 			}
+			if opt.Extract {
+				n, dc, du, full, err := processSession(d, cfg, s, now, &rep)
+				if err != nil {
+					return rep, err
+				}
+				candidates, droppedC, droppedU = n, dc, du
+				rep.Candidates += candidates
+				rep.DroppedCertain += droppedC
+				rep.DroppedUncertain += droppedU
+				if full {
+					queueFull = true
+					// The mined queue hit its cap with this
+					// source: it is left pending (reason queue
+					// full); the sources after it are handled by
+					// the queueFull check above. None of them is
+					// proposed; a later run resumes.
+					r := covRow{
+						Source: m.fp, Kind: "session", Adapter: m.adapter.Name(),
+						Digest: s.Digest, State: "pending", Reason: "queue full", ScannedAt: nowStr,
+					}
+					supersede := ""
+					if _, ok := stored[m.path]; ok {
+						supersede = m.path
+					}
+					if changed, err := upsertCoverage(d, r, supersede); err != nil {
+						return rep, err
+					} else if changed {
+						stored[m.fp] = r
+						if supersede != "" {
+							delete(stored, supersede)
+						}
+						rep.Pending++
+					}
+					continue
+				}
+			}
 		}
 		r := covRow{
 			Source: m.fp, Kind: "session", Adapter: m.adapter.Name(),
-			Digest: s.Digest, State: state, Reason: reason, Units: units, ScannedAt: nowStr,
+			Digest: s.Digest, State: state, Reason: reason, Units: units,
+			Candidates: candidates, DroppedCertain: droppedC, DroppedUncertain: droppedU,
+			ScannedAt: nowStr,
 		}
 		supersede := ""
 		if _, ok := stored[m.path]; ok {

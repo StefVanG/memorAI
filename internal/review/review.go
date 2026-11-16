@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -188,6 +189,69 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 	return it, nil
 }
 
+// ProposeRecordTx queues r for a decision as an open review item of
+// the record's kind on the given write transaction (phase 2, task
+// 3): the mining backfill calls it so the review item, its audit
+// events and its mined row commit in one transaction. The checks are
+// ProposeRecord's — the record is validated, the proposer
+// secret-gated, the current record's row frozen as the base, and an
+// open item for the same (kind, key, scope) is refused — and it
+// returns the item with the events the caller writes with it; it
+// commits nothing on its own.
+func ProposeRecordTx(tx *sql.Tx, proposer string, r records.Record, now time.Time) (Item, []db.Event, error) {
+	if err := records.Validate(r); err != nil {
+		return Item{}, nil, err
+	}
+	// The proposer is stored on the item (and in the audit): it goes
+	// through the same secret gate as every stored string, before the
+	// transaction writes.
+	if secrets.Contains(proposer) {
+		return Item{}, nil, errors.New("memorai: proposer matches a secret pattern; not stored")
+	}
+	scope := r.Scope
+	if scope == "" {
+		scope = "global"
+	}
+	r.Scope = scope
+	nowStr := now.UTC().Format(time.RFC3339)
+	proposal, err := json.Marshal(r)
+	if err != nil {
+		return Item{}, nil, fmt.Errorf("memorai: encode proposal for %s %s: %w", r.Kind, r.Key, err)
+	}
+	cur, err := records.CurrentRow(tx, r.Kind, r.Key, scope)
+	if err != nil {
+		return Item{}, nil, err
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
+		r.Kind, r.Key, scope).Scan(&n); err != nil {
+		return Item{}, nil, fmt.Errorf("memorai: read open proposals for %s %s: %w", r.Kind, r.Key, err)
+	}
+	if n > 0 {
+		return Item{}, nil, fmt.Errorf("memorai: a proposal for %s %s is already pending; ask the user to approve or reject it first", r.Kind, r.Key)
+	}
+	res, err := tx.Exec(
+		`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row) `+
+			`VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+		r.Kind, r.Key, string(proposal), proposer, nowStr, r.Kind, scope, cur.Row)
+	if err != nil {
+		return Item{}, nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Item{}, nil, err
+	}
+	it := Item{
+		ID: id, Kind: r.Kind, FactKey: r.Key, Record: r,
+		Proposer: proposer, CreatedAt: nowStr, State: "open",
+		Target: r.Kind, Scope: scope, BaseRow: cur.Row,
+	}
+	return it, []db.Event{{
+		Actor: proposer, Op: "propose", Table: "review_items",
+		RecordID: strconv.FormatInt(id, 10), After: jsonOf(it),
+	}}, nil
+}
+
 // ProposeRecord queues r for a human decision as an open review item
 // of the record's kind (its target). It runs the same secret and
 // evidence checks as records.Add (records.Validate), freezes the row
@@ -200,59 +264,12 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 // transaction, so two concurrent proposals serialize on the write
 // lock.
 func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (Item, error) {
-	if err := records.Validate(r); err != nil {
-		return Item{}, err
-	}
-	// The proposer is stored on the item (and in the audit): it goes
-	// through the same secret gate as every stored string, before the
-	// transaction writes.
-	if secrets.Contains(proposer) {
-		return Item{}, errors.New("memorai: proposer matches a secret pattern; not stored")
-	}
-	scope := r.Scope
-	if scope == "" {
-		scope = "global"
-	}
-	r.Scope = scope
-	nowStr := now.UTC().Format(time.RFC3339)
-	proposal, err := json.Marshal(r)
-	if err != nil {
-		return Item{}, fmt.Errorf("memorai: encode proposal for %s %s: %w", r.Kind, r.Key, err)
-	}
 	var it Item
-	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
-		cur, err := records.CurrentRow(tx, r.Kind, r.Key, scope)
-		if err != nil {
-			return nil, err
-		}
-		var n int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
-			r.Kind, r.Key, scope).Scan(&n); err != nil {
-			return nil, fmt.Errorf("memorai: read open proposals for %s %s: %w", r.Kind, r.Key, err)
-		}
-		if n > 0 {
-			return nil, fmt.Errorf("memorai: a proposal for %s %s is already pending; ask the user to approve or reject it first", r.Kind, r.Key)
-		}
-		res, err := tx.Exec(
-			`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row) `+
-				`VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-			r.Kind, r.Key, string(proposal), proposer, nowStr, r.Kind, scope, cur.Row)
-		if err != nil {
-			return nil, err
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return nil, err
-		}
-		it = Item{
-			ID: id, Kind: r.Kind, FactKey: r.Key, Record: r,
-			Proposer: proposer, CreatedAt: nowStr, State: "open",
-			Target: r.Kind, Scope: scope, BaseRow: cur.Row,
-		}
-		return []db.Event{{
-			Actor: proposer, Op: "propose", Table: "review_items",
-			RecordID: strconv.FormatInt(id, 10), After: jsonOf(it),
-		}}, nil
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var ev []db.Event
+		var err error
+		it, ev, err = ProposeRecordTx(tx, proposer, r, now)
+		return ev, err
 	})
 	if err != nil {
 		return Item{}, err
@@ -263,6 +280,23 @@ func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (
 // unattendedKey is the settings key holding the unattended mode's
 // end time (migration 3).
 const unattendedKey = "unattended_until"
+
+// The machine proposers (phase 2, task 3): items they propose are
+// the user's own words, not an agent's guess — the mining backfill
+// mines marked user sentences, the probe (task 6) will surface
+// verified findings. They are decided by the configured reviewer
+// agent immediately (MayDecide), without the age fallback or
+// unattended mode: the user's decision, 2026-11-16.
+const (
+	MinerProposer = "memorai-mining"
+	ProbeProposer = "memorai-probe"
+)
+
+// IsMachineProposer reports whether p is a machine proposer: the
+// mining backfill or the probe.
+func IsMachineProposer(p string) bool {
+	return p == MinerProposer || p == ProbeProposer
+}
 
 // readingSetting returns the settings table's value for key, or ""
 // when the key is absent (the read handle: settings are written only
@@ -386,13 +420,19 @@ func waitsForUser(cfg store.Config) error {
 // every item at any time through the CLI; an MCP client may decide
 // only when it is the configured reviewer agent and the user is away
 // — unattended mode on at now, or the item open at least
-// review_fallback_minutes (0 disables the age fallback). The scope of
-// the item no longer matters for deciding; the proposer rule stays in
-// Approve, so the reviewer agent's own proposals always wait for the
-// user. The CLI never calls this: the user is never refused.
+// review_fallback_minutes (0 disables the age fallback). An item
+// proposed by a machine proposer (IsMachineProposer) is decided at
+// once: the user's own words, reviewed at the moment they arrive
+// (phase 2, task 3). The scope of the item no longer matters for
+// deciding; the proposer rule stays in Approve, so the reviewer
+// agent's own proposals always wait for the user. The CLI never
+// calls this: the user is never refused.
 func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Time) error {
 	if cfg.ReviewerAgent == "" || decider != cfg.ReviewerAgent {
 		return waitsForUser(cfg)
+	}
+	if IsMachineProposer(it.Proposer) {
+		return nil
 	}
 	_, on, err := Unattended(d, now)
 	if err != nil {
@@ -471,6 +511,67 @@ func Open(d *db.DB) ([]Item, error) {
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// Counts splits the open queue in two (phase 2, task 3): forUser is
+// the queue that waits on the user (the brief's "Pending review"
+// line), mined the items proposed by a machine proposer that wait on
+// the configured reviewer agent (the brief's "Mined candidates"
+// line).
+func Counts(d *db.DB) (forUser, mined int, err error) {
+	items, err := Open(d)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, it := range items {
+		if IsMachineProposer(it.Proposer) {
+			mined++
+		} else {
+			forUser++
+		}
+	}
+	return forUser, mined, nil
+}
+
+// MinedDecisionLines reduces the decided items to the count lines the
+// brief's and the summary's "Decided for you by the reviewer agent:"
+// section print for the mined ones (phase 2, task 3): one line per
+// decider, "mined: <a> approved, <r> rejected by <agent>" — a queue
+// of mined approvals never lists out, the user sees the numbers and
+// can open the audit for the rest. Decided items without a
+// machine-proposer origin are left to the line-per-item render. Every
+// field goes through secrets.Redact: the store can be edited by
+// hand.
+func MinedDecisionLines(items []Item) []string {
+	type count struct{ approved, rejected int }
+	byDecider := map[string]*count{}
+	for _, it := range items {
+		if !IsMachineProposer(it.Proposer) {
+			continue
+		}
+		c := byDecider[it.DecidedBy]
+		if c == nil {
+			c = &count{}
+			byDecider[it.DecidedBy] = c
+		}
+		if it.State == "approved" {
+			c.approved++
+		} else {
+			c.rejected++
+		}
+	}
+	deciders := make([]string, 0, len(byDecider))
+	for decider := range byDecider {
+		deciders = append(deciders, decider)
+	}
+	sort.Strings(deciders)
+	out := make([]string, 0, len(deciders))
+	for _, decider := range deciders {
+		c := byDecider[decider]
+		out = append(out, fmt.Sprintf("mined: %d approved, %d rejected by %s",
+			c.approved, c.rejected, secrets.Redact(decider)))
+	}
+	return out
 }
 
 // Get returns the review item with the given ID. An unknown ID is an
@@ -585,6 +686,15 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 		if err != nil {
 			return nil, err
 		}
+		// The mined row of this item, if any, leaves the open queue
+		// in the same transaction as the decision (phase 2, task 3):
+		// a decided mined candidate is remembered by its state, and
+		// the row change carries its own audit event.
+		if ev, err := minedDecisionEvent(tx, decidedBy, id, "approved"); err != nil {
+			return nil, err
+		} else if ev != nil {
+			changeEvents = append(changeEvents, *ev)
+		}
 		if _, err := tx.Exec(
 			`UPDATE review_items SET state='approved', decided_by=?, decided_at=?, checked=? WHERE id=?`,
 			decidedBy, nowStr, checked, id); err != nil {
@@ -630,11 +740,44 @@ func Reject(d *db.DB, decidedBy, reason string, id int64, now time.Time) error {
 		it.DecidedBy = decidedBy
 		it.DecidedAt = nowStr
 		it.Checked = reason
-		return []db.Event{{
+		var events []db.Event
+		if ev, err := minedDecisionEvent(tx, decidedBy, id, "rejected"); err != nil {
+			return nil, err
+		} else if ev != nil {
+			events = append(events, *ev)
+		}
+		events = append(events, db.Event{
 			Actor: decidedBy, Op: "reject", Table: "review_items",
 			RecordID: strconv.FormatInt(id, 10), Before: before, After: jsonOf(it),
-		}}, nil
+		})
+		return events, nil
 	})
+}
+
+// minedDecisionEvent records the decision on the mined row of item
+// id, if one exists (phase 2, task 3): the backfill wrote a row
+// next to every mined item it proposed, and the row leaves the open
+// queue in the same transaction as the decision. It returns the
+// row's audit event when a row moved, nil when the item is not a
+// mined one (no row, or a row already decided): the event is what
+// keeps db.Write's "every change carries its audit" rule satisfied
+// either way.
+func minedDecisionEvent(tx *sql.Tx, actor string, itemID int64, state string) (*db.Event, error) {
+	res, err := tx.Exec(`UPDATE mined SET state=? WHERE item_id=? AND state='open'`, state, itemID)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: update the mined row of item %d: %w", itemID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	return &db.Event{
+		Actor: actor, Op: state, Table: "mined",
+		RecordID: strconv.FormatInt(itemID, 10), After: `{"state":"` + state + `"}`,
+	}, nil
 }
 
 // Line is the one-line summary of a review item for the CLI and the

@@ -55,6 +55,27 @@ type Config struct {
 	// round 3). The default is empty; a name that breaks the name
 	// syntax is a config error.
 	RepoNames map[string]string `json:"repo_names"`
+	// MiningMarkers maps a marker kind (rule, decision, correction,
+	// note) to a list of lowercase phrases: a user sentence carrying
+	// one of them becomes a mined candidate of that kind (phase 2,
+	// task 3). A kind the config does not carry keeps the built-in
+	// list, which the extractor applies; an unknown kind or an empty
+	// phrase is a config error.
+	MiningMarkers map[string][]string `json:"mining_markers"`
+	// MiningMaxTurnChars is the longest user turn the miner reads,
+	// in characters: a longer one is probably pasted and is skipped
+	// under long_turn. Zero keeps the built-in default (2000).
+	MiningMaxTurnChars int `json:"mining_max_turn_chars"`
+	// MiningSkipPrefixes are user-turn prefixes the miner never
+	// reads (program-driven prompts); a turn starting with one is
+	// skipped under skip_prefix. The default is empty.
+	MiningSkipPrefixes []string `json:"mining_skip_prefixes"`
+	// MiningQueueMax is the most open mined review items at once:
+	// with the queue at the cap the backfill stops proposing and
+	// leaves the remaining sources pending (reason queue full) until
+	// a decision frees a slot (phase 2, task 3). Zero keeps the
+	// built-in default (200).
+	MiningQueueMax int `json:"mining_queue_max"`
 }
 
 // HistoryRoot is one entry of the config's history key: the adapter
@@ -99,6 +120,17 @@ var configKeys = map[string]bool{
 	"review_fallback_minutes": true,
 	"review_max_age_days":     true,
 	"repo_names":              true,
+	"mining_markers":          true,
+	"mining_max_turn_chars":   true,
+	"mining_skip_prefixes":    true,
+	"mining_queue_max":        true,
+}
+
+// miningMarkerKinds are the marker kinds mining_markers may carry
+// (phase 2, task 3): the kinds the extractor matches in a user
+// sentence.
+var miningMarkerKinds = map[string]bool{
+	"rule": true, "decision": true, "correction": true, "note": true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with
@@ -395,6 +427,40 @@ func LoadConfig(home string) (Config, error) {
 	// error, not a zero (0 already means "fallback off").
 	if cfg.ReviewFallbackMinutes < 0 {
 		return cfg, fmt.Errorf("memorai: config.json: review_fallback_minutes must not be negative (0 turns the fallback off)")
+	}
+	// The mining caps are limits: a negative value is a config
+	// error, a zero keeps the built-in default (applied by the
+	// miner, not here).
+	if cfg.MiningMaxTurnChars < 0 {
+		return cfg, fmt.Errorf("memorai: config.json: mining_max_turn_chars must not be negative (0 keeps the default)")
+	}
+	if cfg.MiningQueueMax < 0 {
+		return cfg, fmt.Errorf("memorai: config.json: mining_queue_max must not be negative (0 keeps the default)")
+	}
+	// mining_markers: every kind is one the extractor matches, and
+	// no phrase is empty. The kinds are sorted so the error names a
+	// deterministic kind.
+	if cfg.MiningMarkers != nil {
+		kinds := make([]string, 0, len(cfg.MiningMarkers))
+		for k := range cfg.MiningMarkers {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		for _, kind := range kinds {
+			if !miningMarkerKinds[kind] {
+				return cfg, fmt.Errorf("memorai: config.json: mining_markers: unknown marker kind %q (want rule, decision, correction or note)", kind)
+			}
+			for _, phrase := range cfg.MiningMarkers[kind] {
+				if phrase == "" {
+					return cfg, fmt.Errorf("memorai: config.json: mining_markers: kind %s carries an empty phrase", kind)
+				}
+			}
+		}
+	}
+	for _, prefix := range cfg.MiningSkipPrefixes {
+		if prefix == "" {
+			return cfg, fmt.Errorf("memorai: config.json: mining_skip_prefixes carries an empty prefix")
+		}
 	}
 	return cfg, nil
 }

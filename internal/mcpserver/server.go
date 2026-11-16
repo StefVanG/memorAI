@@ -1,5 +1,5 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as fifteen tools. It holds no lock between calls:
+// agent sessions as sixteen tools. It holds no lock between calls:
 // each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
@@ -13,7 +13,11 @@
 // client may decide only when it is the configured reviewer agent and
 // the user is away (unattended mode on, or the item open at least
 // review_fallback_minutes), and the proposer of a change can never
-// approve it. memorai_review_show is read-only and open to every
+// approve it. An item proposed by a machine proposer (the mining
+// backfill's candidates, the probe) is decided by the reviewer agent
+// at once, no age or unattended mode: memorai_review_next is that
+// batch entry point, the oldest open items the client may decide now,
+// each in full. memorai_review_show is read-only and open to every
 // client: it returns the item's full detail, so a decider sees
 // everything they approve (design §6). The server never writes a
 // target repo: a stated fact stores the value and reports its stale
@@ -95,11 +99,11 @@ func Serve(home string) error {
 }
 
 // New returns the memorAI MCP server for the data home home and the
-// working directory workdir, with exactly fifteen tools:
+// working directory workdir, with exactly sixteen tools:
 // session_start, fact_get, fact_search, fact_propose, find, pending,
-// the four record tools (note, decision, lesson, rule), the three
-// review tools (approve, reject, show) and the two recall tools
-// (query, brief). workdir is
+// the four record tools (note, decision, lesson, rule), the four
+// review tools (approve, reject, show, review_next) and the two
+// recall tools (query, brief). workdir is
 // used once, at start-up, to find the repo the server runs in
 // (repos.Identity, with the home's config repo_names): scope repo
 // resolves against that repo's identity,
@@ -194,6 +198,10 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_review_show",
 		Description: "Show a queued change in full: every field of the proposal, its evidence, and the current version it would replace. Read-only, open to any client; the text is redacted.",
 	}, reviewShowHandler(d))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_review_next",
+		Description: "Return the oldest open review items this client may decide now, each in full detail, capped at limit (default 20). The batch entry point for the configured reviewer agent: mined candidates may be decided at once, everything else waits for the user.",
+	}, reviewNextHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_query",
 		Description: "Answer from the stored memory: an exact key match first, then the full-text records search and the fact keys and values, scoped to global and the repo this session runs in. Decisions and lessons carry their full chain of earlier versions.",
@@ -666,6 +674,64 @@ func reviewShowHandler(d *db.DB) mcp.ToolHandlerFor[reviewShowIn, any] {
 			return nil, nil, err
 		}
 		return textResult(text), nil, nil
+	}
+}
+
+// reviewNextCap is the most items memorai_review_next returns: a
+// batch the reviewer agent can work through in one pass, not a flood
+// of the agent's context.
+const reviewNextCap = 20
+
+type reviewNextIn struct {
+	Limit int `json:"limit,omitempty"`
+}
+
+// reviewNextHandler is the reviewer agent's batch entry point (phase
+// 2, task 3): the oldest open items the client may decide now
+// (review.MayDecide — a mined candidate for the reviewer agent, the
+// aged or unattended items otherwise, nothing for any other client),
+// each rendered in full (review.Detail), capped at the limit. Read-
+// only: deciding is memorai_review_approve / memorai_review_reject's
+// job.
+func reviewNextHandler(d *db.DB, home string) mcp.ToolHandlerFor[reviewNextIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in reviewNextIn) (*mcp.CallToolResult, any, error) {
+		limit := in.Limit
+		if limit <= 0 {
+			limit = reviewNextCap
+		}
+		if limit > reviewNextCap {
+			limit = reviewNextCap
+		}
+		cfg, err := store.LoadConfig(home)
+		if err != nil {
+			return nil, nil, err
+		}
+		decider := clientName(req)
+		items, err := review.Open(d)
+		if err != nil {
+			return nil, nil, err
+		}
+		now := time.Now()
+		var out []string
+		for _, it := range items {
+			if len(out) >= limit {
+				break
+			}
+			// The decision rule filters the batch: an item the
+			// client may not decide now is not in it.
+			if err := review.MayDecide(d, cfg, it, decider, now); err != nil {
+				continue
+			}
+			text, err := review.Detail(d, it)
+			if err != nil {
+				return nil, nil, err
+			}
+			out = append(out, text)
+		}
+		if len(out) == 0 {
+			return textResult("no open items you may decide now"), nil, nil
+		}
+		return textResult(strings.Join(out, "\n")), nil, nil
 	}
 }
 
