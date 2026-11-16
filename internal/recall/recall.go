@@ -355,9 +355,14 @@ func Brief(d *db.DB, scopes []string, maxBytes int) (string, error) {
 
 // shortLine is one brief line: "- <key>: <text>" plus the record's
 // first evidence summary in brackets — the citation, kept on one
-// line.
+// line. A lesson's text is "<tried> → <outcome>": the brief keeps
+// what was tried and what happened, not just the attempt.
 func shortLine(r records.Record) string {
-	l := "- " + secrets.Redact(r.Key) + ": " + secrets.Redact(r.Text)
+	text := r.Text
+	if r.Kind == "lesson" && r.Outcome != "" {
+		text = r.Text + " → " + r.Outcome
+	}
+	l := "- " + secrets.Redact(r.Key) + ": " + secrets.Redact(text)
 	if len(r.Evidence) > 0 {
 		l += " [" + secrets.Redact(r.Evidence[0].Summary) + "]"
 	}

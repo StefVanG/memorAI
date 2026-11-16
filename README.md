@@ -114,6 +114,7 @@ memorai brief [--repo <path>]
 memorai summary [--days N]
 memorai session-start
 memorai mcp
+memorai setup <agent>
 memorai guard <repo>
 memorai history survey
 ```
@@ -149,7 +150,8 @@ memorai history survey
   `reason: not recorded`, never an invented one.
 - `brief` prints the standing memory of the scope: the current rules,
   then the current decisions (newest first, at most 20) and lessons
-  (at most 10), each as `- <key>: <text> [<evidence citation>]`, plus
+  (at most 10), each as `- <key>: <text> [<evidence citation>]` — a
+  lesson's line is `- <key>: <tried> → <outcome> [<citation>]` — plus
   the pending review count. It is bounded in bytes (8192 by default);
   a brief that does not fit ends with `… more: run memorai query`.
 - `summary [--days N]` (default 7) reports the memory changes of the
@@ -157,6 +159,14 @@ memorai history survey
   from the audit table — and, under `Needs your eye:`, the open
   review items older than `review_max_age_days`: a queue that has
   been waiting gets your attention instead of piling up silently.
+- `setup <agent>` (claude-code, codex or qwen-code) prints the MCP
+  registration for that agent — the `mcp add` command with the
+  absolute path of the running binary, symlinks resolved — and the
+  startup snippet for its global instruction file (`~/.claude/CLAUDE.md`,
+  `~/.codex/AGENTS.md` or `~/.qwen/QWEN.md`): the same preamble the
+  server sends in its initialize response, the fallback for agents
+  that ignore server instructions. It prints, never writes: you (or
+  your own tooling) put both in place.
 - `history survey` reads the configured agent-history roots
   (read-only: no database, and turn text never reaches the output)
   and reports per root the sessions found, parsed, incomplete,
@@ -314,26 +324,14 @@ instructions: the preamble plus the current in-scope rules with
 their citation, so the rules reach the agent's context from the
 first message.
 
-Claude Code:
+`memorai setup <agent>` (claude-code, codex or qwen-code) prints
+the registration for that agent — the `mcp add` command with the
+absolute path of the running binary, symlinks resolved — and the
+startup snippet for its global instruction file; it prints, never
+writes. For example, for Qwen Code:
 
 ```sh
-claude mcp add memorai -- memorai mcp
-```
-
-Codex — in `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.memorai]
-command = "memorai"
-args = ["mcp"]
-```
-
-Qwen Code — in `settings.json`:
-
-```json
-"mcpServers": {
-  "memorai": { "command": "memorai", "args": ["mcp"] }
-}
+qwen mcp add -s user memorai /path/to/memorai mcp
 ```
 
 ## Session-start hook

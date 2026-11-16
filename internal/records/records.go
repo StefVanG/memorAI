@@ -115,7 +115,7 @@ func Validate(r Record) error {
 		return fmt.Errorf("memorai: invalid scope %q for record %s", r.Scope, r.Key)
 	}
 	if r.Text == "" {
-		return fmt.Errorf("memorai: record %s needs text", r.Key)
+		return fmt.Errorf("memorai: %s %s needs text", r.Kind, r.Key)
 	}
 	if r.Kind == "decision" && r.Question == "" {
 		return fmt.Errorf("memorai: decision %s needs a question", r.Key)

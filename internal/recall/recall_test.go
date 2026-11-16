@@ -255,6 +255,26 @@ func TestBriefScopesAndCap(t *testing.T) {
 	}
 }
 
+// TestBriefLessonLineKeepsOutcome: the brief's line for a lesson
+// keeps both what was tried and what happened — "- <key>: <tried> →
+// <outcome>" plus the evidence citation — so the outcome is never
+// lost from the session-start report.
+func TestBriefLessonLineKeepsOutcome(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "lesson", Key: "zstd", Scope: "global",
+		Text: "shell out to zstd", Outcome: "the binary is not installed",
+		SourceClass: "S1", Evidence: evidence("stated")}, now0)
+
+	b, err := Brief(d, []string{"global"}, 8192)
+	if err != nil {
+		t.Fatalf("Brief: %v", err)
+	}
+	want := "- zstd: shell out to zstd → the binary is not installed [stated]"
+	if !strings.Contains(b, want) {
+		t.Fatalf("brief lesson line lacks the outcome:\n%s", b)
+	}
+}
+
 // TestInstructionsOnlyCurrentScopedRules (Review Focus 4): the
 // instructions carry only the current rules in scope — a
 // superseded rule's text and a rule from another repo are absent —

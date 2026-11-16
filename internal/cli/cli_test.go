@@ -22,6 +22,7 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
@@ -1186,6 +1187,20 @@ func TestQueryAndBriefCLI(t *testing.T) {
 	}
 }
 
+// TestQueryNoHits: a query that matches nothing says "no hits" on
+// stdout and keeps exit code 0 — the same words as the MCP tool — so
+// a person typing it can't tell "no match" from "broken".
+func TestQueryNoHits(t *testing.T) {
+	_, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"query", "zzqq-undefined-xyzzy"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("query (no match) exited %d, want 0: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "no hits") {
+		t.Fatalf("query (no match) output %q, want it to say no hits", out.String())
+	}
+}
+
 // TestSummaryNeedsYourEye: the summary lists the records and facts
 // created or superseded in the window, one line each (from the audit
 // table), and under "Needs your eye:" the open review items older
@@ -1244,5 +1259,102 @@ func TestSummaryNeedsYourEye(t *testing.T) {
 	}
 	if strings.Contains(eye, "new.key") {
 		t.Fatalf("the young item is listed under Needs your eye:\n%s", s)
+	}
+}
+
+// resolvedBinary is the absolute path of the running test binary,
+// symlinks resolved — the same resolution memorai setup applies to
+// the running memorai binary, so the expected registration is built
+// from it.
+func resolvedBinary(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	return resolved
+}
+
+// setupOutput runs memorai setup <agent> and returns its stdout,
+// failing the test unless the command exits 0.
+func setupOutput(t *testing.T, agent string) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"setup", agent}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("setup %s exited %d, want 0: %s", agent, rc, errOut.String())
+	}
+	return out.String()
+}
+
+// TestSetupClaudeCode: setup prints the claude-code registration with
+// the absolute path of the running binary (symlinks resolved) and the
+// startup snippet for its global instruction file — it prints, never
+// writes (design §3).
+func TestSetupClaudeCode(t *testing.T) {
+	bin := resolvedBinary(t)
+	s := setupOutput(t, "claude-code")
+	for _, want := range []string{
+		"claude mcp add -s user memorai -- " + bin + " mcp",
+		"~/.claude/CLAUDE.md",
+		recall.Preamble,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("setup claude-code output lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+// TestSetupCodex: same for codex — its registration and the
+// instruction file it adds the snippet to.
+func TestSetupCodex(t *testing.T) {
+	bin := resolvedBinary(t)
+	s := setupOutput(t, "codex")
+	for _, want := range []string{
+		"codex mcp add memorai -- " + bin + " mcp",
+		"~/.codex/AGENTS.md",
+		recall.Preamble,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("setup codex output lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+// TestSetupQwenCode: same for qwen-code.
+func TestSetupQwenCode(t *testing.T) {
+	bin := resolvedBinary(t)
+	s := setupOutput(t, "qwen-code")
+	for _, want := range []string{
+		"qwen mcp add -s user memorai " + bin + " mcp",
+		"~/.qwen/QWEN.md",
+		recall.Preamble,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("setup qwen-code output lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+// TestSetupUnknownAgent: an agent outside the three is a usage error
+// (exit 2) that lists the three, and setup without an agent is a
+// usage error too.
+func TestSetupUnknownAgent(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"setup", "aider"}, &out, &errOut, time.Now()); rc != 2 {
+		t.Fatalf("setup aider exited %d, want 2 (usage): %s%s", rc, out.String(), errOut.String())
+	}
+	for _, want := range []string{"claude-code", "codex", "qwen-code"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("usage error %q does not list %s", errOut.String(), want)
+		}
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"setup"}, &out, &errOut, time.Now()); rc != 2 {
+		t.Fatalf("setup (no agent) exited %d, want 2 (usage): %s", rc, errOut.String())
 	}
 }

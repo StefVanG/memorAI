@@ -86,6 +86,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runSessionStart(rest, stdout, now)
 	case "mcp":
 		return runMCP(rest, stdout, stderr)
+	case "setup":
+		return runSetup(rest, stdout, stderr)
 	case "guard":
 		return runGuard(rest, stdout, stderr)
 	case "history":
@@ -204,6 +206,7 @@ Usage:
   memorai summary [--days N]
   memorai session-start
   memorai mcp
+  memorai setup <agent>
   memorai guard <repo>
   memorai history survey
 `)
@@ -723,6 +726,12 @@ func runQuery(rest []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprint(stdout, recall.Render(a))
 	}
+	if len(answers) == 0 {
+		// "no hits" is the MCP tool's words for the same case: a
+		// person typing the query must tell "no match" from
+		// "broken"; the exit code stays 0.
+		fmt.Fprintln(stdout, "no hits")
+	}
 	return 0
 }
 
@@ -1127,6 +1136,76 @@ func runMCP(rest []string, stdout, stderr io.Writer) int {
 	if err := RunMCP(store.Home()); err != nil {
 		return fail(err, stderr)
 	}
+	return 0
+}
+
+// --- setup ---
+
+// setupAgent is what memorai setup prints for one agent: its MCP
+// registration (with the running binary's absolute path, symlinks
+// resolved) and the agent's global instruction file — printed as the
+// file to edit, never edited (design §3: per-repo setup is not
+// memorAI's job; the user or their own tooling puts both in place).
+type setupAgent struct {
+	command func(bin string) string
+	file    string
+}
+
+// setupAgents is the agents setup knows, with each registration
+// checked against the CLI's mcp add --help on 2026-11-16 (Claude
+// Code 2.1.325, Codex CLI 0.169.0, Qwen Code 0.27.3).
+var setupAgents = map[string]setupAgent{
+	"claude-code": {
+		command: func(bin string) string { return "claude mcp add -s user memorai -- " + bin + " mcp" },
+		file:    "~/.claude/CLAUDE.md",
+	},
+	"codex": {
+		command: func(bin string) string { return "codex mcp add memorai -- " + bin + " mcp" },
+		file:    "~/.codex/AGENTS.md",
+	},
+	"qwen-code": {
+		command: func(bin string) string { return "qwen mcp add -s user memorai " + bin + " mcp" },
+		file:    "~/.qwen/QWEN.md",
+	},
+}
+
+// executablePath is the absolute path of the running binary,
+// symlinks resolved: the registration must point at the file that is
+// actually executed, so a memorai reached through a symlink
+// registers the target.
+func executablePath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("find the running binary: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", fmt.Errorf("resolve the running binary: %w", err)
+	}
+	return resolved, nil
+}
+
+// runSetup prints the agent's MCP registration and the startup
+// snippet for its global instruction file — recall.Preamble, the
+// same text the MCP server sends in its initialize response, the
+// fallback for agents that ignore server instructions (design §3).
+// It prints, never writes, and reads no data home.
+func runSetup(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("setup", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai setup <claude-code|codex|qwen-code>")
+	}
+	agent, ok := setupAgents[pos[0]]
+	if !ok {
+		return usageErr(stderr, "unknown agent %q (want claude-code, codex or qwen-code)", pos[0])
+	}
+	bin, err := executablePath()
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "Register memorai with %s (run this):\n%s\n\n", pos[0], agent.command(bin))
+	fmt.Fprintf(stdout, "Then add this to %s:\n%s\n", agent.file, recall.Preamble)
 	return 0
 }
 

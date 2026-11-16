@@ -363,6 +363,27 @@ func TestValidateMissingSummaryNamesKind(t *testing.T) {
 	}
 }
 
+// TestValidateEmptyTextNamesKind: a record without text is refused
+// with the record's kind in the message — "note", not "record",
+// which names the table, not the kind.
+func TestValidateEmptyTextNamesKind(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
+	r := note("app.team", "")
+
+	_, _, err := Add(d, "cli", r, now)
+	if err == nil {
+		t.Fatal("Add accepted a record without text")
+	}
+	want := "memorai: note app.team needs text"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	if n := tableCount(t, d, "records"); n != 0 {
+		t.Fatalf("records has %d rows, want none", n)
+	}
+}
+
 // TestConcurrentAddSameKeySerializes: two processes adding the same
 // record at once must serialize, not fail. AddTx reads the current
 // row inside its write transaction (BEGIN IMMEDIATE), so each writer
