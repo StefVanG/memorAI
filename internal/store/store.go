@@ -27,6 +27,10 @@ type Config struct {
 	GraduationThreshold int           `json:"graduation_threshold"`
 	PrivateTerms        []string      `json:"private_terms"`
 	History             []HistoryRoot `json:"history"`
+	// ReviewerAgent is the MCP client name allowed to approve global
+	// review items; empty (the default) means only the user, through
+	// the CLI, approves global items (design §6).
+	ReviewerAgent string `json:"reviewer_agent"`
 }
 
 // HistoryRoot is one entry of the config's history key: the adapter
@@ -64,6 +68,7 @@ var configKeys = map[string]bool{
 	"graduation_threshold": true,
 	"private_terms":        true,
 	"history":              true,
+	"reviewer_agent":       true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with

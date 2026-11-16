@@ -184,7 +184,8 @@ func TestNothingWritesInRepos(t *testing.T) {
 
 // TestRemovedCommandsExplain: the removed commands fail with a
 // one-line explanation instead of silently disappearing or behaving
-// like a usage error.
+// like a usage error. (approve is not here: phase 1 brought it back
+// as the review decision command, memorai approve <id>.)
 func TestRemovedCommandsExplain(t *testing.T) {
 	now := time.Now()
 	t.Setenv("MEMORAI_HOME", t.TempDir())
@@ -193,7 +194,6 @@ func TestRemovedCommandsExplain(t *testing.T) {
 		{"rules", "render"},
 		{"sync"},
 		{"summary"},
-		{"approve", "abc123"},
 	} {
 		var out, errOut bytes.Buffer
 		rc := cli.Run(args, &out, &errOut, now)

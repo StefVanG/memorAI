@@ -139,6 +139,12 @@ func Validate(r Record) error {
 			return fmt.Errorf("memorai: %s matches a secret pattern; not stored", f.name)
 		}
 	}
+	// The summary check runs before facts.ValidateEvidence with the
+	// record's kind in the message: the fact's text naming a fact is
+	// kept for facts.
+	if !facts.EvidenceSummarised(r.Evidence) {
+		return fmt.Errorf("memorai: a %s needs evidence with a summary", r.Kind)
+	}
 	return facts.ValidateEvidence(r.Evidence)
 }
 
@@ -364,21 +370,23 @@ func AddTx(tx *sql.Tx, actor string, r Record, now time.Time) (old Record, event
 // its evidence are inserted, and the change and its audit events
 // commit together (design §3). A changed decision or lesson without
 // a WhyChanged is refused (Review Focus 1). An Add with the same
-// content as the current row is a no-op returning the old record: it
-// changes nothing, so it commits zero changes and adds no audit
-// event.
-func Add(d *db.DB, actor string, r Record, now time.Time) (Record, error) {
+// content as the current row is a no-op: it changes nothing, so it
+// commits zero changes, adds no audit event, and returns changed
+// false with the current record as old. changed is true when a row
+// was stored (first row or supersede); old is the current record as
+// it stood before the store (zero for a first row).
+func Add(d *db.DB, actor string, r Record, now time.Time) (old Record, changed bool, err error) {
 	if err := Validate(r); err != nil {
-		return Record{}, err
+		return old, false, err
 	}
-	var old Record
-	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		var ev []db.Event
 		var werr error
 		old, ev, werr = AddTx(tx, actor, r, now)
+		changed = werr == nil && len(ev) > 0
 		return ev, werr
 	})
-	return old, err
+	return old, changed, err
 }
 
 // Current returns the current records of kind (all kinds when kind is

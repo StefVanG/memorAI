@@ -56,7 +56,7 @@ func note(key, text string) Record {
 // current record (zero when r is the first row of its key).
 func mustAdd(t *testing.T, d *db.DB, r Record, now time.Time) Record {
 	t.Helper()
-	old, err := Add(d, "cli", r, now)
+	old, _, err := Add(d, "cli", r, now)
 	if err != nil {
 		t.Fatalf("Add %s %s: %v", r.Kind, r.Key, err)
 	}
@@ -80,7 +80,7 @@ func TestDecisionSupersedeNeedsWhy(t *testing.T) {
 
 	second := first
 	second.Text = "mattn"
-	_, err := Add(d, "cli", second, now.Add(time.Hour))
+	_, _, err := Add(d, "cli", second, now.Add(time.Hour))
 	if err == nil {
 		t.Fatal("Add of a changed decision without WhyChanged succeeded, want a refusal")
 	}
@@ -153,9 +153,12 @@ func TestSameContentNoop(t *testing.T) {
 	mustAdd(t, d, note("app.team", "the platform team"), now)
 	auditBefore := tableCount(t, d, "audit")
 
-	old, err := Add(d, "cli", note("app.team", "the platform team"), now.Add(time.Hour))
+	old, changed, err := Add(d, "cli", note("app.team", "the platform team"), now.Add(time.Hour))
 	if err != nil {
 		t.Fatalf("second Add: %v", err)
+	}
+	if changed {
+		t.Fatal("no-op Add reported a change, want changed false")
 	}
 	if old.Text != "the platform team" || old.Kind != "note" {
 		t.Fatalf("no-op Add returned %q %q, want the current record", old.Kind, old.Text)
@@ -322,7 +325,7 @@ func TestRecordSecretRefused(t *testing.T) {
 	r := note("app.team", "the platform team")
 	r.Reason = secret
 
-	_, err := Add(d, "cli", r, now)
+	_, _, err := Add(d, "cli", r, now)
 	if err == nil {
 		t.Fatal("Add accepted a record with a secret reason")
 	}
@@ -335,6 +338,28 @@ func TestRecordSecretRefused(t *testing.T) {
 	}
 	if n := tableCount(t, d, "audit"); n != 0 {
 		t.Fatalf("audit has %d rows, want none (a refusal commits nothing)", n)
+	}
+}
+
+// TestValidateMissingSummaryNamesKind: a record without an evidence
+// summary is refused with the record's kind in the message, not the
+// facts text naming a fact (the facts text is kept for facts).
+func TestValidateMissingSummaryNamesKind(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
+	r := note("style", "use tabs")
+	r.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: ""}}
+
+	_, _, err := Add(d, "cli", r, now)
+	if err == nil {
+		t.Fatal("Add accepted a record without an evidence summary")
+	}
+	want := "memorai: a note needs evidence with a summary"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	if n := tableCount(t, d, "records"); n != 0 {
+		t.Fatalf("records has %d rows, want none", n)
 	}
 }
 
@@ -369,7 +394,7 @@ func TestConcurrentAddSameKeySerializes(t *testing.T) {
 			defer wg.Done()
 			r := note("k", fmt.Sprintf("v%d", i))
 			r.Evidence = evidence(fmt.Sprintf("concurrent add %d", i))
-			if _, err := Add(ds[i%2], "cli", r, time.Now()); err != nil {
+			if _, _, err := Add(ds[i%2], "cli", r, time.Now()); err != nil {
 				errs[i] = err
 			}
 		}(i)

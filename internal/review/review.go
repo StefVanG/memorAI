@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
@@ -244,6 +245,47 @@ func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (
 	return it, nil
 }
 
+// targets are the review item targets: fact, or the record kind a
+// record item proposes (note, decision, lesson, rule). A target is
+// the prefix of the item's id.
+var targets = map[string]bool{
+	"fact": true, "note": true, "decision": true, "lesson": true, "rule": true,
+}
+
+// ParseID parses the id form "<target>-<n>": the target (fact, note,
+// decision, lesson or rule) plus the item's numeric id. An id with an
+// unknown target or no number is an error naming the expected forms.
+func ParseID(id string) (string, int64, error) {
+	i := strings.IndexByte(id, '-')
+	if i <= 0 || !targets[id[:i]] {
+		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", id)
+	}
+	n, err := strconv.ParseInt(id[i+1:], 10, 64)
+	if err != nil || n <= 0 {
+		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", id)
+	}
+	return id[:i], n, nil
+}
+
+// GetByID returns the review item addressed by its id "<target>-<n>"
+// and refuses an id whose target prefix is not the item's target: an
+// item is addressable only through its own target (design §6 — the
+// id the user sees in pending is the only id that decides it).
+func GetByID(d *db.DB, id string) (Item, error) {
+	target, n, err := ParseID(id)
+	if err != nil {
+		return Item{}, err
+	}
+	it, err := Get(d, n)
+	if err != nil {
+		return Item{}, err
+	}
+	if it.Target != target {
+		return Item{}, fmt.Errorf("memorai: %s is a %s item", id, it.Target)
+	}
+	return it, nil
+}
+
 // Open returns every open review item, oldest first.
 func Open(d *db.DB) ([]Item, error) {
 	rows, err := d.SQL().Query(`SELECT ` + itemColumns + ` FROM review_items WHERE state='open' ORDER BY id`)
@@ -315,6 +357,9 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 		if decidedBy == it.Proposer {
 			return nil, errors.New("memorai: the proposer of a change cannot approve it")
 		}
+		// The item as proposed: the audit Before field, taken before
+		// the decision touches the item or its record.
+		before := jsonOf(it)
 		var changeEvents []db.Event
 		if it.Target == "fact" {
 			// The base-value check runs on the row as it stands
@@ -353,12 +398,15 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 			if err := records.Validate(it.Record); err != nil {
 				return nil, err
 			}
+			// The approver is the second party that decided the
+			// change: record who made the decision, not only who
+			// proposed it.
+			it.Record.DecidedBy = decidedBy
 			_, changeEvents, err = records.AddTx(tx, decidedBy, it.Record, now)
 		}
 		if err != nil {
 			return nil, err
 		}
-		before := jsonOf(it)
 		if _, err := tx.Exec(
 			`UPDATE review_items SET state='approved', decided_by=?, decided_at=?, checked=? WHERE id=?`,
 			decidedBy, nowStr, checked, id); err != nil {
@@ -403,14 +451,26 @@ func Reject(d *db.DB, decidedBy, reason string, id int64, now time.Time) error {
 }
 
 // Line is the one-line summary of a review item for the CLI and the
-// MCP pending report: the approval ID, the fact's value and the
-// evidence summary it was proposed with. The value and the summary go
-// through secrets.Redact: the line is shown to agents.
+// MCP pending report: the approval ID, the proposed change and the
+// evidence summary it was proposed with. Fact items keep the phase-0
+// form; record items carry the proposer's client name and the scope,
+// which the decider needs to know (design §6). The text, the value,
+// the proposer and the summary go through secrets.Redact: the line
+// is shown to agents.
 func Line(it Item) string {
-	summary := ""
-	if len(it.Proposal.Evidence) > 0 {
-		summary = it.Proposal.Evidence[0].Summary
+	if it.Target == "fact" {
+		summary := ""
+		if len(it.Proposal.Evidence) > 0 {
+			summary = it.Proposal.Evidence[0].Summary
+		}
+		return fmt.Sprintf("fact-%d %s = %s (proposed by an agent, %s)",
+			it.ID, it.FactKey, secrets.Redact(it.Proposal.Value), secrets.Redact(summary))
 	}
-	return fmt.Sprintf("fact-%d %s = %s (proposed by an agent, %s)",
-		it.ID, it.FactKey, secrets.Redact(it.Proposal.Value), secrets.Redact(summary))
+	summary := ""
+	if len(it.Record.Evidence) > 0 {
+		summary = it.Record.Evidence[0].Summary
+	}
+	return fmt.Sprintf("%s-%d %s: %s (proposed by %s in %s, %s)",
+		it.Target, it.ID, it.FactKey, secrets.Redact(it.Record.Text),
+		secrets.Redact(it.Proposer), it.Scope, secrets.Redact(summary))
 }

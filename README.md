@@ -6,12 +6,13 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: phase 0/0b of [`docs/design.md`](docs/design.md)** — the
-core rework: the store is SQLite with a transactional audit, the
-git-backed data home and every write into repos are gone. Phase 0b
-adds the read-only history adapters and `memorai history survey`
-(docs/history-formats.md). Later phases add `brief`, `note`,
-`decision`, `lesson`, `rule`, `query` and `backup` / `restore`.
+**Status: phase 1 of [`docs/design.md`](docs/design.md)** — the
+store is SQLite with a transactional audit, the read-only history
+adapters report on agent sessions (docs/history-formats.md), and
+records — notes, decisions, lessons and rules — are written from the
+CLI and the MCP server, with review routing: an agent's own idea is
+queued for a second party, never stored on its own word. Later
+phases add `brief`, `query` and `backup` / `restore`.
 
 ## Principles
 
@@ -96,10 +97,15 @@ memorai fact history <id>
 memorai use add <id> <repo-path> <file> <pattern>
 memorai find <literal>
 memorai check
+memorai note <key> <text> [--repo <path>] [--evidence <text>]
+memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [--repo <path>] [--evidence <text>]
+memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
+memorai rule <key> <text> [--repo <path>] [--evidence <text>]
+memorai record history <kind> <key> [--repo <path>]
 memorai pending
-memorai show fact-<id>
-memorai approve fact-<id>
-memorai reject fact-<id>
+memorai show <id>
+memorai approve <id>
+memorai reject <id>
 memorai session-start
 memorai mcp
 memorai guard <repo>
@@ -113,10 +119,19 @@ memorai history survey
   is unverified. `--origin` is `stated` (you said it), `file` (read
   from a file) or `inferred` (a guess).
 - `fact history` prints the fact's whole chain, newest first.
+- `note`, `decision`, `lesson` and `rule` store a record as you,
+  directly (S1). `--repo <path>` scopes the record to that repo's
+  root commit (without it: global). A decision or lesson that
+  replaces an earlier one needs `--why-changed`. `record history`
+  prints the record's chain, newest first: one line
+  `<valid_from> <status> <text>` per row.
 - `check` prints every drifted copy and every lost pattern; exit 1
   while anything needs attention.
-- `pending` lists the fact proposals an agent queued; `approve` /
-  `reject` decide them (human-only).
+- `pending` lists the fact and record proposals queued for a
+  decision; `show`, `approve` and `reject` take the item's id —
+  `fact-<n>`, `note-<n>`, `decision-<n>`, `lesson-<n>` or
+  `rule-<n>` — and an id with the wrong prefix is refused. `approve`
+  and `reject` are human-only at the CLI.
 - `history survey` reads the configured agent-history roots
   (read-only: no database, and turn text never reaches the output)
   and reports per root the sessions found, parsed, incomplete,
@@ -126,18 +141,50 @@ memorai history survey
   A missing root is a line, not an error: the agent may not be
   installed.
 
+## Writing memory
+
+Records are the four kinds of memory a session can hold: notes,
+decisions (a question and the choice made), lessons (what was tried,
+what happened) and rules. You store them directly at the CLI (above).
+An agent stores them through the MCP record tools —
+`memorai_note`, `memorai_decision`, `memorai_lesson`,
+`memorai_rule` — naming who spoke:
+
+- `said_by "user"` — you said it in the session — is stored
+  directly (S1), with the evidence flagged as the agent's account:
+  the record says you said it, the flag says the agent wrote it
+  down.
+- `said_by "agent"` — the agent's own idea — is **never stored**: it
+  is queued for review (S3) as `queued for review: <kind>-<n>`.
+
+The queue is decided the way fact proposals are: by you at the CLI
+(`memorai approve|reject <id>`), or by a second party in the item's
+scope through `memorai_review_approve` / `memorai_review_reject` —
+never by the proposer (see the approval model).
+
 ## The approval model
 
-Agents work through the MCP server. A `stated` proposal stores the
-fact and reports its stale copies or possible conflicts; an
-`inferred` proposal is only queued for you (`memorai pending`, then
-`approve` / `reject`). The MCP server has no approve, reject or
-edited tool, so an agent cannot approve its own work through it.
+Every queued change is decided by a second party, never by its
+proposer. A `stated` fact proposal stores the fact and reports its
+stale copies or possible conflicts; an `inferred` fact proposal and
+every record an agent came up with itself are only queued.
+`memorai pending` lists the queue by id (`fact-<n>`, `note-<n>`,
+`decision-<n>`, `lesson-<n>`, `rule-<n>`); an id with the wrong
+target prefix is refused.
 
-The no-self-approval guarantee is a property of the MCP server, not of
-the machine: any process with a shell can run `memorai approve`, and
-the CLI does not ask who is calling. If you run agents with shell
-access, tell them not to approve.
+The server's review tools decide too, under a scope rule: a
+repo-scoped item only from a server session running inside that repo;
+a global item only from the client named in `reviewer_agent` (empty:
+no MCP client may decide it, only you through the CLI). Approving
+also needs a `checked` note — what was actually checked. The
+proposer's client name is recorded on every item, and the proposer is
+refused in every path, even from a second session with the same
+name: identity is recorded, not authenticated.
+
+The no-self-approval guarantee is a property of the recorded
+identity, not of the machine: any process with a shell can run
+`memorai approve`, and the CLI does not ask who is calling. If you
+run agents with shell access, tell them not to approve.
 
 ## Data home and configuration
 
@@ -162,6 +209,7 @@ mode serialises the writers. It is never pushed.
 | `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `history` | The agent-history roots `history survey` reads: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
+| `reviewer_agent` | The MCP client name allowed to approve global review items; empty (default) means only you, through the CLI, approve them. |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
 move it away and run `init` again — there is no migration, the new
@@ -184,9 +232,16 @@ Every agent-facing and CLI surface hides matching text as
 
 ## MCP server
 
-The server speaks MCP on stdin/stdout and exposes exactly six tools:
+The server speaks MCP on stdin/stdout and exposes twelve tools:
 `memorai_session_start`, `memorai_fact_get`, `memorai_fact_search`,
-`memorai_fact_propose`, `memorai_find`, `memorai_pending`.
+`memorai_fact_propose`, `memorai_find`, `memorai_pending`, the four
+record tools `memorai_note`, `memorai_decision`, `memorai_lesson`,
+`memorai_rule`, and the two review tools `memorai_review_approve`,
+`memorai_review_reject`. The server records the client's initialize
+name as its agent identity (the review rules apply to it), and
+resolves the repo it runs in from its working directory once, at
+start-up: the record tools' `scope "repo"` and the repo-local
+approval rule compare against it.
 
 Claude Code:
 

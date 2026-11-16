@@ -22,6 +22,8 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
@@ -918,5 +920,177 @@ func TestHistorySurveyPrintsNoContent(t *testing.T) {
 		if strings.Contains(s, text) {
 			t.Errorf("survey output carries turn text %q:\n%s", text, s)
 		}
+	}
+}
+
+// TestDecisionCLIStoresAndSupersedes: a decision is stored directly by
+// the user (S1); a changed decision that replaces an earlier one must
+// say why it changed; the record history prints the chain, newest
+// first.
+func TestDecisionCLIStoresAndSupersedes(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	if rc := cli.Run([]string{"decision", "db.driver",
+		"--question", "which sqlite driver?", "--choice", "modernc"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("decision (first) exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "stored: decision db.driver") {
+		t.Fatalf("first decision output %q does not confirm the store", out.String())
+	}
+
+	// A changed decision without --why-changed is refused.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"decision", "db.driver",
+		"--question", "which sqlite driver?", "--choice", "mattn"}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("decision (changed, no why) exited %d, want 1: %s", rc, out.String())
+	}
+	if !strings.Contains(errOut.String(), "replaces an earlier one; say why it changed") {
+		t.Fatalf("refusal %q does not name the missing reason", errOut.String())
+	}
+
+	// With the reason, the decision supersedes the earlier one.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"decision", "db.driver",
+		"--question", "which sqlite driver?", "--choice", "mattn",
+		"--why-changed", "cgo-free beats cgo"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("decision (changed) exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "stored: decision db.driver") {
+		t.Fatalf("changed decision output %q does not confirm the store", out.String())
+	}
+
+	d := openDB(t, home)
+	rows, err := records.History(d, "decision", "db.driver", "global")
+	if err != nil {
+		t.Fatalf("records.History: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("history has %d rows, want 2", len(rows))
+	}
+	if rows[0].Text != "mattn" || rows[0].Status != "stated-unverified" {
+		t.Fatalf("newest row = %q %q, want mattn stated-unverified", rows[0].Text, rows[0].Status)
+	}
+	if rows[1].Text != "modernc" || rows[1].Status != "superseded" || rows[1].ValidTo == "" {
+		t.Fatalf("older row = %q %q valid_to %q, want modernc superseded with valid_to",
+			rows[1].Text, rows[1].Status, rows[1].ValidTo)
+	}
+
+	// The CLI history prints one line per row, newest first.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"record", "history", "decision", "db.driver"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("record history exited %d: %s", rc, errOut.String())
+	}
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("record history printed %d lines, want 2:\n%s", len(lines), out.String())
+	}
+	if !strings.HasSuffix(lines[0], "stated-unverified mattn") {
+		t.Fatalf("newest line %q does not end with the current choice", lines[0])
+	}
+	if !strings.HasSuffix(lines[1], "superseded modernc") {
+		t.Fatalf("older line %q does not end with the superseded choice", lines[1])
+	}
+}
+
+// TestRuleWithRepoScope: --repo scopes a record to the repo's root
+// commit id, so the same key can hold a global rule and a repo rule;
+// the record is stored as the user's (S1) with the default CLI
+// evidence summary.
+func TestRuleWithRepoScope(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	if rc := cli.Run([]string{"rule", "style", "always use tabs", "--repo", repoPath},
+		&out, &errOut, now); rc != 0 {
+		t.Fatalf("rule --repo exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "stored: rule style") {
+		t.Fatalf("rule output %q does not confirm the store", out.String())
+	}
+	id, err := repos.RootID(repoPath)
+	if err != nil {
+		t.Fatalf("repos.RootID: %v", err)
+	}
+	d := openDB(t, home)
+	r, err := records.Get(d, "rule", "style", "repo:"+id)
+	if err != nil {
+		t.Fatalf("records.Get (repo scope): %v", err)
+	}
+	if r.SourceClass != "S1" {
+		t.Fatalf("rule source class = %q, want S1 (the user speaks at the CLI)", r.SourceClass)
+	}
+	if len(r.Evidence) != 1 || r.Evidence[0].Summary != "stated by the user at the CLI" {
+		t.Fatalf("rule evidence = %+v, want one statement with the default CLI summary", r.Evidence)
+	}
+	if _, err := records.Get(d, "rule", "style", "global"); err == nil {
+		t.Fatal("a global rule exists, want only the repo-scoped one")
+	}
+}
+
+// TestApproveRecordItemFromCLI: a record proposal queued by an agent
+// is decided by the user through memorai approve <target>-<n>, and an
+// id whose target prefix is not the item's target is refused naming
+// the item's target.
+func TestApproveRecordItemFromCLI(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+
+	it, err := review.ProposeRecord(d, "mcp", records.Record{
+		Kind: "note", Key: "greeting", Scope: "global", Text: "say hi",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("review.ProposeRecord: %v", err)
+	}
+	id := "note-" + strconv.FormatInt(it.ID, 10)
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"pending"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("pending exited %d: %s", rc, errOut.String())
+	}
+	wantLine := fmt.Sprintf("note-%d greeting: say hi (proposed by mcp in global, guessed in session)", it.ID)
+	if !strings.Contains(out.String(), wantLine) {
+		t.Fatalf("pending did not list the record proposal:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve %s exited %d: %s", id, rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "approved: "+id) {
+		t.Fatalf("approve output %q does not confirm the approval", out.String())
+	}
+	r, err := records.Get(d, "note", "greeting", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.Text != "say hi" || r.SourceClass != "S3" {
+		t.Fatalf("record = %q %q, want say hi S3 (the source class of the proposal is kept)", r.Text, r.SourceClass)
+	}
+	got, err := review.Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("review.Get: %v", err)
+	}
+	if got.State != "approved" {
+		t.Fatalf("item state = %q, want approved", got.State)
+	}
+
+	// An id whose target prefix is not the item's target is refused.
+	out.Reset()
+	errOut.Reset()
+	wrong := "fact-" + strconv.FormatInt(it.ID, 10)
+	if rc := cli.Run([]string{"show", wrong}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("show %s exited %d, want 1: %s", wrong, rc, out.String())
+	}
+	if want := fmt.Sprintf("memorai: %s is a note item", wrong); !strings.Contains(errOut.String(), want) {
+		t.Fatalf("stderr %q does not name the item's target", errOut.String())
 	}
 }

@@ -291,3 +291,31 @@ func TestLoadConfigExpandsTilde(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfigReviewerAgentDefault: reviewer_agent is absent from
+// the default config (empty: only the user approves global items),
+// and a config that carries it is read back unchanged.
+func TestLoadConfigReviewerAgentDefault(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ReviewerAgent != "" {
+		t.Errorf("ReviewerAgent = %q, want empty by default", cfg.ReviewerAgent)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"reviewer_agent\": \"reviewer\"\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (reviewer_agent): %v", err)
+	}
+	if cfg.ReviewerAgent != "reviewer" {
+		t.Errorf("ReviewerAgent = %q, want \"reviewer\"", cfg.ReviewerAgent)
+	}
+}

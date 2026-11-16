@@ -1,20 +1,27 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as six tools. It holds no lock between calls: each
-// tool does its own work, and every store write goes through
+// agent sessions as twelve tools. It holds no lock between calls:
+// each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
 //
-// The server has no approve, reject or edited tool: approvals are
-// human-only, through the CLI (memorai approve|reject), so an agent
-// can never approve its own proposal. The server never writes a
-// target repo either: a stated proposal stores the fact and reports
-// its stale copies, an inferred proposal is queued for the user.
+// The server's agent identity is the client's initialize
+// clientInfo.name (empty → "mcp"): it is recorded, not authenticated
+// (design §6). A record the agent came up with itself (said_by agent)
+// is never stored: it is queued for review, and the review tools
+// memorai_review_approve / memorai_review_reject refuse the proposer
+// and apply the scope rule — a repo item only from a session inside
+// that repo, a global item only from the configured reviewer agent.
+// The user can always decide every item through the CLI
+// (memorai approve|reject) instead. The server never writes a target
+// repo: a stated fact stores the value and reports its stale copies,
+// a queued change is decided by a second party.
 package mcpserver
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -25,6 +32,8 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
@@ -34,9 +43,10 @@ import (
 // time: -ldflags "-X github.com/StefVanG/memorai/internal/mcpserver.Version=<v>"
 var Version = "dev"
 
-// reminder is what the pending report ends with: approvals are
-// human-only, through the CLI.
-const reminder = "Ask the user to run: memorai approve <id> or memorai reject <id>"
+// reminder is what the pending report ends with: every item is
+// decidable by the user at the CLI or by a second party in the item's
+// scope, never by its proposer.
+const reminder = "Ask the user (memorai approve <id> or memorai reject <id>) or a second party in the item's scope (memorai_review_approve or memorai_review_reject); the proposer of a change cannot decide it"
 
 // factIDRe is the shape of a valid fact ID (also a path component).
 var factIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
@@ -58,24 +68,38 @@ func textResult(text string) *mcp.CallToolResult {
 // import would cycle). The home must be initialized like every other
 // command: the server refuses to create memorai.db in a folder that
 // never ran init. The data home's database is opened once here, for
-// the life of the process.
+// the life of the process, and the server's working directory — the
+// repo it runs in — is resolved from the process working directory.
 func Serve(home string) error {
 	if err := store.RequireInitialized(home); err != nil {
 		return err
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("memorai: working directory: %w", err)
 	}
 	d, err := db.Open(filepath.Join(home, "memorai.db"))
 	if err != nil {
 		return err
 	}
 	defer d.Close()
-	return New(d, home).Run(context.Background(), &mcp.StdioTransport{})
+	return New(d, home, wd).Run(context.Background(), &mcp.StdioTransport{})
 }
 
-// New returns the memorAI MCP server for the data home home, with
-// exactly six tools: session_start, fact_get, fact_search,
-// fact_propose, find and pending. There is deliberately no approve,
-// reject or edited tool: those decisions are human-only.
-func New(d *db.DB, home string) *mcp.Server {
+// New returns the memorAI MCP server for the data home home and the
+// working directory workdir, with exactly twelve tools:
+// session_start, fact_get, fact_search, fact_propose, find, pending,
+// the four record tools (note, decision, lesson, rule) and the two
+// review tools. workdir is used once, at start-up, to find the repo
+// the server runs in (repos.RootID): scope repo resolves against
+// that repo's root id, and the repo-local approval rule compares the
+// item's scope to it; a workdir outside every repo makes scope repo
+// unavailable and repo items undecided from this server.
+func New(d *db.DB, home, workdir string) *mcp.Server {
+	serverRepo := ""
+	if id, err := repos.RootID(workdir); err == nil {
+		serverRepo = id
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "memorai", Version: Version}, nil)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_session_start",
@@ -99,8 +123,32 @@ func New(d *db.DB, home string) *mcp.Server {
 	}, findHandler(home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_pending",
-		Description: "List the fact proposals queued for a human, with the reminder that only the user can approve or reject them. memorAI reports stale copies and never edits repos.",
+		Description: "List the fact and record proposals queued for a decision, with the reminder that the proposer of a change cannot decide it.",
 	}, pendingHandler(d))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_note",
+		Description: "Store a note. said_by user stores it directly (S1, your account flagged on the evidence); said_by agent queues it for review (S3) — an agent's own idea never becomes memory without a second party.",
+	}, recordToolHandler(d, serverRepo, "note"))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_decision",
+		Description: "Store a decision (question, choice, optional reason). said_by user stores it directly (S1); said_by agent queues it for review (S3), which a second party must approve.",
+	}, recordToolHandler(d, serverRepo, "decision"))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_lesson",
+		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). said_by user stores it directly (S1); said_by agent queues it for review (S3), which a second party must approve.",
+	}, recordToolHandler(d, serverRepo, "lesson"))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_rule",
+		Description: "Store a rule. said_by user stores it directly (S1); said_by agent queues it for review (S3), which a second party must approve.",
+	}, recordToolHandler(d, serverRepo, "rule"))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_review_approve",
+		Description: "Approve a queued change (id like decision-12, plus what you checked). Allowed only to a second party in the item's scope: a session inside the item's repo, or the configured reviewer agent for a global item. The proposer of a change cannot approve it.",
+	}, reviewApproveHandler(d, home, serverRepo))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_review_reject",
+		Description: "Reject a queued change (id like decision-12, plus the reason). Same scope rule as memorai_review_approve.",
+	}, reviewRejectHandler(d, home, serverRepo))
 	return s
 }
 
@@ -269,7 +317,7 @@ func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 				SourceClass: "S3",
 				Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: in.Evidence}},
 			}
-			it, err := review.Propose(d, "mcp", f, time.Now())
+			it, err := review.Propose(d, clientName(req), f, time.Now())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -283,7 +331,7 @@ func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 			SourceClass: "S1",
 			Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: in.Evidence}},
 		}
-		old, err := facts.Set(d, "mcp", f, time.Now())
+		old, err := facts.Set(d, clientName(req), f, time.Now())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -355,5 +403,202 @@ func pendingHandler(d *db.DB) mcp.ToolHandlerFor[any, any] {
 		}
 		lines = append(lines, "", reminder)
 		return textResult(strings.Join(lines, "\n")), nil, nil
+	}
+}
+
+// clientName is the agent identity recorded for this request: the
+// client name the client sent in its initialize params
+// (clientInfo.name), "mcp" when the client sent none. The name is
+// recorded, not authenticated (design §6): the review rules apply to
+// it (proposer, reviewer agent) exactly as they read it.
+func clientName(req *mcp.CallToolRequest) string {
+	if req.Session != nil {
+		if params := req.Session.InitializeParams(); params != nil &&
+			params.ClientInfo != nil && params.ClientInfo.Name != "" {
+			return params.ClientInfo.Name
+		}
+	}
+	return "mcp"
+}
+
+// recordInput is the input of the four record tools; fields the
+// tool's kind does not use are ignored. scope is global or repo —
+// repo resolves to the repo the server runs in (once, at start-up);
+// the CLI's --repo <path> covers any repo. said_by is user or agent
+// (required), evidence is the evidence summary (required): a record
+// must be able to answer from the store alone (design §2). The kind's
+// text field (text, choice or tried) is checked by records.Validate.
+// Fields marked omitempty are optional in the schema: one shared
+// struct serves four kinds, and a field one kind does not use must
+// not be required for the other kinds.
+type recordInput struct {
+	Key        string `json:"key"`
+	Scope      string `json:"scope,omitempty"`
+	SaidBy     string `json:"said_by"`
+	Evidence   string `json:"evidence"`
+	Text       string `json:"text,omitempty"`
+	Question   string `json:"question,omitempty"`
+	Choice     string `json:"choice,omitempty"`
+	Tried      string `json:"tried,omitempty"`
+	Outcome    string `json:"outcome,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Conditions string `json:"conditions,omitempty"`
+	WhyChanged string `json:"why_changed,omitempty"`
+}
+
+// resolveScope resolves the record tools' scope input against the
+// repo the server runs in (New): empty or global → global, repo →
+// the server repo, refused when the server runs outside every repo.
+func resolveScope(serverRepo, scope string) (string, error) {
+	switch scope {
+	case "", "global":
+		return "global", nil
+	case "repo":
+		if serverRepo == "" {
+			return "", fmt.Errorf("memorai: this session is not inside a git repo; use scope global")
+		}
+		return "repo:" + serverRepo, nil
+	default:
+		return "", fmt.Errorf("memorai: scope must be global or repo, got %q", scope)
+	}
+}
+
+// recordToolHandler stores one record of kind. said_by user — the
+// user speaking through the client — stores the record directly with
+// source class S1 and decided-by user; said_by agent — the client's
+// own idea — is never stored (Review Focus 2): it is queued as an
+// open review item with source class S3, proposed by the client's
+// name, and a second party decides it (memorai_review_approve or the
+// CLI). The statement evidence is always flagged as the agent's
+// account: the agent wrote it down, whichever party spoke.
+func recordToolHandler(d *db.DB, serverRepo, kind string) mcp.ToolHandlerFor[recordInput, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in recordInput) (*mcp.CallToolResult, any, error) {
+		if in.SaidBy != "user" && in.SaidBy != "agent" {
+			return nil, nil, fmt.Errorf("memorai: said_by must be user or agent, got %q", in.SaidBy)
+		}
+		if in.Evidence == "" {
+			return nil, nil, fmt.Errorf("memorai: a %s needs evidence with a summary", kind)
+		}
+		scope, err := resolveScope(serverRepo, in.Scope)
+		if err != nil {
+			return nil, nil, err
+		}
+		text := in.Text
+		if kind == "decision" {
+			text = in.Choice
+		}
+		if kind == "lesson" {
+			text = in.Tried
+		}
+		sc := "S1"
+		if in.SaidBy == "agent" {
+			sc = "S3"
+		}
+		r := records.Record{
+			Kind: kind, Key: in.Key, Scope: scope, Text: text,
+			Question: in.Question, Reason: in.Reason, Outcome: in.Outcome,
+			Conditions: in.Conditions, WhyChanged: in.WhyChanged, SourceClass: sc,
+			Evidence: []facts.Evidence{{SourceClass: sc, Kind: "statement", Summary: in.Evidence, AgentsAccount: true}},
+		}
+		if in.SaidBy == "agent" {
+			it, err := review.ProposeRecord(d, clientName(req), r, time.Now())
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(fmt.Sprintf("queued for review: %s-%d", kind, it.ID)), nil, nil
+		}
+		r.DecidedBy = "user"
+		_, changed, err := records.Add(d, clientName(req), r, time.Now())
+		if err != nil {
+			return nil, nil, err
+		}
+		if changed {
+			return textResult(fmt.Sprintf("stored: %s %s", kind, in.Key)), nil, nil
+		}
+		return textResult(fmt.Sprintf("unchanged: %s %s", kind, in.Key)), nil, nil
+	}
+}
+
+type reviewApproveIn struct {
+	ID      string `json:"id"`
+	Checked string `json:"checked"`
+}
+
+type reviewRejectIn struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// canDecide applies the review tools' scope rule (design §6): a repo
+// item is decidable from a server running inside that repo — any
+// second party; the proposer refusal is review.Approve's — and a
+// global item only by the configured reviewer agent. With
+// reviewer_agent empty, no MCP session decides a global item: only
+// the user, through the CLI.
+func canDecide(home, serverRepo, scope, decider string) error {
+	need := fmt.Errorf("memorai: this item needs the user or the reviewer agent")
+	if scope == "global" {
+		cfg, err := store.LoadConfig(home)
+		if err != nil {
+			return err
+		}
+		if cfg.ReviewerAgent != "" && cfg.ReviewerAgent == decider {
+			return nil
+		}
+		return need
+	}
+	if serverRepo != "" && scope == "repo:"+serverRepo {
+		return nil
+	}
+	return need
+}
+
+// reviewApproveHandler approves a queued change as the client of this
+// session: the scope rule must allow it (canDecide), the decider must
+// say what was checked (checked required), and the proposer can never
+// approve (review.Approve enforces that).
+func reviewApproveHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[reviewApproveIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in reviewApproveIn) (*mcp.CallToolResult, any, error) {
+		if in.ID == "" {
+			return nil, nil, fmt.Errorf("memorai: approve: id is required")
+		}
+		if in.Checked == "" {
+			return nil, nil, fmt.Errorf("memorai: say what you checked before approving")
+		}
+		it, err := review.GetByID(d, in.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		decider := clientName(req)
+		if err := canDecide(home, serverRepo, it.Scope, decider); err != nil {
+			return nil, nil, err
+		}
+		if err := review.Approve(d, decider, in.Checked, it.ID, time.Now()); err != nil {
+			return nil, nil, err
+		}
+		return textResult("approved: " + in.ID), nil, nil
+	}
+}
+
+// reviewRejectHandler rejects a queued change as the client of this
+// session, if the scope rule allows it (canDecide). The reason is
+// recorded on the item, kept forever (design §4).
+func reviewRejectHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[reviewRejectIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in reviewRejectIn) (*mcp.CallToolResult, any, error) {
+		if in.ID == "" {
+			return nil, nil, fmt.Errorf("memorai: reject: id is required")
+		}
+		it, err := review.GetByID(d, in.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		decider := clientName(req)
+		if err := canDecide(home, serverRepo, it.Scope, decider); err != nil {
+			return nil, nil, err
+		}
+		if err := review.Reject(d, decider, in.Reason, it.ID, time.Now()); err != nil {
+			return nil, nil, err
+		}
+		return textResult("rejected: " + in.ID), nil, nil
 	}
 }

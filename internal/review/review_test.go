@@ -558,7 +558,7 @@ func TestApproveRecordRefusedAfterSameTextChange(t *testing.T) {
 	base := proposedRecord("db.driver", "modernc", "the pure Go driver", "")
 	base.SourceClass = "S1"
 	base.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}}
-	if _, err := records.Add(d, "cli", base, now); err != nil {
+	if _, _, err := records.Add(d, "cli", base, now); err != nil {
 		t.Fatalf("records.Add: %v", err)
 	}
 	it, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "mattn", "the cgo driver", "revisited"), now)
@@ -573,7 +573,7 @@ func TestApproveRecordRefusedAfterSameTextChange(t *testing.T) {
 	changed := base
 	changed.Reason = "the team standard changed"
 	changed.WhyChanged = "revised"
-	if _, err := records.Add(d, "cli", changed, now.Add(time.Hour)); err != nil {
+	if _, _, err := records.Add(d, "cli", changed, now.Add(time.Hour)); err != nil {
 		t.Fatalf("records.Add changed: %v", err)
 	}
 

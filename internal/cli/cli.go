@@ -17,7 +17,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +24,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
+	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
@@ -48,6 +48,16 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runRepos(rest, stdout, stderr)
 	case "fact":
 		return runFact(rest, stdout, stderr, now)
+	case "note":
+		return runNote(rest, stdout, stderr, now)
+	case "decision":
+		return runDecision(rest, stdout, stderr, now)
+	case "lesson":
+		return runLesson(rest, stdout, stderr, now)
+	case "rule":
+		return runRule(rest, stdout, stderr, now)
+	case "record":
+		return runRecord(rest, stdout, stderr)
 	case "use":
 		return runUse(rest, stdout, stderr)
 	case "find":
@@ -155,17 +165,6 @@ func openDB(home string) (*db.DB, error) {
 	return db.Open(filepath.Join(home, "memorai.db"))
 }
 
-// reviewItemID parses the CLI form of a review item ID: "fact-" plus
-// the item's numeric ID. An ID that has the prefix but no number is
-// an error naming it.
-func reviewItemID(id string) (int64, error) {
-	n, err := strconv.ParseInt(strings.TrimPrefix(id, "fact-"), 10, 64)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>)", id)
-	}
-	return n, nil
-}
-
 // usage prints the command reference.
 func usage(w io.Writer) {
 	fmt.Fprint(w, `memorai keeps versioned values and reports where they drifted. It
@@ -180,13 +179,18 @@ Usage:
   memorai fact get <id>
   memorai fact list
   memorai fact history <id>
+  memorai note <key> <text> [--repo <path>] [--evidence <text>]
+  memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [--repo <path>] [--evidence <text>]
+  memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
+  memorai rule <key> <text> [--repo <path>] [--evidence <text>]
+  memorai record history <kind> <key> [--repo <path>]
   memorai use add <id> <repo-path> <file> <pattern>
   memorai find <literal>
   memorai check
   memorai pending
-  memorai show fact-<id>
-  memorai approve fact-<id>
-  memorai reject fact-<id>
+  memorai show <id>
+  memorai approve <id>
+  memorai reject <id>
   memorai session-start
   memorai mcp
   memorai guard <repo>
@@ -464,6 +468,189 @@ func runFactHistory(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// --- note / decision / lesson / rule / record ---
+
+// defaultCLIEvidence is the record evidence summary the CLI stores
+// when --evidence is absent: the user stated it at the command line.
+const defaultCLIEvidence = "stated by the user at the CLI"
+
+// recordScope resolves --repo to the record's scope: repo:<root id>
+// for a repo path (records refer to repos by identity, never by
+// path), global when the flag is absent.
+func recordScope(repoPath string) (string, error) {
+	if repoPath == "" {
+		return "global", nil
+	}
+	id, err := repos.RootID(repoPath)
+	if err != nil {
+		return "", err
+	}
+	return "repo:" + id, nil
+}
+
+// storeRecord stores r with the user as the speaker — the CLI is the
+// user talking: actor user, source class S1, the --evidence text as
+// the evidence summary (default "stated by the user at the CLI") —
+// and prints stored or unchanged.
+func storeRecord(stdout, stderr io.Writer, now time.Time, r records.Record, evidence string) int {
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	r.SourceClass = "S1"
+	r.DecidedBy = "user"
+	r.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: evidence}}
+	_, changed, err := records.Add(d, "user", r, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if changed {
+		fmt.Fprintf(stdout, "stored: %s %s\n", r.Kind, r.Key)
+	} else {
+		fmt.Fprintf(stdout, "unchanged: %s %s\n", r.Kind, r.Key)
+	}
+	return 0
+}
+
+// runNote stores a note: memorai note <key> <text>.
+func runNote(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("note", stderr)
+	var repo, evidence string
+	fs.StringVar(&repo, "repo", "", "the repo path the note is about (default: global)")
+	fs.StringVar(&evidence, "evidence", defaultCLIEvidence, "where the note came from")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 2 {
+		return usageErr(stderr, "usage: memorai note <key> <text> [--repo <path>] [--evidence <text>]")
+	}
+	scope, err := recordScope(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	return storeRecord(stdout, stderr, now, records.Record{
+		Kind: "note", Key: pos[0], Scope: scope, Text: pos[1],
+	}, evidence)
+}
+
+// runDecision stores a decision: memorai decision <key> --question Q
+// --choice C [--reason R] [--why-changed W]. The choice is the
+// stored text; a decision that replaces an earlier one needs
+// --why-changed (Review Focus 1), a decision without a reason is
+// stored and shown as "reason not recorded" later, never invented.
+func runDecision(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("decision", stderr)
+	var question, choice, reason, whyChanged, repo, evidence string
+	fs.StringVar(&question, "question", "", "the question the decision answers (required)")
+	fs.StringVar(&choice, "choice", "", "the choice made (required)")
+	fs.StringVar(&reason, "reason", "", "why the choice was made")
+	fs.StringVar(&whyChanged, "why-changed", "", "why the decision changed (required when replacing an earlier one)")
+	fs.StringVar(&repo, "repo", "", "the repo path the decision is about (default: global)")
+	fs.StringVar(&evidence, "evidence", defaultCLIEvidence, "where the decision came from")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 || question == "" || choice == "" {
+		return usageErr(stderr, "usage: memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [--repo <path>] [--evidence <text>]")
+	}
+	scope, err := recordScope(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	return storeRecord(stdout, stderr, now, records.Record{
+		Kind: "decision", Key: pos[0], Scope: scope, Text: choice,
+		Question: question, Reason: reason, WhyChanged: whyChanged,
+	}, evidence)
+}
+
+// runLesson stores a lesson: memorai lesson <key> --tried T
+// --outcome O [--reason R] [--conditions C] [--why-changed W]. The
+// tried text is the stored text; a lesson that replaces an earlier
+// one needs --why-changed (Review Focus 1).
+func runLesson(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("lesson", stderr)
+	var tried, outcome, reason, conditions, whyChanged, repo, evidence string
+	fs.StringVar(&tried, "tried", "", "what was tried (required)")
+	fs.StringVar(&outcome, "outcome", "", "the outcome (required)")
+	fs.StringVar(&reason, "reason", "", "why it failed or worked")
+	fs.StringVar(&conditions, "conditions", "", "when the lesson applies")
+	fs.StringVar(&whyChanged, "why-changed", "", "why the lesson changed (required when replacing an earlier one)")
+	fs.StringVar(&repo, "repo", "", "the repo path the lesson is about (default: global)")
+	fs.StringVar(&evidence, "evidence", defaultCLIEvidence, "where the lesson came from")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 || tried == "" || outcome == "" {
+		return usageErr(stderr, "usage: memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]")
+	}
+	scope, err := recordScope(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	return storeRecord(stdout, stderr, now, records.Record{
+		Kind: "lesson", Key: pos[0], Scope: scope, Text: tried,
+		Outcome: outcome, Reason: reason, Conditions: conditions, WhyChanged: whyChanged,
+	}, evidence)
+}
+
+// runRule stores a rule: memorai rule <key> <text>.
+func runRule(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("rule", stderr)
+	var repo, evidence string
+	fs.StringVar(&repo, "repo", "", "the repo path the rule applies to (default: global)")
+	fs.StringVar(&evidence, "evidence", defaultCLIEvidence, "where the rule came from")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 2 {
+		return usageErr(stderr, "usage: memorai rule <key> <text> [--repo <path>] [--evidence <text>]")
+	}
+	scope, err := recordScope(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	return storeRecord(stdout, stderr, now, records.Record{
+		Kind: "rule", Key: pos[0], Scope: scope, Text: pos[1],
+	}, evidence)
+}
+
+// runRecord is the record command group.
+func runRecord(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) == 0 {
+		return usageErr(stderr, "usage: memorai record history <kind> <key> [--repo <path>]")
+	}
+	switch rest[0] {
+	case "history":
+		return runRecordHistory(rest[1:], stdout, stderr)
+	default:
+		return usageErr(stderr, "unknown record command %q (want history)", rest[0])
+	}
+}
+
+// runRecordHistory prints every row of the record (kind, key, scope),
+// newest first, one line per row: "<valid_from> <status> <text>".
+// Supersede, never delete: the current row comes first, then the
+// rows it superseded.
+func runRecordHistory(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("record history", stderr)
+	var repo string
+	fs.StringVar(&repo, "repo", "", "the repo path the record is in (default: global)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 2 {
+		return usageErr(stderr, "usage: memorai record history <kind> <key> [--repo <path>]")
+	}
+	scope, err := recordScope(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rows, err := records.History(d, pos[0], pos[1], scope)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, r := range rows {
+		fmt.Fprintf(stdout, "%s %s %s\n", r.ValidFrom, r.Status, secrets.Redact(r.Text))
+	}
+	return 0
+}
+
 // --- use ---
 
 // runUse registers where a fact's value is written. The repo path is
@@ -629,28 +816,22 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runShow prints a review item's line. There are no queued changes
-// anymore: memorAI never writes in repos, so the only thing a human
-// reviews is a fact proposal (fact-<n>, the item's ID).
+// runShow prints a review item's line. Every target's id is
+// addressable — fact-<n>, note-<n>, decision-<n>, lesson-<n>,
+// rule-<n> — and a prefix that is not the item's target is an error
+// naming the target (review.GetByID).
 func runShow(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("show", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai show fact-<id>")
-	}
-	if !strings.HasPrefix(pos[0], "fact-") {
-		return removedCommand("show", stderr)
-	}
-	n, err := reviewItemID(pos[0])
-	if err != nil {
-		return fail(err, stderr)
+		return usageErr(stderr, "usage: memorai show <id>  (id: fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	it, err := review.Get(d, n)
+	it, err := review.GetByID(d, pos[0])
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -658,29 +839,26 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runApprove stores the proposed fact as the human decided: the fact
-// is set (source class kept, status stated-unverified) and the item
-// closes — in one write, change and audit event together. Nothing in
+// runApprove stores the proposed change as the human decided, for
+// every target: facts via the fact path, records through the record
+// path — change and audit event in one write (design §3). Nothing in
 // a target repo is touched.
 func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("approve", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai approve fact-<id>")
-	}
-	if !strings.HasPrefix(pos[0], "fact-") {
-		return removedCommand("approve", stderr)
-	}
-	n, err := reviewItemID(pos[0])
-	if err != nil {
-		return fail(err, stderr)
+		return usageErr(stderr, "usage: memorai approve <id>  (id: fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	if err := review.Approve(d, "user", "approved at the CLI", n, now); err != nil {
+	it, err := review.GetByID(d, pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if err := review.Approve(d, "user", "approved at the CLI", it.ID, now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "approved: %s\n", pos[0])
@@ -688,27 +866,24 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 }
 
 // runReject closes the review item as rejected, with the decision
-// noted; the item is kept forever. Nothing in a target repo is
-// touched.
+// noted; the item is kept forever (design §4). Nothing in a target
+// repo is touched.
 func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("reject", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai reject fact-<id>")
-	}
-	if !strings.HasPrefix(pos[0], "fact-") {
-		return removedCommand("reject", stderr)
-	}
-	n, err := reviewItemID(pos[0])
-	if err != nil {
-		return fail(err, stderr)
+		return usageErr(stderr, "usage: memorai reject <id>  (id: fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	if err := review.Reject(d, "user", "rejected at the CLI", n, now); err != nil {
+	it, err := review.GetByID(d, pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if err := review.Reject(d, "user", "rejected at the CLI", it.ID, now); err != nil {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "rejected: %s\n", pos[0])

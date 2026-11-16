@@ -21,6 +21,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/mcpserver"
+	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
@@ -184,26 +185,55 @@ func handEditProposal(t *testing.T, d *db.DB, key, summary string) {
 	}
 }
 
-// connect wires a client to a server built for home over an in-memory
-// MCP connection. The context and the client session are closed when
-// the test ends.
+// connect wires a client named "test" to a server built for home
+// whose working directory is a temp dir outside every repo (scope
+// repo and the repo-local approval rule are unavailable). The context
+// and the client session are closed when the test ends.
 func connect(t *testing.T, home string, d *db.DB) (*mcp.ClientSession, context.Context) {
+	return connectAs(t, home, t.TempDir(), "test", d)
+}
+
+// connectAs wires a client with the clientInfo name name to a server
+// built for home whose working directory is workdir: the server
+// resolves the repo it runs in from workdir at start-up, and the
+// client name is the identity the server records (design §6). The
+// context and the client session are closed when the test ends.
+func connectAs(t *testing.T, home, workdir, name string, d *db.DB) (*mcp.ClientSession, context.Context) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	ct, st := mcp.NewInMemoryTransports()
-	ss, err := mcpserver.New(d, home).Connect(ctx, st, nil)
+	ss, err := mcpserver.New(d, home, workdir).Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
 	t.Cleanup(func() { ss.Close() })
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "v0.0.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: name, Version: "v0.0.0"}, nil)
 	cs, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		t.Fatalf("client connect: %v", err)
 	}
 	t.Cleanup(func() { cs.Close() })
 	return cs, ctx
+}
+
+// setReviewerAgent rewrites the data home's config.json with the
+// reviewer_agent key set to name, the way a user would by hand.
+func setReviewerAgent(t *testing.T, home, name string) {
+	t.Helper()
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.ReviewerAgent = name
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(home, "config.json"), data, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
 }
 
 // callTool calls name with args and returns the joined text content
@@ -223,7 +253,11 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 	return text, res.IsError
 }
 
-func TestListsExactlySixTools(t *testing.T) {
+// TestListsEveryTool: the server exposes the six phase-0 tools plus
+// the four record tools and the two scoped review tools — and no
+// bare approve, reject or edited tool: a decision tool must carry
+// the "memorai_review_" prefix that scopes it (design §6).
+func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
 
@@ -234,11 +268,9 @@ func TestListsExactlySixTools(t *testing.T) {
 	var names []string
 	for _, tool := range res.Tools {
 		names = append(names, tool.Name)
-		for _, banned := range []string{"approve", "reject", "edited"} {
-			// Approvals are human-only, through the CLI: no tool
-			// may carry one of those operations in its name.
-			if strings.Contains(strings.ToLower(tool.Name), banned) {
-				t.Fatalf("tool %q names a human-only operation %q", tool.Name, banned)
+		for _, banned := range []string{"memorai_approve", "memorai_reject", "memorai_edited"} {
+			if tool.Name == banned {
+				t.Fatalf("tool %q is a bare human-only operation", tool.Name)
 			}
 		}
 	}
@@ -249,6 +281,12 @@ func TestListsExactlySixTools(t *testing.T) {
 		"memorai_fact_propose",
 		"memorai_find",
 		"memorai_pending",
+		"memorai_note",
+		"memorai_decision",
+		"memorai_lesson",
+		"memorai_rule",
+		"memorai_review_approve",
+		"memorai_review_reject",
 	}
 	if len(res.Tools) != len(want) {
 		t.Fatalf("ListTools returned %d tools, want %d: %v", len(res.Tools), len(want), names)
@@ -804,5 +842,249 @@ func TestSearchSkipsSecretFacts(t *testing.T) {
 	}
 	if got != "[]" {
 		t.Fatalf("search by a prefix of the hidden value found the fact: %s", got)
+	}
+}
+
+// TestNoteSaidByUserStoredDirectly: a note the agent records as
+// said_by user is stored directly: source class S1, statement
+// evidence flagged as the agent's account (design §4).
+func TestNoteSaidByUserStoredDirectly(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
+
+	text, isErr := callTool(t, ctx, cs, "memorai_note", map[string]any{
+		"key": "style.greeting", "text": "say hi first", "scope": "global",
+		"said_by": "user", "evidence": "the user asked at the start of the session",
+	})
+	if isErr {
+		t.Fatalf("note (said_by user) failed: %s", text)
+	}
+	if !strings.Contains(text, "stored: note style.greeting") {
+		t.Fatalf("note reply %q does not confirm the store", text)
+	}
+	r, err := records.Get(d, "note", "style.greeting", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.SourceClass != "S1" {
+		t.Fatalf("source class = %q, want S1 (stated by the user)", r.SourceClass)
+	}
+	if len(r.Evidence) != 1 || r.Evidence[0].Kind != "statement" || !r.Evidence[0].AgentsAccount {
+		t.Fatalf("evidence = %+v, want one statement evidence flagged as the agent's account", r.Evidence)
+	}
+}
+
+// TestDecisionSaidByAgentQueued (Review Focus 2): a decision the
+// agent came up with itself is never stored: it becomes an open
+// review item with source class S3, the client name as its proposer,
+// and the record stays out of the store until a second party decides.
+func TestDecisionSaidByAgentQueued(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
+
+	text, isErr := callTool(t, ctx, cs, "memorai_decision", map[string]any{
+		"key": "db.driver", "question": "which sqlite driver?", "choice": "mattn",
+		"scope": "global", "said_by": "agent", "evidence": "guessed from the build errors",
+	})
+	if isErr {
+		t.Fatalf("decision (said_by agent) failed: %s", text)
+	}
+	if !strings.Contains(text, "queued for review: decision-") {
+		t.Fatalf("decision reply %q does not say it was queued for review", text)
+	}
+	if _, err := records.Get(d, "decision", "db.driver", "global"); err == nil {
+		t.Fatal("the agent's own decision was stored, want it only queued")
+	}
+	items, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
+	}
+	if items[0].Target != "decision" || items[0].Proposer != "a" {
+		t.Fatalf("item target = %q proposer %q, want decision / a (the client name)",
+			items[0].Target, items[0].Proposer)
+	}
+	if items[0].Record.SourceClass != "S3" {
+		t.Fatalf("proposed source class = %q, want S3 (an agent's own idea)", items[0].Record.SourceClass)
+	}
+}
+
+// TestProposerCannotApproveOwnRecord (Review Focus 2): an agent's own
+// proposal is refused to the same client name — even in a second
+// session, identity is recorded, not authenticated (design §6) — and
+// allowed to a different session that runs inside the item's repo.
+func TestProposerCannotApproveOwnRecord(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	// The server runs inside the temp repo, so repo-scoped items
+	// are decidable from a second session.
+	ca, ctx := connectAs(t, home, repoPath, "a", d)
+
+	text, isErr := callTool(t, ctx, ca, "memorai_rule", map[string]any{
+		"key": "style.tabs", "text": "always use tabs", "scope": "repo",
+		"said_by": "agent", "evidence": "guessed from the lint config",
+	})
+	if isErr {
+		t.Fatalf("rule (said_by agent) failed: %s", text)
+	}
+	if !strings.Contains(text, "queued for review: rule-") {
+		t.Fatalf("rule reply %q does not say it was queued", text)
+	}
+	items, err := review.Open(d)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("review.Open: items %d, err %v", len(items), err)
+	}
+	id := fmt.Sprintf("rule-%d", items[0].ID)
+
+	// The second session with the same client name is still the
+	// proposer: the refusal is by recorded name, not by some
+	// authenticated identity.
+	cb, ctxB := connectAs(t, home, repoPath, "a", d)
+	text, isErr = callTool(t, ctxB, cb, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked the lint config",
+	})
+	if !isErr {
+		t.Fatalf("the proposer approved its own rule: %s", text)
+	}
+	if !strings.Contains(text, "the proposer of a change cannot approve it") {
+		t.Fatalf("refusal %q does not name the self-approval", text)
+	}
+	if _, err := records.Get(d, "rule", "style.tabs", "repo:"+rootID(t, repoPath)); err == nil {
+		t.Fatal("the rule was stored, want it still pending after a refused approval")
+	}
+
+	// A second party inside the repo is allowed.
+	cc, ctxC := connectAs(t, home, repoPath, "b", d)
+	text, isErr = callTool(t, ctxC, cc, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked the lint config",
+	})
+	if isErr {
+		t.Fatalf("approval by the second party failed: %s", text)
+	}
+	if !strings.Contains(text, "approved: "+id) {
+		t.Fatalf("approval reply %q does not confirm the approval", text)
+	}
+	r, err := records.Get(d, "rule", "style.tabs", "repo:"+rootID(t, repoPath))
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.Text != "always use tabs" || r.SourceClass != "S3" {
+		t.Fatalf("record = %q %q, want the proposed text with source class S3", r.Text, r.SourceClass)
+	}
+}
+
+// rootID returns the root commit id of the repo at path.
+func rootID(t *testing.T, path string) string {
+	t.Helper()
+	id, err := repos.RootID(path)
+	if err != nil {
+		t.Fatalf("repos.RootID: %v", err)
+	}
+	return id
+}
+
+// TestGlobalItemNeedsReviewerAgent: a global item is decidable only
+// by the user (CLI) or the configured reviewer agent: with
+// reviewer_agent empty every MCP session is refused, and setting it
+// to a session's client name allows exactly that session.
+func TestGlobalItemNeedsReviewerAgent(t *testing.T) {
+	home, _, d := newEnv(t)
+	cA, ctxA := connectAs(t, home, t.TempDir(), "a", d)
+
+	text, isErr := callTool(t, ctxA, cA, "memorai_note", map[string]any{
+		"key": "app.owner", "text": "the service is mine", "scope": "global",
+		"said_by": "agent", "evidence": "guessed from the repo",
+	})
+	if isErr {
+		t.Fatalf("note (said_by agent) failed: %s", text)
+	}
+	items, err := review.Open(d)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("review.Open: items %d, err %v", len(items), err)
+	}
+	id := fmt.Sprintf("note-%d", items[0].ID)
+
+	cB, ctxB := connectAs(t, home, t.TempDir(), "b", d)
+	// reviewer_agent is empty: no MCP session may approve a global
+	// item.
+	text, isErr = callTool(t, ctxB, cB, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked with the user",
+	})
+	if !isErr {
+		t.Fatalf("b approved a global item with reviewer_agent empty: %s", text)
+	}
+	if !strings.Contains(text, "this item needs the user or the reviewer agent") {
+		t.Fatalf("refusal %q does not name the reviewer agent", text)
+	}
+
+	// Configure b as the reviewer agent: b may approve now.
+	setReviewerAgent(t, home, "b")
+	text, isErr = callTool(t, ctxB, cB, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked with the user",
+	})
+	if isErr {
+		t.Fatalf("the reviewer agent was refused: %s", text)
+	}
+	if !strings.Contains(text, "approved: "+id) {
+		t.Fatalf("approval reply %q does not confirm the approval", text)
+	}
+
+	// a (a different client name) is still refused on a fresh item.
+	if text, isErr := callTool(t, ctxA, cA, "memorai_note", map[string]any{
+		"key": "app.maintainer", "text": "maintained by the platform team", "scope": "global",
+		"said_by": "agent", "evidence": "guessed from the repo",
+	}); isErr {
+		t.Fatalf("second note failed: %s", text)
+	}
+	items, err = review.Open(d)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("review.Open: items %d, err %v", len(items), err)
+	}
+	id2 := fmt.Sprintf("note-%d", items[0].ID)
+	text, isErr = callTool(t, ctxA, cA, "memorai_review_approve", map[string]any{
+		"id": id2, "checked": "checked with the user",
+	})
+	if !isErr {
+		t.Fatalf("a approved a global item that needs the reviewer agent: %s", text)
+	}
+	if !strings.Contains(text, "this item needs the user or the reviewer agent") {
+		t.Fatalf("refusal %q does not name the reviewer agent", text)
+	}
+}
+
+// TestFactProposalRecordsClientName: the fact proposal path records
+// the real client name as proposer (it used to record a flat "mcp"
+// for everyone), so the self-approval refusal holds for fact items
+// too: with the proposer made the reviewer agent, only the
+// self-approval rule can refuse.
+func TestFactProposalRecordsClientName(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
+
+	text, isErr := callTool(t, ctx, cs, "memorai_fact_propose", map[string]any{
+		"id": "app.port", "value": "9090", "kind": "service", "origin": "inferred",
+		"evidence": "guessed in session",
+	})
+	if isErr {
+		t.Fatalf("propose (inferred) failed: %s", text)
+	}
+	items, err := review.Open(d)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("review.Open: items %d, err %v", len(items), err)
+	}
+	if items[0].Proposer != "a" {
+		t.Fatalf("proposer = %q, want the client name a", items[0].Proposer)
+	}
+	setReviewerAgent(t, home, "a")
+	id := "fact-" + strconv.FormatInt(items[0].ID, 10)
+	text, isErr = callTool(t, ctx, cs, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked with the user",
+	})
+	if !isErr {
+		t.Fatalf("a approved its own fact proposal: %s", text)
+	}
+	if !strings.Contains(text, "the proposer of a change cannot approve it") {
+		t.Fatalf("refusal %q does not name the self-approval", text)
 	}
 }

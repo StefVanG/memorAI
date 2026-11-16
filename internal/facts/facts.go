@@ -303,13 +303,26 @@ func rowJSON(f Fact) string {
 	return string(b)
 }
 
+// EvidenceSummarised reports whether ev has at least one evidence
+// with a non-empty summary: the record must answer from the store
+// alone (design §2). Exported so records can refuse an unsummarised
+// record with its own message (the fact's text naming a fact is kept
+// for facts).
+func EvidenceSummarised(ev []Evidence) bool {
+	for i := range ev {
+		if strings.TrimSpace(ev[i].Summary) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateEvidence checks ev the way Validate checks a fact's
 // evidence: the kinds, secrets in every evidence string field (the
 // error names the field only, never the value), and at least one
 // evidence with a non-empty summary: the record must answer from the
 // store alone (design §2). Shared by facts and records.
 func ValidateEvidence(ev []Evidence) error {
-	summarised := false
 	for i := range ev {
 		if !evidenceKinds[ev[i].Kind] {
 			return fmt.Errorf("memorai: invalid evidence kind %q", ev[i].Kind)
@@ -338,11 +351,8 @@ func ValidateEvidence(ev []Evidence) error {
 		if secrets.Contains(ev[i].Quote) {
 			return fmt.Errorf("memorai: quote matches a secret pattern; not stored")
 		}
-		if strings.TrimSpace(ev[i].Summary) != "" {
-			summarised = true
-		}
 	}
-	if !summarised {
+	if !EvidenceSummarised(ev) {
 		return fmt.Errorf("memorai: a fact needs evidence with a summary")
 	}
 	return nil
