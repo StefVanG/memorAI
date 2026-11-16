@@ -151,3 +151,24 @@ func TestMayDecideOwnProposalRefusedByProposerRule(t *testing.T) {
 		t.Fatalf("item state = %q, want open (the refusal changes nothing)", got.State)
 	}
 }
+
+// TestWaitsForUserWording: the refusal says the waiting route in
+// human-readable form — "1 minute" when the fallback is 1, the age
+// clause left out entirely when the fallback is off (0), "N minutes"
+// otherwise.
+func TestWaitsForUserWording(t *testing.T) {
+	for _, tc := range []struct {
+		fallback int
+		want     string
+	}{
+		{0, "memorai: this item waits for the user; the reviewer agent may decide it while the user is away"},
+		{1, "memorai: this item waits for the user; the reviewer agent may decide it after 1 minute or while the user is away"},
+		{15, "memorai: this item waits for the user; the reviewer agent may decide it after 15 minutes or while the user is away"},
+	} {
+		cfg := reviewerConfig(tc.fallback)
+		err := waitsForUser(cfg)
+		if err.Error() != tc.want {
+			t.Errorf("fallback %d: error = %q, want %q", tc.fallback, err, tc.want)
+		}
+	}
+}

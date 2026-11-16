@@ -106,6 +106,51 @@ func TestScanFindsReposAndSkipsSymlinks(t *testing.T) {
 	}
 }
 
+// TestScanFindsNestedRepos: repos nested inside a repo are found too —
+// the walk keeps descending after it records a repo, so a root that
+// itself holds independent repos (not submodules) reports all of
+// them. The walk never enters a .git directory: a repo buried inside
+// one is neither returned nor reported.
+func TestScanFindsNestedRepos(t *testing.T) {
+	root := t.TempDir()
+	outer := filepath.Join(root, "outer")
+	idOuter := newRepo(t, outer, map[string]string{"top.txt": "top"})
+	inner1 := filepath.Join(outer, "a", "inner1")
+	idInner1 := newRepo(t, inner1, map[string]string{"in1.txt": "one"})
+	inner2 := filepath.Join(outer, "b", "c", "inner2")
+	idInner2 := newRepo(t, inner2, map[string]string{"in2.txt": "two"})
+	// A repo inside the outer's .git: if the walk ever entered .git,
+	// this one would surface as a no-commits error — it must not.
+	ghost := filepath.Join(outer, ".git", "ghost")
+	if err := os.MkdirAll(ghost, 0o755); err != nil {
+		t.Fatalf("mkdir ghost: %v", err)
+	}
+	git(t, ghost, "init")
+
+	repos, errs := Scan([]string{root})
+	if len(errs) != 0 {
+		t.Fatalf("Scan returned %d errors, want 0 (nothing under a .git is visited): %v", len(errs), errs)
+	}
+	if len(repos) != 3 {
+		t.Fatalf("Scan returned %d repos, want 3 (outer plus the two nested): %+v", len(repos), repos)
+	}
+	got := map[string]string{}
+	for _, r := range repos {
+		got[r.ID] = r.Path
+	}
+	for id, want := range map[string]string{idOuter: outer, idInner1: inner1, idInner2: inner2} {
+		if got[id] != want {
+			t.Errorf("repo %s at %q, want %q", id, got[id], want)
+		}
+	}
+	// No returned repo may live under a .git directory.
+	for _, r := range repos {
+		if strings.Contains(r.Path, string(filepath.Separator)+".git"+string(filepath.Separator)) {
+			t.Errorf("repo %q lives under a .git directory", r.Path)
+		}
+	}
+}
+
 func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	d := newDB(t)
 	root := t.TempDir()

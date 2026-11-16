@@ -369,8 +369,17 @@ func waitsForUser(cfg store.Config) error {
 	if cfg.ReviewerAgent == "" {
 		return errors.New("memorai: this item waits for the user")
 	}
-	return fmt.Errorf("memorai: this item waits for the user; the reviewer agent may decide it after %d minutes or while the user is away",
-		cfg.ReviewFallbackMinutes)
+	if cfg.ReviewFallbackMinutes == 0 {
+		// The age fallback is off: the only waiting route is the
+		// unattended mode, so no age is named.
+		return errors.New("memorai: this item waits for the user; the reviewer agent may decide it while the user is away")
+	}
+	unit := "minutes"
+	if cfg.ReviewFallbackMinutes == 1 {
+		unit = "minute"
+	}
+	return fmt.Errorf("memorai: this item waits for the user; the reviewer agent may decide it after %d %s or while the user is away",
+		cfg.ReviewFallbackMinutes, unit)
 }
 
 // MayDecide is the MCP decision rule (design §6): the user decides

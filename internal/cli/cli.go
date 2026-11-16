@@ -266,6 +266,12 @@ func runReposScan(rest []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
+	if len(cfg.Roots) == 0 {
+		// A scan of nothing prints nothing: a fresh home (roots:
+		// null) must say so, not stay silent.
+		fmt.Fprintf(stderr, "memorai: no roots configured; add the folders that hold your repos to \"roots\" in %s/config.json\n", home)
+		return 1
+	}
 	d, err := openDB(home)
 	if err != nil {
 		return fail(err, stderr)

@@ -48,10 +48,14 @@ var roles = map[string]bool{
 }
 
 // Scan walks roots and returns one Repo for every directory that
-// contains a .git (a repository), plus an error for every repository
-// that has no commits yet. The walk never follows directory symlinks:
-// a folder like references/config -> ~/.app stays outside, which
-// later tasks rely on for the live_config hard floor.
+// contains a .git (a repository) — including repos nested inside
+// other repos: the walk keeps descending after it records one, so a
+// root that itself holds independent repos (not submodules) reports
+// all of them, plus an error for every repository that has no commits
+// yet. It never follows directory symlinks: a folder like
+// references/config -> ~/.app stays outside, which later tasks rely
+// on for the live_config hard floor. And it never enters a .git
+// directory, so git internals are never walked.
 func Scan(roots []string) ([]Repo, []error) {
 	var repos []Repo
 	var errs []error
@@ -67,23 +71,35 @@ func Scan(roots []string) ([]Repo, []error) {
 			if d.Type()&fs.ModeSymlink != 0 {
 				return nil
 			}
-			if !d.IsDir() || !hasGit(p) {
+			if !d.IsDir() {
+				return nil
+			}
+			if d.Name() == ".git" {
+				// Git internals: never walked (the worktree's
+				// .git file is a file, not a directory, and is
+				// still seen by hasGit on its parent).
+				return fs.SkipDir
+			}
+			if !hasGit(p) {
 				return nil
 			}
 			id, err := RootID(p)
 			if err != nil {
+				// A repo without commits cannot be identified;
+				// report it, and keep descending — a nested repo
+				// below it still counts.
 				errs = append(errs, err)
-				return fs.SkipDir
+				return nil
 			}
 			if first, ok := seen[id]; ok {
 				// Two clones of the same project: keep the first,
 				// report the second instead of dropping it silently.
 				errs = append(errs, fmt.Errorf("duplicate root commit %s: %s and %s", id, first, p))
-				return fs.SkipDir
+				return nil
 			}
 			seen[id] = p
 			repos = append(repos, Repo{ID: id, Name: filepath.Base(p), Path: p, Role: "unknown", Remote: originURL(p)})
-			return fs.SkipDir
+			return nil
 		})
 		if walkErr != nil {
 			errs = append(errs, walkErr)

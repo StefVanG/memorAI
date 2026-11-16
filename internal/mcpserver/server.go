@@ -135,7 +135,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "memorai", Version: Version}, options)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_session_start",
-		Description: "Report the brief (the current rules, decisions and lessons, the pending count) and the open review items and the drift. memorAI reports stale copies and never edits repos.",
+		Description: "Report the brief (the current rules, decisions and lessons, the pending count) and the drift. memorAI reports stale copies and never edits repos.",
 	}, sessionStartHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_get",

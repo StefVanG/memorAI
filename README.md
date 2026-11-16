@@ -415,10 +415,9 @@ qwen mcp add -s user memorai /path/to/memorai mcp
 `memorai session-start` reports the brief for the working
 directory's scopes (the current rules, decisions and lessons, what
 the reviewer agent decided for you, the pending count), then the
-open review items and the drift count, in
-at most 40 lines. It never fails a session: any error is one line
-on stdout and the exit code stays 0, so register it as a
-session-start hook as plain stdout.
+drift count, in at most 40 lines. It never fails a session: any
+error is one line on stdout and the exit code stays 0, so register
+it as a session-start hook as plain stdout.
 
 ## Publishing guard
 

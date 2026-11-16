@@ -352,8 +352,10 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 	if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("session-start exited %d: %s", rc, errOut.String())
 	}
-	if !strings.Contains(out.String(), want) {
-		t.Fatalf("session-start did not list the fact proposal:\n%s", out.String())
+	// The per-item line is memorai pending's job; session-start
+	// reports the pending count once, in the brief.
+	if !strings.Contains(out.String(), "Pending review: 1") {
+		t.Fatalf("session-start did not report the pending count:\n%s", out.String())
 	}
 
 	out.Reset()
@@ -628,16 +630,18 @@ func TestSessionStartNeverFails(t *testing.T) {
 	}
 }
 
-// TestSessionStartReportsAndCaps: the session-start report leads
-// with the brief for the current directory (here: its pending
-// count), then the open fact proposals, and a queue of 45
-// proposals caps the report at 40 lines ending with the "… more"
-// line.
-func TestSessionStartReportsAndCaps(t *testing.T) {
+// TestSessionStartReportsThePendingOnce: the session-start report
+// carries the pending count exactly once — the brief's "Pending
+// review: <n>" line. The old tail's "pending: <n>" line and its
+// per-item lines duplicated the brief and memorai pending, and are
+// gone: 45 queued proposals now print the brief's line and nothing
+// else (they used to cap the report at 40 lines with a "… more"
+// line).
+func TestSessionStartReportsThePendingOnce(t *testing.T) {
 	home, _, now := mainEnv(t)
 	var out, errOut bytes.Buffer
 
-	// Queue 45 review items: the report caps at 40 lines.
+	// Queue 45 review items: the pending count is 45.
 	d := openDB(t, home)
 	for i := 0; i < 45; i++ {
 		id := fmt.Sprintf("f%02d", i)
@@ -654,23 +658,37 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
-		t.Fatalf("session-start (capped) exited %d: %s", rc, out.String())
+		t.Fatalf("session-start exited %d: %s", rc, out.String())
 	}
-	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
-	if len(lines) != 40 {
-		t.Fatalf("session-start printed %d lines, want 40:\n%s", len(lines), out.String())
+	if got := out.String(); got != "Pending review: 45\n" {
+		t.Fatalf("session-start output = %q, want exactly the brief's pending line %q", got, "Pending review: 45\n")
 	}
-	// The brief's pending line leads, then the old report: the
-	// pending header plus 45 proposals — 47 report lines collapse
-	// to 39 content lines and the cap line: 47-39 = 8 more.
-	if lines[0] != "Pending review: 45" {
-		t.Fatalf("first line = %q, want the brief's pending line", lines[0])
+}
+
+// TestReposScanEmptyRootsSaysSo: a fresh home has no roots (init
+// writes roots: null); repos scan must say so on stderr and fail,
+// not print nothing.
+func TestReposScanEmptyRootsSaysSo(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
 	}
-	if lines[1] != "pending: 45" {
-		t.Fatalf("second line = %q, want the pending header", lines[1])
+	out.Reset()
+	errOut.Reset()
+	rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now)
+	if rc != 1 {
+		t.Fatalf("repos scan (no roots) exited %d, want 1: %s%s", rc, out.String(), errOut.String())
 	}
-	if want := "… 8 more: run memorai pending"; lines[39] != want {
-		t.Fatalf("line 40 = %q, want %q", lines[39], want)
+	want := fmt.Sprintf("memorai: no roots configured; add the folders that hold your repos to \"roots\" in %s/config.json\n", home)
+	if errOut.String() != want {
+		t.Errorf("stderr = %q, want %q", errOut.String(), want)
+	}
+	if out.String() != "" {
+		t.Errorf("stdout = %q, want nothing", out.String())
 	}
 }
 
