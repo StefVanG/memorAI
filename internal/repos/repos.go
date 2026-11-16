@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +23,15 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/secrets"
 )
+
+// NameFragment is the syntax of a repo_names name (the config's
+// logical identity for a repo folder, design 2026-11-02 round 3) as a
+// regex fragment: NameRe anchors it for whole-string validation, and
+// the record's repo scope embeds it as <root>-<name>.
+const NameFragment = `[a-z0-9][a-z0-9._-]*`
+
+// NameRe validates a whole repo_names name.
+var NameRe = regexp.MustCompile(`^` + NameFragment + `$`)
 
 // Repo identifies one discovered repository. ID is the hash of the
 // root commit, so it survives branch, merge and rename changes. Name
@@ -60,8 +70,12 @@ var roles = map[string]bool{
 // It never follows directory symlinks: a folder like
 // references/config -> ~/.app stays outside, which later tasks rely
 // on for the live_config hard floor. And it never enters a .git
-// directory, so git internals are never walked.
-func Scan(roots []string, skip []string) ([]Repo, []error) {
+// directory, so git internals are never walked. names is the config's
+// repo_names (already ~-expanded): a repo whose top folder matches a
+// key is identified by <root>-<name>, so two projects that share a
+// root commit (one started as a copy of the other) scan as two repos
+// instead of one plus a duplicate.
+func Scan(roots []string, skip []string, names map[string]string) ([]Repo, []error) {
 	var repos []Repo
 	var errs []error
 	seen := map[string]string{} // root commit -> path kept first
@@ -106,7 +120,7 @@ func Scan(roots []string, skip []string) ([]Repo, []error) {
 			if !hasGit(p) {
 				return nil
 			}
-			id, err := RootID(p)
+			id, err := Identity(p, names)
 			if err != nil {
 				// A repo without commits cannot be identified;
 				// report it, and keep descending — a nested repo
@@ -115,9 +129,10 @@ func Scan(roots []string, skip []string) ([]Repo, []error) {
 				return nil
 			}
 			if first, ok := seen[id]; ok {
-				// Two clones of the same project: keep the first,
-				// report the second instead of dropping it silently.
-				errs = append(errs, fmt.Errorf("duplicate root commit %s: %s and %s", id, first, p))
+				// Two checkouts of the same project identity: keep
+				// the first, report the second instead of dropping
+				// it silently.
+				errs = append(errs, fmt.Errorf("duplicate root commit %s: %s and %s; if they are separate projects, name one in \"repo_names\" in config.json", id, first, p))
 				return nil
 			}
 			seen[id] = p
@@ -206,6 +221,55 @@ func RootID(path string) (string, error) {
 	}
 	sort.Strings(hashes)
 	return hashes[0], nil
+}
+
+// Identity is the repo's identity at path: its root commit, plus the
+// -<name> suffix when the repo's top folder is named in names (the
+// config's repo_names, already ~-expanded at config read time). The
+// top folder is git rev-parse --show-toplevel run in path, so any
+// folder inside the repo identifies the repo; the root commit comes
+// from the existing RootID logic run in path, so a failure names the
+// path the caller had. Without a matching name the identity is the
+// plain root commit, so every existing store keeps its IDs. The top
+// folder is compared against the names keys with filepath.Clean after
+// resolving symlinks on both sides (filepath.EvalSymlinks), because
+// /tmp is /private/tmp on macOS; a key that cannot be resolved (a
+// folder this machine does not have) falls back to its cleaned form.
+func Identity(path string, names map[string]string) (string, error) {
+	top, err := gitOutput(path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", fmt.Errorf("memorai: identity of %s: %w", path, err)
+	}
+	root, err := RootID(path)
+	if err != nil {
+		return "", err
+	}
+	if name, ok := nameFor(top, names); ok {
+		return root + "-" + name, nil
+	}
+	return root, nil
+}
+
+// nameFor returns the configured name whose cleaned, resolved key
+// equals the repo's cleaned, resolved top folder.
+func nameFor(top string, names map[string]string) (string, bool) {
+	topClean := resolved(top)
+	for key, name := range names {
+		if resolved(key) == topClean {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// resolved cleans p and resolves its symlinks; a p that does not
+// exist (a configured folder this machine does not have) falls back
+// to the cleaned path.
+func resolved(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(r)
+	}
+	return filepath.Clean(p)
 }
 
 // repoRow is the JSON shape of a repos row in audit Before/After

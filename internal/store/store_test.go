@@ -328,6 +328,57 @@ func TestLoadConfigSkip(t *testing.T) {
 	}
 }
 
+// TestLoadConfigRepoNames: repo_names maps a repo folder (~/ expanded
+// like roots) to a name that joins the repo's identity, so two
+// projects sharing a root commit keep separate memory. The default is
+// empty, the key is in the strict key list, and an invalid name is a
+// config error naming the key and the name.
+func TestLoadConfigRepoNames(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.RepoNames) != 0 {
+		t.Errorf("RepoNames = %v, want empty by default", cfg.RepoNames)
+	}
+
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"repo_names\": {\"~/Sites/site-a\": \"site-a\"}\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (repo_names): %v", err)
+	}
+	wantKey := filepath.Join(userHome, "Sites", "site-a")
+	if cfg.RepoNames[wantKey] != "site-a" {
+		t.Errorf("RepoNames = %v, want %q -> site-a (~/ expanded like roots)", cfg.RepoNames, wantKey)
+	}
+	if len(cfg.RepoNames) != 1 {
+		t.Errorf("RepoNames has %d entries, want 1: %v", len(cfg.RepoNames), cfg.RepoNames)
+	}
+
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"repo_names\": {\"~/Sites/site-a\": \"Bad!\"}\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	_, err = LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted an invalid repo name; want a config error")
+	}
+	for _, part := range []string{"repo_names", "~/Sites/site-a", "Bad!"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("error %q does not name %s", err.Error(), part)
+		}
+	}
+}
+
 // TestLoadConfigReviewerAgentDefault: reviewer_agent is absent from
 // the default config (empty: only the user approves global items),
 // and a config that carries it is read back unchanged.

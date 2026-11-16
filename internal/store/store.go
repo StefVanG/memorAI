@@ -18,6 +18,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/history"
+	"github.com/StefVanG/memorai/internal/repos"
 )
 
 // Config holds the user-tunable settings stored in config.json.
@@ -46,6 +47,14 @@ type Config struct {
 	// up silently (design §6). Zero disables the aging; the default
 	// is 7.
 	ReviewMaxAgeDays int `json:"review_max_age_days"`
+	// RepoNames maps a repo folder (~/ expanded like roots) to a
+	// name that joins the repo's identity: the identity of the repo
+	// whose top folder matches a key is <root-commit>-<name>, so two
+	// projects that share a root commit (one started as a copy of
+	// the other, no remote) keep separate memory (design 2026-11-02,
+	// round 3). The default is empty; a name that breaks the name
+	// syntax is a config error.
+	RepoNames map[string]string `json:"repo_names"`
 }
 
 // HistoryRoot is one entry of the config's history key: the adapter
@@ -89,6 +98,7 @@ var configKeys = map[string]bool{
 	"reviewer_agent":          true,
 	"review_fallback_minutes": true,
 	"review_max_age_days":     true,
+	"repo_names":              true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with
@@ -346,6 +356,30 @@ func LoadConfig(home string) (Config, error) {
 			return cfg, fmt.Errorf("memorai: config.json: live_config_dirs: %w", err)
 		}
 		cfg.LiveConfigDirs[i] = expanded
+	}
+	// repo_names: the keys are ~-expanded like roots, and every name
+	// must carry the name syntax (it joins the repo identity and the
+	// record scope syntax). The keys are sorted so the error names a
+	// deterministic key.
+	if cfg.RepoNames != nil {
+		keys := make([]string, 0, len(cfg.RepoNames))
+		for k := range cfg.RepoNames {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		expanded := make(map[string]string, len(cfg.RepoNames))
+		for _, key := range keys {
+			name := cfg.RepoNames[key]
+			if !repos.NameRe.MatchString(name) {
+				return cfg, fmt.Errorf("memorai: config.json: repo_names: %s: invalid name %q (must match %s)", key, name, repos.NameRe)
+			}
+			exp, err := expandHome(key)
+			if err != nil {
+				return cfg, fmt.Errorf("memorai: config.json: repo_names: %w", err)
+			}
+			expanded[exp] = name
+		}
+		cfg.RepoNames = expanded
 	}
 	for i := range cfg.History {
 		if _, ok := history.ByName(cfg.History[i].Adapter); !ok {

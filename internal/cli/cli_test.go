@@ -1126,9 +1126,9 @@ func TestRuleWithRepoScope(t *testing.T) {
 	if !strings.Contains(out.String(), "stored: rule style") {
 		t.Fatalf("rule output %q does not confirm the store", out.String())
 	}
-	id, err := repos.RootID(repoPath)
+	id, err := repos.Identity(repoPath, nil)
 	if err != nil {
-		t.Fatalf("repos.RootID: %v", err)
+		t.Fatalf("repos.Identity: %v", err)
 	}
 	d := openDB(t, home)
 	r, err := records.Get(d, "rule", "style", "repo:"+id)
@@ -1143,6 +1143,53 @@ func TestRuleWithRepoScope(t *testing.T) {
 	}
 	if _, err := records.Get(d, "rule", "style", "global"); err == nil {
 		t.Fatal("a global rule exists, want only the repo-scoped one")
+	}
+}
+
+// TestRuleNamedRepoIsSeparateFromSiblingClone (design 2026-11-02,
+// round 3): two repos that share a root commit (one started as a
+// copy of the other, no remote) keep separate memory once the
+// config's repo_names gives one of them a name: a rule stored with
+// --repo on the named clone is in that clone's brief and not in the
+// other clone's.
+func TestRuleNamedRepoIsSeparateFromSiblingClone(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	root := filepath.Dir(repoPath)
+	clone := filepath.Join(root, "app2")
+	runGit(t, root, "clone", repoPath, clone)
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.RepoNames = map[string]string{clone: "app2"}
+	writeConfigFile(t, home, cfg)
+
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"rule", "style", "tabs in app2", "--repo", clone},
+		&out, &errOut, now); rc != 0 {
+		t.Fatalf("rule --repo (named clone) exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "stored: rule style") {
+		t.Fatalf("rule output %q does not confirm the store", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"brief", "--repo", clone}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("brief --repo (named clone) exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "tabs in app2") {
+		t.Fatalf("brief of the named clone does not carry its own rule:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"brief", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("brief --repo (other clone) exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), "tabs in app2") {
+		t.Fatalf("brief of the other clone carries the named clone's rule (shared root commit leaked):\n%s", out.String())
 	}
 }
 

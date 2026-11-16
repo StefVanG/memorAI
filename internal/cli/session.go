@@ -50,7 +50,8 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error {
 	// An uninitialized (or unreadable) home is an error line, not a
 	// failing session.
-	if _, err := store.LoadConfig(home); err != nil {
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
 		return err
 	}
 	var lines []string
@@ -62,7 +63,7 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 	// global-only, not an error.
 	if wd, err := os.Getwd(); err == nil {
 		scopes := []string{"global"}
-		if id, err := repos.RootID(wd); err == nil {
+		if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
 			scopes = append(scopes, "repo:"+id)
 		}
 		if b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, now); err == nil && b != "" {

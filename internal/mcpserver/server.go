@@ -101,7 +101,8 @@ func Serve(home string) error {
 // review tools (approve, reject, show) and the two recall tools
 // (query, brief). workdir is
 // used once, at start-up, to find the repo the server runs in
-// (repos.RootID): scope repo resolves against that repo's root id,
+// (repos.Identity, with the home's config repo_names): scope repo
+// resolves against that repo's identity,
 // and the read scope of the recall tools and of the initialize
 // instructions is global plus that repo. A workdir outside every
 // repo makes scope repo unavailable and makes the recall scope
@@ -115,8 +116,16 @@ func Serve(home string) error {
 // (design §3), so the rules are in the agent's context from the
 // first message.
 func New(d *db.DB, home, workdir string) *mcp.Server {
+	// The repo_names of the home's config join the identity of the
+	// repo the server runs in; a config that cannot be read (the
+	// home is refused as uninitialized before New is reached) means
+	// no names, the plain root commit identity.
+	var names map[string]string
+	if cfg, err := store.LoadConfig(home); err == nil {
+		names = cfg.RepoNames
+	}
 	serverRepo := ""
-	if id, err := repos.RootID(workdir); err == nil {
+	if id, err := repos.Identity(workdir, names); err == nil {
 		serverRepo = id
 	}
 	// The read scope: global plus the repo the server runs in, when

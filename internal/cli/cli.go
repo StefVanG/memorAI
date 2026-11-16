@@ -277,7 +277,7 @@ func runReposScan(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	rs, errs := repos.Scan(cfg.Roots, cfg.Skip)
+	rs, errs := repos.Scan(cfg.Roots, cfg.Skip, cfg.RepoNames)
 	for _, e := range errs {
 		// A scan error names a repo that could not be tracked; the
 		// rest of the scan is still saved.
@@ -507,18 +507,35 @@ func runFactHistory(rest []string, stdout, stderr io.Writer) int {
 // when --evidence is absent: the user stated it at the command line.
 const defaultCLIEvidence = "stated by the user at the CLI"
 
-// recordScope resolves --repo to the record's scope: repo:<root id>
-// for a repo path (records refer to repos by identity, never by
-// path), global when the flag is absent.
+// recordScope resolves --repo to the record's scope: repo:<identity>
+// for a repo path (the identity is the root commit plus the
+// repo_names name when the repo's top folder is named in the config),
+// global when the flag is absent. Records refer to repos by
+// identity, never by path.
 func recordScope(repoPath string) (string, error) {
 	if repoPath == "" {
 		return "global", nil
 	}
-	id, err := repos.RootID(repoPath)
+	names, err := repoNames()
+	if err != nil {
+		return "", err
+	}
+	id, err := repos.Identity(repoPath, names)
 	if err != nil {
 		return "", err
 	}
 	return "repo:" + id, nil
+}
+
+// repoNames loads the config's repo_names (already ~-expanded at
+// config read time): the configured identities of the repos whose
+// top folder is named.
+func repoNames() (map[string]string, error) {
+	cfg, err := store.LoadConfig(store.Home())
+	if err != nil {
+		return nil, err
+	}
+	return cfg.RepoNames, nil
 }
 
 // storeRecord stores r with the user as the speaker — the CLI is the
@@ -692,11 +709,11 @@ func runRecordHistory(rest []string, stdout, stderr io.Writer) int {
 const queryLimit = 10
 
 // recallScopes is the read scopes for query, brief and
-// session-start: global plus the repo of --repo, or without it the
-// repo of the current directory if there is one — outside a repo,
-// global only, not an error (records are scoped by repo identity,
-// design §4). The --repo form reuses recordScope, the record
-// commands' --repo resolution.
+// session-start: global plus the identity of --repo, or without it
+// the identity of the current directory's repo if there is one —
+// outside a repo, global only, not an error (records are scoped by
+// repo identity, design §4). The --repo form reuses recordScope, the
+// record commands' --repo resolution.
 func recallScopes(repoPath string) ([]string, error) {
 	if repoPath != "" {
 		scope, err := recordScope(repoPath)
@@ -706,7 +723,11 @@ func recallScopes(repoPath string) ([]string, error) {
 		return []string{"global", scope}, nil
 	}
 	if wd, err := os.Getwd(); err == nil {
-		if id, err := repos.RootID(wd); err == nil {
+		names, err := repoNames()
+		if err != nil {
+			return nil, err
+		}
+		if id, err := repos.Identity(wd, names); err == nil {
 			return []string{"global", "repo:" + id}, nil
 		}
 	}

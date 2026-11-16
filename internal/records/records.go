@@ -30,6 +30,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/secrets"
 )
 
@@ -42,9 +43,10 @@ var kinds = map[string]bool{
 var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 // repoScopeRe is a repo scope: "repo:" plus the 40 lowercase hex of
-// the repo's root commit. Records refer to repos by identity, never
-// by path.
-var repoScopeRe = regexp.MustCompile(`^repo:[0-9a-f]{40}$`)
+// the repo's root commit, optionally plus the configured repo_names
+// name (<root>-<name>), so two projects that share a root commit keep
+// separate scopes. Records refer to repos by identity, never by path.
+var repoScopeRe = regexp.MustCompile(`^repo:[0-9a-f]{40}(-` + repos.NameFragment + `)?$`)
 
 // Record is one versioned piece of memory. Text is the note text, the
 // decision choice, what the lesson tried, or the rule text; Question

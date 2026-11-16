@@ -70,7 +70,7 @@ func TestPortability(t *testing.T) {
 	// the reconcile after the restore must resolve it by repo
 	// identity at its new path.
 	d := openDB(t, homeA)
-	rootID, err := repos.RootID(repoA)
+	rootID, err := repos.Identity(repoA, nil)
 	if err != nil {
 		t.Fatalf("root id: %v", err)
 	}

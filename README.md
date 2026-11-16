@@ -90,6 +90,29 @@ folder and everything below it:
 The match is on whole path components: `~/code/git-mirrors` skips
 `~/code/git-mirrors/…` but not `~/code/git-mirrors-v2`.
 
+`repo_names` gives a configured identity to projects that share a
+first commit: the repo identity is the root commit, so two separate
+projects that share it — for example `~/Sites/site-b`, started as a
+copy of `~/Sites/site-a`, with no remote, the folder being the only
+thing that tells them apart on disk — would leak memory into each
+other. Name one of them and its identity becomes
+`<root-commit>-<name>`; memory recorded in it stays in it:
+
+```json
+{
+  "roots": ["~/Sites"],
+  "repo_names": {
+    "~/Sites/site-a": "site-a"
+  }
+}
+```
+
+`~` is allowed in the folder keys (expanded like `roots`); the name
+must match `^[a-z0-9][a-z0-9._-]*$` (an invalid name is a config
+error). Unnamed repos keep the plain root commit identity, so an
+existing store keeps its ids. A scan that still finds two repos with
+the same identity points at this key.
+
 Then discover the repos, register a fact and a copy to watch:
 
 ```sh
@@ -372,6 +395,7 @@ mode serialises the writers. It is never pushed.
 | `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes`; empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
+| `repo_names` | Maps a repo folder (`~` allowed) to a name that joins the repo's identity (`<root-commit>-<name>`): two projects sharing a first commit (a started-as-copy site) then keep separate memory. Default: empty; a name must match `^[a-z0-9][a-z0-9._-]*$`. |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
 move it away and run `init` again — there is no migration, the new

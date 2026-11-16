@@ -328,7 +328,7 @@ func Reconcile(d *db.DB, home string) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
-	scanned, _ := repos.Scan(cfg.Roots, cfg.Skip)
+	scanned, _ := repos.Scan(cfg.Roots, cfg.Skip, cfg.RepoNames)
 	// Scan errors are roots this machine does not have (a folder or
 	// an agent that is missing): they show up as the repos going
 	// missing, not as a failure — a fresh machine has no code yet.

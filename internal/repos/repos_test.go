@@ -80,7 +80,7 @@ func TestScanFindsReposAndSkipsSymlinks(t *testing.T) {
 	}
 	git(t, empty, "init")
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 
 	if len(repos) != 2 {
 		t.Fatalf("Scan returned %d repos, want 2: %+v", len(repos), repos)
@@ -127,7 +127,7 @@ func TestScanFindsNestedRepos(t *testing.T) {
 	}
 	git(t, ghost, "init")
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 	if len(errs) != 0 {
 		t.Fatalf("Scan returned %d errors, want 0 (nothing under a .git is visited): %v", len(errs), errs)
 	}
@@ -165,7 +165,7 @@ func TestScanSkipsWorktrees(t *testing.T) {
 	// .worktrees/w with a .git file pointing into .git/worktrees/.
 	git(t, app, "worktree", "add", ".worktrees/w")
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 	if len(errs) != 0 {
 		t.Fatalf("Scan returned %d errors, want 0 (a worktree is the main repo, not a duplicate): %v", len(errs), errs)
 	}
@@ -193,7 +193,7 @@ func TestScanSkipList(t *testing.T) {
 	newRepo(t, exact, map[string]string{"e.txt": "e"})
 	sibling := newRepo(t, filepath.Join(root, "bc", "repo"), map[string]string{"s.txt": "s"})
 
-	repos, errs := Scan([]string{root}, []string{filepath.Join(root, "b"), exact})
+	repos, errs := Scan([]string{root}, []string{filepath.Join(root, "b"), exact}, nil)
 	if len(errs) != 0 {
 		t.Fatalf("Scan returned %d errors, want 0 (a skipped folder is not an error): %v", len(errs), errs)
 	}
@@ -221,7 +221,7 @@ func TestScanNoCommitRepoOneLine(t *testing.T) {
 	}
 	git(t, empty, "init")
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 	if len(repos) != 0 {
 		t.Fatalf("Scan returned %d repos, want 0: %+v", len(repos), repos)
 	}
@@ -243,7 +243,7 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	p1 := filepath.Join(root, "app")
 	id := newRepo(t, p1, map[string]string{"main.go": "package main"})
 
-	rs, errs := Scan([]string{root}, nil)
+	rs, errs := Scan([]string{root}, nil, nil)
 	if len(rs) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(rs), len(errs), rs, errs)
 	}
@@ -258,7 +258,7 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	if err := os.Rename(p1, p2); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
-	rs2, errs2 := Scan([]string{root}, nil)
+	rs2, errs2 := Scan([]string{root}, nil, nil)
 	if len(rs2) != 1 || len(errs2) != 0 {
 		t.Fatalf("rescan = %d repos, %d errs, want 1, 0", len(rs2), len(errs2))
 	}
@@ -325,7 +325,7 @@ func TestScanStripsRemoteCredentials(t *testing.T) {
 	// reaching across the seam.
 	git(t, p, "remote", "add", "origin", "https"+"://someone:abc123secret@example.invalid/x.git")
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 	if len(repos) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(repos), len(errs), repos, errs)
 	}
@@ -378,7 +378,7 @@ func TestScanDropsRemoteQueryAndFragment(t *testing.T) {
 	token := "abcdef" + "123456"
 	git(t, p, "remote", "add", "origin", "https://host/org/repo.git?token="+token)
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 	if len(repos) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(repos), len(errs), repos, errs)
 	}
@@ -503,7 +503,7 @@ func TestScanReportsDuplicateClone(t *testing.T) {
 	newRepo(t, filepath.Join(root, "a"), map[string]string{"a.txt": "a"})
 	git(t, root, "clone", filepath.Join(root, "a"), filepath.Join(root, "a2"))
 
-	repos, errs := Scan([]string{root}, nil)
+	repos, errs := Scan([]string{root}, nil, nil)
 	if len(repos) != 1 {
 		t.Fatalf("Scan returned %d repos, want 1 (duplicates keep the first): %+v", len(repos), repos)
 	}
@@ -520,6 +520,92 @@ func TestScanReportsDuplicateClone(t *testing.T) {
 		if !strings.Contains(dup, want) {
 			t.Errorf("duplicate error %q does not refer to %s", dup, want)
 		}
+	}
+}
+
+// TestIdentityPlainAndNamed: the identity of a repo at path is its
+// root commit, plus the -<name> suffix when the repo's top folder is
+// named in names (the config's repo_names, already ~-expanded): two
+// clones sharing a root commit are the same identity without names,
+// and separate projects when one clone is named. The top-folder
+// match resolves symlinks on both sides, so a key written through
+// the resolved path (macOS /private/tmp against /tmp) still matches.
+func TestIdentityPlainAndNamed(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	id := newRepo(t, a, map[string]string{"a.txt": "a"})
+	b := filepath.Join(root, "b")
+	git(t, root, "clone", a, b)
+
+	for _, p := range []string{a, b} {
+		got, err := Identity(p, nil)
+		if err != nil {
+			t.Fatalf("Identity(%s, nil): %v", p, err)
+		}
+		if got != id {
+			t.Errorf("Identity(%s, nil) = %s, want %s (no names: the plain root commit)", p, got, id)
+		}
+	}
+
+	names := map[string]string{b: "starter"}
+	gotA, err := Identity(a, names)
+	if err != nil {
+		t.Fatalf("Identity(a, names): %v", err)
+	}
+	if gotA != id {
+		t.Errorf("Identity(a, names) = %s, want %s (the unnamed clone keeps the root commit)", gotA, id)
+	}
+	gotB, err := Identity(b, names)
+	if err != nil {
+		t.Fatalf("Identity(b, names): %v", err)
+	}
+	if gotB != id+"-starter" {
+		t.Errorf("Identity(b, names) = %s, want %s (the named clone gets the -name suffix)", gotB, id+"-starter")
+	}
+
+	// The key is the resolved path, the repo is seen through the
+	// symlinked one: the comparison must match on both sides.
+	resolved, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	names = map[string]string{resolved: "starter"}
+	gotB, err = Identity(b, names)
+	if err != nil {
+		t.Fatalf("Identity(b, resolved names): %v", err)
+	}
+	if gotB != id+"-starter" {
+		t.Errorf("Identity(b, resolved names) = %s, want %s (symlinks resolved on both sides)", gotB, id+"-starter")
+	}
+}
+
+// TestScanNamedDuplicateIsNotDuplicate: two clones sharing a root
+// commit scan as one repo plus a duplicate error until repo_names
+// gives one of them a name — then both are returned, no error.
+func TestScanNamedDuplicateIsNotDuplicate(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	id := newRepo(t, a, map[string]string{"a.txt": "a"})
+	b := filepath.Join(root, "b")
+	git(t, root, "clone", a, b)
+
+	names := map[string]string{b: "starter"}
+	repos, errs := Scan([]string{root}, nil, names)
+	if len(errs) != 0 {
+		t.Fatalf("Scan with names returned %d errors, want 0 (named clones are separate projects): %v", len(errs), errs)
+	}
+	if len(repos) != 2 {
+		t.Fatalf("Scan with names returned %d repos, want 2 (both clones): %+v", len(repos), repos)
+	}
+	byID := map[string]string{}
+	for _, r := range repos {
+		byID[r.ID] = r.Path
+	}
+	if byID[id] != a {
+		t.Errorf("repo %s at %q, want %s (the unnamed clone)", id, byID[id], a)
+	}
+	if byID[id+"-starter"] != b {
+		t.Errorf("repo %s-starter at %q, want %s (the named clone)", id, byID[id+"-starter"], b)
 	}
 }
 

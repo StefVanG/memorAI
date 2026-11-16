@@ -93,9 +93,9 @@ func newEnv(t *testing.T) (home, repoPath string, d *db.DB) {
 	root := t.TempDir()
 	repoPath = filepath.Join(root, "app")
 	newRepo(t, repoPath, map[string]string{"notes.txt": "the port is 8080\n"})
-	id, err := repos.RootID(repoPath)
+	id, err := repos.Identity(repoPath, nil)
 	if err != nil {
-		t.Fatalf("repos.RootID: %v", err)
+		t.Fatalf("repos.Identity: %v", err)
 	}
 	if err := repos.Save(d, "cli", []repos.Repo{{ID: id, Path: repoPath, Role: "site"}}); err != nil {
 		t.Fatalf("repos.Save: %v", err)
@@ -1019,12 +1019,13 @@ func TestProposerCannotApproveOwnRecord(t *testing.T) {
 	}
 }
 
-// rootID returns the root commit id of the repo at path.
+// rootID returns the root commit id of the repo at path (no
+// repo_names: the plain root commit identity).
 func rootID(t *testing.T, path string) string {
 	t.Helper()
-	id, err := repos.RootID(path)
+	id, err := repos.Identity(path, nil)
 	if err != nil {
-		t.Fatalf("repos.RootID: %v", err)
+		t.Fatalf("repos.Identity: %v", err)
 	}
 	return id
 }

@@ -66,6 +66,33 @@ func mustAdd(t *testing.T, d *db.DB, r Record, now time.Time) Record {
 // repoA is a synthetic repo scope (the repo's root commit id).
 var repoA = "repo:" + strings.Repeat("a", 40)
 
+// TestRecordScopeAcceptsNamedRepo: a repo scope may carry the
+// repo_names name suffix, <root>-<name> (design 2026-11-02, round 3):
+// a named scope is stored and found, and a scope whose name breaks
+// the name syntax is refused.
+func TestRecordScopeAcceptsNamedRepo(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	root := strings.Repeat("a", 40)
+
+	r := note("style", "tabs")
+	r.Scope = "repo:" + root + "-starter"
+	mustAdd(t, d, r, now)
+	got, err := Get(d, "note", "style", "repo:"+root+"-starter")
+	if err != nil {
+		t.Fatalf("Get (named scope): %v", err)
+	}
+	if got.Text != "tabs" {
+		t.Errorf("record text = %q, want tabs", got.Text)
+	}
+
+	bad := note("style", "tabs")
+	bad.Scope = "repo:" + root + "-Bad!"
+	if _, _, err := Add(d, "cli", bad, now); err == nil {
+		t.Fatal("Add accepted a scope with an invalid name; want a refusal")
+	}
+}
+
 // TestDecisionSupersedeNeedsWhy (Review Focus 1): a decision that
 // replaces another must say why it changed; the refusal changes
 // nothing, and with the reason recorded the old row stays in the
