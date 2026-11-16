@@ -1,0 +1,351 @@
+// Package recall tests: query, render, brief and instructions on
+// the SQLite store (phase 1, task 3). Query answers in three
+// passes — exact keys, scoped full-text search over records, fact
+// keys and values — and every path filters by scope before
+// limiting (design §4). A decision or lesson answer carries its
+// chain of earlier versions and why each changed; a decision
+// without a reason renders as "reason: not recorded", never
+// invented (Review Focus 1); the instructions carry only the
+// current in-scope rules with their citation, capped at 4096
+// bytes (Review Focus 4). Every printed line goes through
+// secrets.Redact.
+package recall
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/records"
+)
+
+// newDB opens a fresh database for the test and closes it on
+// cleanup.
+func newDB(t *testing.T) *db.DB {
+	t.Helper()
+	d, err := db.Open(filepath.Join(t.TempDir(), "memorai.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
+// evidence builds one statement evidence with the given summary.
+func evidence(summary string) []facts.Evidence {
+	return []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: summary}}
+}
+
+// mustAdd stores r through the real write path (supersede, never
+// delete) and fails the test on error.
+func mustAdd(t *testing.T, d *db.DB, r records.Record, now time.Time) {
+	t.Helper()
+	if _, _, err := records.Add(d, "cli", r, now); err != nil {
+		t.Fatalf("records.Add %s %s: %v", r.Kind, r.Key, err)
+	}
+}
+
+// repoA and repoB are synthetic repo scopes (the repo's root
+// commit id).
+var (
+	repoA = "repo:" + strings.Repeat("a", 40)
+	repoB = "repo:" + strings.Repeat("b", 40)
+)
+
+// now0 is the tests' fixed clock, in UTC.
+var now0 = time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
+
+// TestQueryScopeIsolation: a record in repo A never appears in a
+// query scoped to global + repo B — every path of Query filters by
+// scope before limiting, so an out-of-scope row cannot leak
+// through or displace an in-scope hit (design §4).
+func TestQueryScopeIsolation(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "note", Key: "secret-note", Scope: repoA,
+		Text: "the launch password list", SourceClass: "S1",
+		Evidence: evidence("stated in A")}, now0)
+	mustAdd(t, d, records.Record{Kind: "note", Key: "shared-note", Scope: "global",
+		Text: "the shared handbook", SourceClass: "S1",
+		Evidence: evidence("stated globally")}, now0)
+
+	answers, err := Query(d, "password", []string{"global", repoB}, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	for _, a := range answers {
+		if a.Key == "secret-note" {
+			t.Fatalf("query scoped to global + %s returned the %s record:\n%s", repoB, repoA, Render(a))
+		}
+	}
+	// An in-scope hit still comes back through the same query.
+	answers, err = Query(d, "handbook", []string{"global", repoB}, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	found := false
+	for _, a := range answers {
+		if a.Key == "shared-note" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("query did not return the in-scope global note (got %d answers)", len(answers))
+	}
+}
+
+// TestQueryFindsDecisionByReasonWithChain (Review Focus 3): recall
+// finds a decision by a word that appears only in its reason, and
+// the answer carries both earlier choices, each with the reason the
+// row that replaced it recorded.
+func TestQueryFindsDecisionByReasonWithChain(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "decision", Key: "db.driver", Scope: "global",
+		Text: "modernc", Question: "which sqlite driver?", SourceClass: "S1",
+		Evidence: evidence("first choice")}, now0)
+	mustAdd(t, d, records.Record{Kind: "decision", Key: "db.driver", Scope: "global",
+		Text: "mattn", Question: "which sqlite driver?", Reason: "sqlx support",
+		WhyChanged: "cgo was not allowed", SourceClass: "S1",
+		Evidence: evidence("second choice")}, now0.Add(24*time.Hour))
+	mustAdd(t, d, records.Record{Kind: "decision", Key: "db.driver", Scope: "global",
+		Text: "modernc", Question: "which sqlite driver?", Reason: "pure Go and faster",
+		WhyChanged: "the team standard moved back", SourceClass: "S1",
+		Evidence: evidence("third choice")}, now0.Add(48*time.Hour))
+
+	// "faster" appears only in the current row's reason — not in
+	// the key, choice, question or earlier rows.
+	answers, err := Query(d, "faster", []string{"global"}, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(answers) != 1 || answers[0].Key != "db.driver" || answers[0].Record == nil {
+		t.Fatalf("Query returned %d answers, want exactly the db.driver decision", len(answers))
+	}
+	a := answers[0]
+	s := Render(a)
+	// The chain: full history, oldest last, the current row last.
+	if len(a.Chain) != 3 {
+		t.Fatalf("Chain has %d rows, want 3 (the full history)", len(a.Chain))
+	}
+	if a.Chain[0].Text != "modernc" || a.Chain[2].Text != "modernc" {
+		t.Fatalf("Chain order = %q … %q, want oldest (modernc) first and current last",
+			a.Chain[0].Text, a.Chain[2].Text)
+	}
+	// Both earlier choices, each with why the row that replaced it
+	// changed.
+	for _, want := range []string{
+		"reason: pure Go and faster",
+		"before " + now0.Add(24*time.Hour).UTC().Format(time.RFC3339) + ": modernc — changed because: cgo was not allowed",
+		"before " + now0.Add(48*time.Hour).UTC().Format(time.RFC3339) + ": mattn — changed because: the team standard moved back",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("render lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+// TestQueryFindsDecisionByQuestion: a word that appears only in a
+// decision's question — not in its key, choice or reason — still
+// finds it (the FTS index covers the question column).
+func TestQueryFindsDecisionByQuestion(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "decision", Key: "cache.ttl", Scope: "global",
+		Text: "5m", Question: "how long should entries live?",
+		Reason: "latency budget", SourceClass: "S1",
+		Evidence: evidence("stated")}, now0)
+
+	answers, err := Query(d, "should", []string{"global"}, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(answers) != 1 || answers[0].Key != "cache.ttl" {
+		t.Fatalf("Query returned %d answers, want the cache.ttl decision", len(answers))
+	}
+	if !strings.Contains(Render(answers[0]), "question: how long should entries live?") {
+		t.Fatalf("render lacks the question line:\n%s", Render(answers[0]))
+	}
+}
+
+// TestRenderReasonNotRecorded (Review Focus 1): a decision without
+// a reason is stored as-is and shown as "reason: not recorded" —
+// the reason is never invented.
+func TestRenderReasonNotRecorded(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "decision", Key: "cache.ttl", Scope: "global",
+		Text: "5m", Question: "how long do we cache?", Reason: "",
+		SourceClass: "S1", Evidence: evidence("user config")}, now0)
+
+	answers, err := Query(d, "cache.ttl", []string{"global"}, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(answers) != 1 {
+		t.Fatalf("Query returned %d answers, want 1", len(answers))
+	}
+	s := Render(answers[0])
+	if !strings.Contains(s, "reason: not recorded") {
+		t.Fatalf("render lacks \"reason: not recorded\":\n%s", s)
+	}
+	// The evidence summary is there; a renderer that copies it into
+	// the reason line would print "reason: user config".
+	if strings.Contains(s, "reason: user config") {
+		t.Fatalf("render invented the reason from the evidence:\n%s", s)
+	}
+}
+
+// TestBriefScopesAndCap: the brief carries a repo rule only when
+// that repo's scope is in the query, and the output — headers,
+// lines and the "… more" line — never passes maxBytes; the more
+// line appears when the cap cuts anything.
+func TestBriefScopesAndCap(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "rule", Key: "style", Scope: repoA,
+		Text: "kebab-case names", SourceClass: "S1",
+		Evidence: evidence("stated in A")}, now0)
+	mustAdd(t, d, records.Record{Kind: "rule", Key: "tone", Scope: "global",
+		Text: "keep replies short", SourceClass: "S1",
+		Evidence: evidence("stated globally")}, now0)
+
+	// Without repo A's scope the repo rule is absent.
+	b, err := Brief(d, []string{"global"}, 8192)
+	if err != nil {
+		t.Fatalf("Brief: %v", err)
+	}
+	if strings.Contains(b, "kebab-case names") {
+		t.Fatalf("brief without %s carries its rule:\n%s", repoA, b)
+	}
+	if !strings.Contains(b, "keep replies short") {
+		t.Fatalf("brief lacks the global rule:\n%s", b)
+	}
+	// With it, present, with its citation.
+	b, err = Brief(d, []string{"global", repoA}, 8192)
+	if err != nil {
+		t.Fatalf("Brief: %v", err)
+	}
+	if !strings.Contains(b, "style: kebab-case names [stated in A]") {
+		t.Fatalf("brief with %s lacks the cited repo rule:\n%s", repoA, b)
+	}
+
+	// Cap: enough rules that a 300-byte budget must cut.
+	for i := 0; i < 30; i++ {
+		mustAdd(t, d, records.Record{Kind: "rule", Key: fmt.Sprintf("r%02d", i),
+			Scope:       "global",
+			Text:        "rule number " + strconv.Itoa(i) + " with a little more text to fill the budget",
+			SourceClass: "S1", Evidence: evidence("stated")}, now0)
+	}
+	small, err := Brief(d, []string{"global", repoA}, 300)
+	if err != nil {
+		t.Fatalf("Brief (capped): %v", err)
+	}
+	if len(small) > 300 {
+		t.Fatalf("capped brief is %d bytes, want at most 300:\n%s", len(small), small)
+	}
+	if !strings.Contains(small, "… more: run memorai query") {
+		t.Fatalf("capped brief lacks the more line:\n%s", small)
+	}
+	// An uncapped output has no more line.
+	if strings.Contains(b, "… more: run memorai query") {
+		t.Fatalf("uncapped brief carries the more line:\n%s", b)
+	}
+}
+
+// TestInstructionsOnlyCurrentScopedRules (Review Focus 4): the
+// instructions carry only the current rules in scope — a
+// superseded rule's text and a rule from another repo are absent —
+// each with its citation, and the whole text stays under 4096
+// bytes.
+func TestInstructionsOnlyCurrentScopedRules(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "rule", Key: "tone", Scope: "global",
+		Text: "keep replies short", SourceClass: "S1",
+		Evidence: evidence("the user's tone rule")}, now0)
+	// A superseded rule: its old text must not reach the
+	// instructions.
+	mustAdd(t, d, records.Record{Kind: "rule", Key: "deploy", Scope: "global",
+		Text: "old deploy rule text", SourceClass: "S1",
+		Evidence: evidence("first deploy rule")}, now0)
+	mustAdd(t, d, records.Record{Kind: "rule", Key: "deploy", Scope: "global",
+		Text: "new deploy rule text", SourceClass: "S1",
+		Evidence: evidence("the deploy rule as stated")}, now0.Add(time.Hour))
+	// A rule for another repo: out of scope.
+	mustAdd(t, d, records.Record{Kind: "rule", Key: "other", Scope: repoB,
+		Text: "a rule for another repo", SourceClass: "S1",
+		Evidence: evidence("elsewhere")}, now0)
+
+	s, err := Instructions(d, []string{"global", repoA})
+	if err != nil {
+		t.Fatalf("Instructions: %v", err)
+	}
+	if len(s) > 4096 {
+		t.Fatalf("instructions are %d bytes, want at most 4096", len(s))
+	}
+	for _, want := range []string{
+		"keep replies short",
+		"[the user's tone rule]",
+		"new deploy rule text",
+		"[the deploy rule as stated]",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("instructions lack %q:\n%s", want, s)
+		}
+	}
+	for _, gone := range []string{"old deploy rule text", "a rule for another repo"} {
+		if strings.Contains(s, gone) {
+			t.Errorf("instructions carry %q, want it absent:\n%s", gone, s)
+		}
+	}
+}
+
+// TestQueryRedactsSecrets: the store can be edited by hand; a
+// secret planted in a record's text comes out of a query as
+// [hidden], never raw (design §8).
+func TestQueryRedactsSecrets(t *testing.T) {
+	d := newDB(t)
+	mustAdd(t, d, records.Record{Kind: "note", Key: "launch", Scope: "global",
+		Text: "launch checklist", SourceClass: "S1",
+		Evidence: evidence("stated")}, now0)
+	secret := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		res, err := tx.Exec(
+			`UPDATE records SET text=? WHERE key=? AND status NOT IN ('superseded','retracted')`,
+			secret, "launch")
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("no current row for launch")
+		}
+		return []db.Event{{
+			Actor: "test", Op: "hand-edit", Table: "records", RecordID: "launch",
+			After: `{"text":[REDACTED]}`,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("hand edit: %v", err)
+	}
+
+	answers, err := Query(d, "launch", []string{"global"}, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(answers) != 1 || answers[0].Key != "launch" {
+		t.Fatalf("Query returned %d answers, want the launch note", len(answers))
+	}
+	s := Render(answers[0])
+	if strings.Contains(s, "RSA PRIVATE KEY") {
+		t.Fatalf("render carries the secret:\n%s", s)
+	}
+	if !strings.Contains(s, "[hidden]") {
+		t.Fatalf("render does not redact the secret:\n%s", s)
+	}
+}

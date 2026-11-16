@@ -1,5 +1,5 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as twelve tools. It holds no lock between calls:
+// agent sessions as fourteen tools. It holds no lock between calls:
 // each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
@@ -32,6 +32,7 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
@@ -87,23 +88,44 @@ func Serve(home string) error {
 }
 
 // New returns the memorAI MCP server for the data home home and the
-// working directory workdir, with exactly twelve tools:
+// working directory workdir, with exactly fourteen tools:
 // session_start, fact_get, fact_search, fact_propose, find, pending,
-// the four record tools (note, decision, lesson, rule) and the two
-// review tools. workdir is used once, at start-up, to find the repo
-// the server runs in (repos.RootID): scope repo resolves against
-// that repo's root id, and the repo-local approval rule compares the
-// item's scope to it; a workdir outside every repo makes scope repo
-// unavailable and repo items undecided from this server.
+// the four record tools (note, decision, lesson, rule), the two
+// review tools and the two recall tools (query, brief). workdir is
+// used once, at start-up, to find the repo the server runs in
+// (repos.RootID): scope repo resolves against that repo's root id,
+// the repo-local approval rule compares the item's scope to it, and
+// the read scope of the recall tools and of the initialize
+// instructions is global plus that repo. A workdir outside every
+// repo makes scope repo unavailable, makes the recall scope
+// global-only and leaves repo items undecided from this server.
+//
+// The server's initialize response carries the recall instructions:
+// the preamble plus the current in-scope rules with their citation
+// (design §3), so the rules are in the agent's context from the
+// first message.
 func New(d *db.DB, home, workdir string) *mcp.Server {
 	serverRepo := ""
 	if id, err := repos.RootID(workdir); err == nil {
 		serverRepo = id
 	}
-	s := mcp.NewServer(&mcp.Implementation{Name: "memorai", Version: Version}, nil)
+	// The read scope: global plus the repo the server runs in, when
+	// it does. The recall tools and the instructions share it.
+	scopes := []string{"global"}
+	if serverRepo != "" {
+		scopes = append(scopes, "repo:"+serverRepo)
+	}
+	options := &mcp.ServerOptions{}
+	// The instructions are read once, at start-up: a read error
+	// (a corrupted store) must not stop the server from serving —
+	// the tools report the error on their own calls.
+	if text, err := recall.Instructions(d, scopes); err == nil {
+		options.Instructions = text
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: "memorai", Version: Version}, options)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_session_start",
-		Description: "Report the open fact proposals and the drift. memorAI reports stale copies and never edits repos.",
+		Description: "Report the brief (the current rules, decisions and lessons, the pending count) and the open review items and the drift. memorAI reports stale copies and never edits repos.",
 	}, sessionStartHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_get",
@@ -149,6 +171,14 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_review_reject",
 		Description: "Reject a queued change (id like decision-12, plus the reason). Same scope rule as memorai_review_approve.",
 	}, reviewRejectHandler(d, home, serverRepo))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_query",
+		Description: "Answer from the stored memory: an exact key match first, then the full-text records search and the fact keys and values, scoped to global and the repo this session runs in. Decisions and lessons carry their full chain of earlier versions.",
+	}, queryHandler(d, scopes))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_brief",
+		Description: "Report the standing memory of the session's scopes: the current rules, decisions and lessons with their citations, and the pending review count.",
+	}, briefHandler(d, scopes))
 	return s
 }
 
@@ -600,5 +630,53 @@ func reviewRejectHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[r
 			return nil, nil, err
 		}
 		return textResult("rejected: " + in.ID), nil, nil
+	}
+}
+
+// queryLimit bounds the recall tools' answers, like the CLI's
+// memorai query: enough to see the picture, not a flood.
+const queryLimit = 10
+
+type queryIn struct {
+	Text string `json:"text"`
+}
+
+// queryHandler answers a query from the store (design §4) in the
+// server's read scope: the rendered answers, one block each, redacted
+// by recall.Render — every line the store can be hand-edited through
+// secrets.Redact on the way out.
+func queryHandler(d *db.DB, scopes []string) mcp.ToolHandlerFor[queryIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in queryIn) (*mcp.CallToolResult, any, error) {
+		if in.Text == "" {
+			return nil, nil, fmt.Errorf("memorai: query: text is required")
+		}
+		answers, err := recall.Query(d, in.Text, scopes, queryLimit)
+		if err != nil {
+			return nil, nil, err
+		}
+		var lines []string
+		for i := range answers {
+			lines = append(lines, strings.TrimRight(recall.Render(answers[i]), "\n"))
+		}
+		if len(lines) == 0 {
+			return textResult("no hits"), nil, nil
+		}
+		return textResult(strings.Join(lines, "\n\n")), nil, nil
+	}
+}
+
+// briefHandler reports the brief for the server's read scope
+// (design §3): the current rules, decisions and lessons with their
+// citations and the pending count, bounded in bytes.
+func briefHandler(d *db.DB, scopes []string) mcp.ToolHandlerFor[any, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+		b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		if b == "" {
+			return textResult("no stored memory yet"), nil, nil
+		}
+		return textResult(b), nil, nil
 	}
 }

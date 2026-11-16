@@ -31,6 +31,11 @@ type Config struct {
 	// review items; empty (the default) means only the user, through
 	// the CLI, approves global items (design §6).
 	ReviewerAgent string `json:"reviewer_agent"`
+	// ReviewMaxAgeDays is the age at which an open review item moves
+	// to the summary's "Needs your eye" list: the queue must not pile
+	// up silently (design §6). Zero disables the aging; the default
+	// is 7.
+	ReviewMaxAgeDays int `json:"review_max_age_days"`
 }
 
 // HistoryRoot is one entry of the config's history key: the adapter
@@ -47,6 +52,7 @@ type HistoryRoot struct {
 func defaultConfig() Config {
 	return Config{
 		GraduationThreshold: 10,
+		ReviewMaxAgeDays:    7,
 		// The default history roots (docs/history-formats.md): one
 		// per installed agent, codex in its two locations.
 		History: []HistoryRoot{
@@ -69,6 +75,7 @@ var configKeys = map[string]bool{
 	"private_terms":        true,
 	"history":              true,
 	"reviewer_agent":       true,
+	"review_max_age_days":  true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with

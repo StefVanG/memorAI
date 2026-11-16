@@ -8,11 +8,14 @@ agent-proposed values.
 
 **Status: phase 1 of [`docs/design.md`](docs/design.md)** — the
 store is SQLite with a transactional audit, the read-only history
-adapters report on agent sessions (docs/history-formats.md), and
-records — notes, decisions, lessons and rules — are written from the
-CLI and the MCP server, with review routing: an agent's own idea is
-queued for a second party, never stored on its own word. Later
-phases add `brief`, `query` and `backup` / `restore`.
+adapters report on agent sessions (docs/history-formats.md), records
+— notes, decisions, lessons and rules — are written from the CLI and
+the MCP server, with review routing: an agent's own idea is queued
+for a second party, never stored on its own word. Recall is in too:
+`query` and `brief` answer from the store (CLI and MCP), the rules
+ride in the MCP server's `instructions`, and `summary` reports what
+changed and what has been waiting. Later phases add
+`backup` / `restore`.
 
 ## Principles
 
@@ -106,6 +109,9 @@ memorai pending
 memorai show <id>
 memorai approve <id>
 memorai reject <id>
+memorai query <text> [--repo <path>]
+memorai brief [--repo <path>]
+memorai summary [--days N]
 memorai session-start
 memorai mcp
 memorai guard <repo>
@@ -132,6 +138,25 @@ memorai history survey
   `fact-<n>`, `note-<n>`, `decision-<n>`, `lesson-<n>` or
   `rule-<n>` — and an id with the wrong prefix is refused. `approve`
   and `reject` are human-only at the CLI.
+- `query` answers a question from the stored memory: an exact key
+  match over facts and records first, then the full-text records
+  search and the fact keys and values (case-insensitive), at most 10
+  answers. `--repo <path>` scopes the answer to that repo plus global
+  (without it: the repo of the current directory when you are inside
+  one, otherwise global). Decisions and lessons also print their
+  chain of earlier versions, each with the reason the row that
+  replaced it recorded — a decision without a reason prints
+  `reason: not recorded`, never an invented one.
+- `brief` prints the standing memory of the scope: the current rules,
+  then the current decisions (newest first, at most 20) and lessons
+  (at most 10), each as `- <key>: <text> [<evidence citation>]`, plus
+  the pending review count. It is bounded in bytes (8192 by default);
+  a brief that does not fit ends with `… more: run memorai query`.
+- `summary [--days N]` (default 7) reports the memory changes of the
+  window — one line per fact set and per record set or supersede,
+  from the audit table — and, under `Needs your eye:`, the open
+  review items older than `review_max_age_days`: a queue that has
+  been waiting gets your attention instead of piling up silently.
 - `history survey` reads the configured agent-history roots
   (read-only: no database, and turn text never reaches the output)
   and reports per root the sessions found, parsed, incomplete,
@@ -161,6 +186,46 @@ The queue is decided the way fact proposals are: by you at the CLI
 (`memorai approve|reject <id>`), or by a second party in the item's
 scope through `memorai_review_approve` / `memorai_review_reject` —
 never by the proposer (see the approval model).
+
+## Recall
+
+The memory must be found again. `memorai query <text>` and
+`memorai brief` (above, and the MCP tools `memorai_query` and
+`memorai_brief`) answer from the store in the session's scope:
+global, plus the repo of the working directory when the session runs
+inside one.
+
+- **Query** is three passes, de-duplicated, at most 10 answers: an
+  exact key match over current facts and records, the records'
+  full-text search, and a case-insensitive match over fact keys and
+  values. Every pass filters by scope before it limits, so an
+  out-of-scope row can never take a slot. Each answer is rendered as
+  the record's fields, its evidence (flagged `(agent's account)` when
+  the agent wrote it down), and — for a decision or lesson — its
+  chain of earlier versions: `before <valid_to>: <text> — changed
+  because: <why-changed of the row that replaced it>`. Supersede,
+  never delete, keeps "what was it before, and why did it change"
+  answerable.
+- **Brief** is the standing memory: the current in-scope rules first
+  (only current, scoped rules — never a superseded one), then the
+  current decisions (newest first, at most 20) and lessons (at most
+  10), each line carrying its first evidence summary in brackets as
+  the citation, then the pending review count. It is capped in bytes;
+  what the cap cut stays reachable through `memorai query`.
+- **Rules in the MCP instructions.** The MCP server's initialize
+  response carries a fixed preamble — call `memorai_brief` at the
+  start of a session and `memorai_query` before answering from
+  memory, record what the user tells you through the record tools —
+  plus the current in-scope rules with their citation, capped at
+  4096 bytes. A rule that does not fit is left out, never truncated;
+  `memorai_brief` carries the rest.
+- **Summary.** `memorai summary` (default: the last 7 days) reports
+  what changed in the window, one line per change from the audit
+  table, then the open review items older than
+  `review_max_age_days` under `Needs your eye:`.
+
+Every line these surfaces print goes through the secret redaction:
+a hand-edited store cannot leak through them.
 
 ## The approval model
 
@@ -210,6 +275,7 @@ mode serialises the writers. It is never pushed.
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `history` | The agent-history roots `history survey` reads: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
 | `reviewer_agent` | The MCP client name allowed to approve global review items; empty (default) means only you, through the CLI, approve them. |
+| `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
 move it away and run `init` again — there is no migration, the new
@@ -232,16 +298,21 @@ Every agent-facing and CLI surface hides matching text as
 
 ## MCP server
 
-The server speaks MCP on stdin/stdout and exposes twelve tools:
+The server speaks MCP on stdin/stdout and exposes fourteen tools:
 `memorai_session_start`, `memorai_fact_get`, `memorai_fact_search`,
 `memorai_fact_propose`, `memorai_find`, `memorai_pending`, the four
 record tools `memorai_note`, `memorai_decision`, `memorai_lesson`,
-`memorai_rule`, and the two review tools `memorai_review_approve`,
-`memorai_review_reject`. The server records the client's initialize
+`memorai_rule`, the two review tools `memorai_review_approve`,
+`memorai_review_reject`, and the two recall tools `memorai_query`
+and `memorai_brief`. The server records the client's initialize
 name as its agent identity (the review rules apply to it), and
 resolves the repo it runs in from its working directory once, at
-start-up: the record tools' `scope "repo"` and the repo-local
-approval rule compare against it.
+start-up: the record tools' `scope "repo"`, the repo-local approval
+rule and the recall scope (global plus that repo) all compare
+against it. Its initialize response also carries the recall
+instructions: the preamble plus the current in-scope rules with
+their citation, so the rules reach the agent's context from the
+first message.
 
 Claude Code:
 
@@ -267,9 +338,11 @@ Qwen Code — in `settings.json`:
 
 ## Session-start hook
 
-`memorai session-start` reports the open fact proposals and the drift
-count, in at most 40 lines. It never fails a session: any error is one
-line on stdout and the exit code stays 0, so register it as a
+`memorai session-start` reports the brief for the working
+directory's scopes (the current rules, decisions and lessons, the
+pending count), then the open review items and the drift count, in
+at most 40 lines. It never fails a session: any error is one line
+on stdout and the exit code stays 0, so register it as a
 session-start hook as plain stdout.
 
 ## Publishing guard

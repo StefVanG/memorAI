@@ -11,6 +11,7 @@ package cli
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
+	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
@@ -58,6 +60,10 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runRule(rest, stdout, stderr, now)
 	case "record":
 		return runRecord(rest, stdout, stderr)
+	case "query":
+		return runQuery(rest, stdout, stderr)
+	case "brief":
+		return runBrief(rest, stdout, stderr)
 	case "use":
 		return runUse(rest, stdout, stderr)
 	case "find":
@@ -72,7 +78,9 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runApprove(rest, stdout, stderr, now)
 	case "reject":
 		return runReject(rest, stdout, stderr, now)
-	case "edited", "rules", "sync", "summary":
+	case "summary":
+		return runSummary(rest, stdout, stderr, now)
+	case "edited", "rules", "sync":
 		return removedCommand(cmd, stderr)
 	case "session-start":
 		return runSessionStart(rest, stdout, now)
@@ -184,6 +192,8 @@ Usage:
   memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
   memorai rule <key> <text> [--repo <path>] [--evidence <text>]
   memorai record history <kind> <key> [--repo <path>]
+  memorai query <text> [--repo <path>]
+  memorai brief [--repo <path>]
   memorai use add <id> <repo-path> <file> <pattern>
   memorai find <literal>
   memorai check
@@ -191,6 +201,7 @@ Usage:
   memorai show <id>
   memorai approve <id>
   memorai reject <id>
+  memorai summary [--days N]
   memorai session-start
   memorai mcp
   memorai guard <repo>
@@ -651,6 +662,101 @@ func runRecordHistory(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// --- query / brief / summary ---
+
+// queryLimit is the default number of answers a query renders: an
+// answer is multi-line, so the list stays short and memorai brief
+// carries the standing picture.
+const queryLimit = 10
+
+// recallScopes is the read scopes for query, brief and
+// session-start: global plus the repo of --repo, or without it the
+// repo of the current directory if there is one — outside a repo,
+// global only, not an error (records are scoped by repo identity,
+// design §4). The --repo form reuses recordScope, the record
+// commands' --repo resolution.
+func recallScopes(repoPath string) ([]string, error) {
+	if repoPath != "" {
+		scope, err := recordScope(repoPath)
+		if err != nil {
+			return nil, err
+		}
+		return []string{"global", scope}, nil
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if id, err := repos.RootID(wd); err == nil {
+			return []string{"global", "repo:" + id}, nil
+		}
+	}
+	return []string{"global"}, nil
+}
+
+// runQuery answers a query against the store for the recall scopes:
+// exact keys first, then full-text search over the records, then
+// fact keys and values — one rendered answer per hit, redacted.
+// Outside every repo, without --repo, the scopes are global only.
+func runQuery(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("query", stderr)
+	var repo string
+	fs.StringVar(&repo, "repo", "", "the repo path the query is about (default: the repo of the current directory, if any)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) == 0 {
+		return usageErr(stderr, "usage: memorai query <text> [--repo <path>]")
+	}
+	text := strings.Join(pos, " ")
+	scopes, err := recallScopes(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	answers, err := recall.Query(d, text, scopes, queryLimit)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for i, a := range answers {
+		if i > 0 {
+			fmt.Fprintln(stdout)
+		}
+		fmt.Fprint(stdout, recall.Render(a))
+	}
+	return 0
+}
+
+// runBrief prints the standing memory for the recall scopes: the
+// rules, the current decisions and lessons, and the pending count —
+// bounded to recall.DefaultBriefBytes so a large store cannot flood
+// a terminal or an agent's context.
+func runBrief(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("brief", stderr)
+	var repo string
+	fs.StringVar(&repo, "repo", "", "the repo path the brief is about (default: the repo of the current directory, if any)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai brief [--repo <path>]")
+	}
+	scopes, err := recallScopes(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if b != "" {
+		fmt.Fprint(stdout, b)
+	}
+	return 0
+}
+
 // --- use ---
 
 // runUse registers where a fact's value is written. The repo path is
@@ -888,6 +994,113 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 	fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
 	return 0
+}
+
+// runSummary reports the memory that changed in the window — the
+// records and facts created or superseded, one line each from the
+// audit table, newest first — and, under "Needs your eye:", every
+// open review item older than review_max_age_days: the queue must
+// not pile up silently (design §6). Quiet when there is nothing to
+// report, like check when everything is in sync.
+func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("summary", stderr)
+	days := fs.Int("days", 7, "the window in days (default 7)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai summary [--days N]")
+	}
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	since := now.AddDate(0, 0, -*days).UTC()
+	rows, err := d.SQL().Query(
+		`SELECT at, op, tbl, after FROM audit ` +
+			`WHERE tbl IN ('facts','records') AND op IN ('set','supersede') ORDER BY id DESC`)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for rows.Next() {
+		var at, op, tbl, after string
+		if err := rows.Scan(&at, &op, &tbl, &after); err != nil {
+			rows.Close()
+			return fail(err, stderr)
+		}
+		when, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			continue
+		}
+		if when.Before(since) {
+			break // newest first: past the window
+		}
+		fmt.Fprintln(stdout, summaryLine(at, op, tbl, after))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fail(err, stderr)
+	}
+	// Open review items older than the configured age. A count of 0
+	// disables the aging: the user keeps the queue as a pure log.
+	if cfg.ReviewMaxAgeDays > 0 {
+		items, err := review.Open(d)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		var old []review.Item
+		for i := range items {
+			created, err := time.Parse(time.RFC3339, items[i].CreatedAt)
+			if err != nil {
+				continue
+			}
+			if now.Sub(created) > time.Duration(cfg.ReviewMaxAgeDays)*24*time.Hour {
+				old = append(old, items[i])
+			}
+		}
+		if len(old) > 0 {
+			fmt.Fprintln(stdout, "Needs your eye:")
+			for i := range old {
+				fmt.Fprintln(stdout, review.Line(old[i]))
+			}
+		}
+	}
+	return 0
+}
+
+// summaryLine renders one audit event as the summary's one-line form
+// "<at> <op> <kind> <key>: <text>", the key and text parsed from the
+// event's After field and redacted: the summary copies the store,
+// and the store can be edited by hand (design §8).
+func summaryLine(at, op, tbl, after string) string {
+	var key, text string
+	if tbl == "records" {
+		var r struct {
+			Kind string `json:"kind"`
+			Key  string `json:"key"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(after), &r) == nil {
+			key, text = r.Kind+" "+r.Key, r.Text
+		}
+	} else {
+		var f struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		if json.Unmarshal([]byte(after), &f) == nil {
+			key, text = "fact "+f.Key, f.Value
+		}
+	}
+	line := at + " " + op + " " + secrets.Redact(key)
+	if text != "" {
+		line += ": " + secrets.Redact(text)
+	}
+	return line
 }
 
 // RunMCP runs the MCP server on stdin/stdout for the data home home.

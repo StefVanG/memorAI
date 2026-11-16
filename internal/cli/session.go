@@ -1,17 +1,22 @@
-// session.go implements the session-start hook: it reports the open
-// review items and the drift — at most maxSessionStartLines lines on
-// stdout. It never fails the session: any error is one line on stdout
-// and the exit code stays 0, so a broken hook can never break an
-// agent's session.
+// session.go implements the session-start hook: it reports the
+// brief for the working directory's scopes, then the open review
+// items and the drift — at most maxSessionStartLines lines on
+// stdout. It never fails the session: any error is one line on
+// stdout and the exit code stays 0, so a broken hook can never break
+// an agent's session.
 package cli
 
 import (
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/recall"
+	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
@@ -38,11 +43,12 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 }
 
 // SessionStart is the session hook report for the data home home: it
-// prints the open fact proposals and the drift count, at most
-// maxSessionStartLines lines. It is exported so the MCP server's
-// session-start tool reports exactly the same text (this package
-// cannot be imported from mcpserver, so the function is the shared
-// surface).
+// prints the brief for the working directory's scopes (the rules,
+// the current decisions and lessons, the pending count), then the
+// open review items and the drift, at most maxSessionStartLines
+// lines. It is exported so the MCP server's session-start tool
+// reports exactly the same text (this package cannot be imported
+// from mcpserver, so the function is the shared surface).
 func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error {
 	// An uninitialized (or unreadable) home is an error line, not a
 	// failing session.
@@ -50,6 +56,21 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		return err
 	}
 	var lines []string
+	// The standing memory comes first: the rules and the current
+	// decisions and lessons for the repo of the working directory
+	// (plus global), so a session starts from what is always true
+	// here, not only from the queue. Outside every repo — or when
+	// the working directory cannot be resolved — the brief is
+	// global-only, not an error.
+	if wd, err := os.Getwd(); err == nil {
+		scopes := []string{"global"}
+		if id, err := repos.RootID(wd); err == nil {
+			scopes = append(scopes, "repo:"+id)
+		}
+		if b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes); err == nil && b != "" {
+			lines = append(lines, strings.Split(strings.TrimRight(b, "\n"), "\n")...)
+		}
+	}
 	items, err := review.Open(d)
 	if err != nil {
 		return err

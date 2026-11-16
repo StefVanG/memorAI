@@ -21,6 +21,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/mcpserver"
+	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
@@ -254,9 +255,10 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 }
 
 // TestListsEveryTool: the server exposes the six phase-0 tools plus
-// the four record tools and the two scoped review tools — and no
-// bare approve, reject or edited tool: a decision tool must carry
-// the "memorai_review_" prefix that scopes it (design §6).
+// the four record tools, the two scoped review tools and the two
+// recall tools (query, brief) — and no bare approve, reject or
+// edited tool: a decision tool must carry the "memorai_review_"
+// prefix that scopes it (design §6).
 func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -287,6 +289,8 @@ func TestListsEveryTool(t *testing.T) {
 		"memorai_rule",
 		"memorai_review_approve",
 		"memorai_review_reject",
+		"memorai_query",
+		"memorai_brief",
 	}
 	if len(res.Tools) != len(want) {
 		t.Fatalf("ListTools returned %d tools, want %d: %v", len(res.Tools), len(want), names)
@@ -815,6 +819,8 @@ func TestToolResultsHaveSingleContent(t *testing.T) {
 		{"memorai_fact_propose", map[string]any{"id": "app.port", "value": "9191", "kind": "service", "origin": "inferred", "evidence": "guessed again"}},
 		{"memorai_find", map[string]any{"literal": "port"}},
 		{"memorai_pending", nil},
+		{"memorai_query", map[string]any{"text": "port"}},
+		{"memorai_brief", nil},
 	} {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: call.name, Arguments: call.args})
 		if err != nil {
@@ -1086,5 +1092,115 @@ func TestFactProposalRecordsClientName(t *testing.T) {
 	}
 	if !strings.Contains(text, "the proposer of a change cannot approve it") {
 		t.Fatalf("refusal %q does not name the self-approval", text)
+	}
+}
+
+// TestInitializeCarriesRules (Review Focus 4): the server's
+// initialize response carries the preamble plus the current in-scope
+// rules with their citation — the rules an agent must follow are in
+// the agent's context from the first message, without a tool call. A
+// rule from another repo is in the store but out of scope for this
+// server's working directory: it must not appear.
+func TestInitializeCarriesRules(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	now := time.Now()
+	id := rootID(t, repoPath)
+	if _, _, err := records.Add(d, "cli", records.Record{
+		Kind: "rule", Key: "deploy.order", Scope: "repo:" + id,
+		Text:        "deploy the API before the site",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "the user fixed it at the start of the project"}},
+	}, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	// A rule of another repo: stored, but out of scope here.
+	if _, _, err := records.Add(d, "cli", records.Record{
+		Kind: "rule", Key: "style.tabs", Scope: "repo:" + strings.Repeat("b", 40),
+		Text:        "always use tabs",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated in the other repo"}},
+	}, now); err != nil {
+		t.Fatalf("records.Add (other repo): %v", err)
+	}
+
+	cs, _ := connectAs(t, home, repoPath, "test", d)
+	instr := cs.InitializeResult().Instructions
+	if !strings.Contains(instr, recall.Preamble) {
+		t.Errorf("instructions %q do not carry the preamble", instr)
+	}
+	if !strings.Contains(instr, "deploy.order: deploy the API before the site") {
+		t.Errorf("instructions %q do not carry the in-scope rule", instr)
+	}
+	if !strings.Contains(instr, "[the user fixed it at the start of the project]") {
+		t.Errorf("instructions %q do not carry the rule's citation", instr)
+	}
+	if strings.Contains(instr, "always use tabs") {
+		t.Errorf("instructions %q carry a rule from another repo", instr)
+	}
+}
+
+// TestQueryAndBriefTools: the query tool answers from the scoped
+// store — records and facts, rendered, nothing out of scope — and the
+// brief tool reports the current scoped decisions (with their
+// citation) and the pending count.
+func TestQueryAndBriefTools(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	now := time.Now()
+	id := rootID(t, repoPath)
+	if _, _, err := records.Add(d, "cli", records.Record{
+		Kind: "decision", Key: "db.driver", Scope: "repo:" + id,
+		Text:        "modernc",
+		Question:    "which sqlite driver?",
+		Reason:      "pure Go and no cgo",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "decided in the design review"}},
+	}, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	// A decision of another repo: stored, but out of scope here.
+	if _, _, err := records.Add(d, "cli", records.Record{
+		Kind: "decision", Key: "cache.ttl", Scope: "repo:" + strings.Repeat("b", 40),
+		Text:        "10 minutes",
+		Question:    "how long to cache?",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated elsewhere"}},
+	}, now); err != nil {
+		t.Fatalf("records.Add (other repo): %v", err)
+	}
+
+	cs, ctx := connectAs(t, home, repoPath, "test", d)
+	text, isErr := callTool(t, ctx, cs, "memorai_query", map[string]any{"text": "cgo"})
+	if isErr {
+		t.Fatalf("query failed: %s", text)
+	}
+	if !strings.Contains(text, "decision db.driver [repo:"+id+"]") {
+		t.Fatalf("query %q did not find the in-scope decision", text)
+	}
+	if !strings.Contains(text, "reason: pure Go and no cgo") {
+		t.Fatalf("query %q did not render the reason", text)
+	}
+	if strings.Contains(text, "cache.ttl") {
+		t.Fatalf("query %q found a record from another repo", text)
+	}
+	// The fact pass: newEnv's app.port is a global fact, found by
+	// its exact key.
+	text, isErr = callTool(t, ctx, cs, "memorai_query", map[string]any{"text": "app.port"})
+	if isErr {
+		t.Fatalf("query (fact key) failed: %s", text)
+	}
+	if !strings.Contains(text, "fact app.port [global]") {
+		t.Fatalf("query %q did not find the global fact by key", text)
+	}
+
+	brief, isErr := callTool(t, ctx, cs, "memorai_brief", nil)
+	if isErr {
+		t.Fatalf("brief failed: %s", brief)
+	}
+	if !strings.Contains(brief, "Decisions") ||
+		!strings.Contains(brief, "- db.driver: modernc [decided in the design review]") {
+		t.Fatalf("brief %q did not carry the decision line", brief)
+	}
+	if strings.Contains(brief, "cache.ttl") {
+		t.Fatalf("brief %q carried a record from another repo", brief)
 	}
 }

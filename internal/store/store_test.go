@@ -319,3 +319,32 @@ func TestLoadConfigReviewerAgentDefault(t *testing.T) {
 		t.Errorf("ReviewerAgent = %q, want \"reviewer\"", cfg.ReviewerAgent)
 	}
 }
+
+// TestLoadConfigReviewMaxAgeDaysDefault: review_max_age_days is 7 by
+// default (an open review item older than that moves to the
+// summary's "Needs your eye" list, design §6), and a config that
+// carries it is read back unchanged.
+func TestLoadConfigReviewMaxAgeDaysDefault(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ReviewMaxAgeDays != 7 {
+		t.Errorf("ReviewMaxAgeDays = %d, want 7 by default", cfg.ReviewMaxAgeDays)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"review_max_age_days\": 14\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (review_max_age_days): %v", err)
+	}
+	if cfg.ReviewMaxAgeDays != 14 {
+		t.Errorf("ReviewMaxAgeDays = %d, want 14", cfg.ReviewMaxAgeDays)
+	}
+}

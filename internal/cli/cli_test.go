@@ -537,9 +537,11 @@ func TestSessionStartNeverFails(t *testing.T) {
 	}
 }
 
-// TestSessionStartReportsAndCaps: the open fact proposals are
-// reported with a count, and a queue of 45 proposals caps the report
-// at 40 lines ending with the "… more" line.
+// TestSessionStartReportsAndCaps: the session-start report leads
+// with the brief for the current directory (here: its pending
+// count), then the open fact proposals, and a queue of 45
+// proposals caps the report at 40 lines ending with the "… more"
+// line.
 func TestSessionStartReportsAndCaps(t *testing.T) {
 	home, _, now := mainEnv(t)
 	var out, errOut bytes.Buffer
@@ -567,13 +569,17 @@ func TestSessionStartReportsAndCaps(t *testing.T) {
 	if len(lines) != 40 {
 		t.Fatalf("session-start printed %d lines, want 40:\n%s", len(lines), out.String())
 	}
-	// 46 report lines (the pending header plus 45 proposals) collapse
-	// to 39 content lines and the cap line: 46-39 = 7 more.
-	if want := "… 7 more: run memorai pending"; lines[39] != want {
-		t.Fatalf("line 40 = %q, want %q", lines[39], want)
+	// The brief's pending line leads, then the old report: the
+	// pending header plus 45 proposals — 47 report lines collapse
+	// to 39 content lines and the cap line: 47-39 = 8 more.
+	if lines[0] != "Pending review: 45" {
+		t.Fatalf("first line = %q, want the brief's pending line", lines[0])
 	}
-	if !strings.Contains(lines[0], "pending: 45") {
-		t.Fatalf("first line %q does not carry the pending count", lines[0])
+	if lines[1] != "pending: 45" {
+		t.Fatalf("second line = %q, want the pending header", lines[1])
+	}
+	if want := "… 8 more: run memorai pending"; lines[39] != want {
+		t.Fatalf("line 40 = %q, want %q", lines[39], want)
 	}
 }
 
@@ -1092,5 +1098,151 @@ func TestApproveRecordItemFromCLI(t *testing.T) {
 	}
 	if want := fmt.Sprintf("memorai: %s is a note item", wrong); !strings.Contains(errOut.String(), want) {
 		t.Fatalf("stderr %q does not name the item's target", errOut.String())
+	}
+}
+
+// TestQueryAndBriefCLI: query and brief read global plus the repo of
+// --repo — without it, the repo of the current directory if any,
+// else global only — so a record stored for one repo stays out of a
+// query for another, and the brief carries the rules, decisions and
+// lessons with their citation.
+func TestQueryAndBriefCLI(t *testing.T) {
+	_, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	// A rule and a decision for the tracked repo, a global note, and
+	// a note for a different repo: the last one is out of scope for
+	// every read below.
+	if rc := cli.Run([]string{"rule", "deploy.order", "deploy the API first", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("rule exited %d: %s", rc, errOut.String())
+	}
+	if rc := cli.Run([]string{"decision", "db.driver", "--question", "which driver?",
+		"--choice", "modernc", "--reason", "pure Go", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("decision exited %d: %s", rc, errOut.String())
+	}
+	if rc := cli.Run([]string{"note", "handbook", "the shared handbook"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("note exited %d: %s", rc, errOut.String())
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	newRepo(t, other, map[string]string{"a.txt": "a\n"})
+	if rc := cli.Run([]string{"note", "foreign", "only in the other repo", "--repo", other}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("note (foreign) exited %d: %s", rc, errOut.String())
+	}
+
+	// Query with --repo: the repo's decision comes back (the word
+	// appears only in its choice), the foreign note does not.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"query", "modernc", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("query exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "decision db.driver [repo:") {
+		t.Fatalf("query did not return the repo's decision:\n%s", s)
+	}
+	if strings.Contains(s, "foreign") {
+		t.Fatalf("query returned the other repo's note:\n%s", s)
+	}
+	// The exact key finds the global note; the repo's decision stays
+	// out — without --repo the scopes are global plus the repo of
+	// the current directory, not repoPath.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"query", "handbook"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("query (key) exited %d: %s", rc, errOut.String())
+	}
+	s = out.String()
+	if !strings.Contains(s, "note handbook [global]") {
+		t.Fatalf("query by exact key did not return the global note:\n%s", s)
+	}
+	if strings.Contains(s, "db.driver") {
+		t.Fatalf("query without --repo found another repo's record:\n%s", s)
+	}
+
+	// The brief with --repo carries the rules and the decision, each
+	// with its first evidence summary as the citation.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"brief", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("brief exited %d: %s", rc, errOut.String())
+	}
+	s = out.String()
+	for _, want := range []string{
+		"Rules",
+		"deploy.order: deploy the API first [stated by the user at the CLI]",
+		"Decisions",
+		"db.driver: modernc [stated by the user at the CLI]",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("brief lacks %q:\n%s", want, s)
+		}
+	}
+	// Usage errors.
+	for _, args := range [][]string{{"query"}, {"brief", "x"}} {
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run(args, &out, &errOut, now); rc != 2 {
+			t.Errorf("Run(%q) exited %d, want 2 (usage)", args, rc)
+		}
+	}
+}
+
+// TestSummaryNeedsYourEye: the summary lists the records and facts
+// created or superseded in the window, one line each (from the audit
+// table), and under "Needs your eye:" the open review items older
+// than review_max_age_days — a queue that rots silently is a design
+// §6 violation.
+func TestSummaryNeedsYourEye(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	// A stored record and a fact: both land in the audit's window.
+	if rc := cli.Run([]string{"note", "launch.plan", "launch on friday"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("note exited %d: %s", rc, errOut.String())
+	}
+	if rc := cli.Run([]string{"fact", "set", "app.port", "8080",
+		"--kind", "service", "--origin", "stated", "--evidence", "the port is 8080"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
+	}
+
+	// An open review item from 30 days ago (the default age is 7)
+	// and one from now: only the old one needs the eye.
+	d := openDB(t, home)
+	oldNow := now.Add(-30 * 24 * time.Hour)
+	if _, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "old.key", Kind: "service", Value: "1", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed long ago"}},
+	}, oldNow); err != nil {
+		t.Fatalf("review.Propose (old): %v", err)
+	}
+	if _, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "new.key", Kind: "service", Value: "2", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed today"}},
+	}, now); err != nil {
+		t.Fatalf("review.Propose (new): %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"summary"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("summary exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	// The window's changes, one line each.
+	if !strings.Contains(s, "set note launch.plan: launch on friday") {
+		t.Fatalf("summary lacks the stored note:\n%s", s)
+	}
+	if !strings.Contains(s, "set fact app.port: 8080") {
+		t.Fatalf("summary lacks the set fact:\n%s", s)
+	}
+	// The old item is listed under "Needs your eye:", the new one is
+	// not.
+	if !strings.Contains(s, "Needs your eye:") {
+		t.Fatalf("summary lacks the Needs your eye section:\n%s", s)
+	}
+	eye := s[strings.Index(s, "Needs your eye:"):]
+	if !strings.Contains(eye, "old.key") {
+		t.Fatalf("the old item is not listed under Needs your eye:\n%s", s)
+	}
+	if strings.Contains(eye, "new.key") {
+		t.Fatalf("the young item is listed under Needs your eye:\n%s", s)
 	}
 }
