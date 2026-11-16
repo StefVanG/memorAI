@@ -600,3 +600,146 @@ func TestApproveRecordRefusedAfterSameTextChange(t *testing.T) {
 		t.Fatalf("record = %q %q, want the unchanged modernc / the team standard changed", cur.Text, cur.Reason)
 	}
 }
+
+// TestDetailShowsTheWholeProposal: the reviewer must see everything
+// they approve (design §6). The one-line form reduces the proposal to
+// its key and text; Detail carries every field of the proposed
+// record, its evidence, and the current version the approval would
+// replace — so a proposal that changes the question or the reason
+// shows those changes, not only the choice.
+func TestDetailShowsTheWholeProposal(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	base := proposedRecord("db.driver", "modernc", "the pure Go driver", "")
+	base.SourceClass = "S1"
+	base.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}}
+	if _, _, err := records.Add(d, "cli", base, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	prop := proposedRecord("db.driver", "libsql", "the vendor maintains it", "revisit the driver")
+	prop.Question = "which sqlite driver, round two?"
+	it, err := ProposeRecord(d, "mcp", prop, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	text, err := Detail(d, it)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	for _, want := range []string{
+		"decision-" + strconv.FormatInt(it.ID, 10), // the Line header
+		"which sqlite driver, round two?",          // the proposed question
+		"libsql",                                   // the proposed choice
+		"the vendor maintains it",                  // the proposed reason
+		"revisit the driver",                       // the proposed why_changed
+		"modernc",                                  // the current version's choice
+		"guessed in session",                       // the proposal's evidence
+		"stated",                                   // the current version's evidence
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("Detail does not contain %q:\n%s", want, text)
+		}
+	}
+}
+
+// TestDecideGatesMetadataSecrets: the metadata a decision stores —
+// the proposer at propose time, the decider and the checked note at
+// approve time, the decider and the reason at reject time — goes
+// through the secret gate like every stored string: refused before
+// the write, the error names the field, never the value, and the
+// item stays open.
+func TestDecideGatesMetadataSecrets(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	secret := "token: " + strings.Repeat("a", 12)
+
+	// A secret proposer is refused at propose time, for facts and
+	// records alike; nothing is stored.
+	if _, err := Propose(d, secret, proposedFact("app.port", "9090", "guess"), now); err == nil {
+		t.Fatal("Propose with a secret proposer succeeded, want a refusal")
+	} else if !strings.Contains(err.Error(), "proposer") || !strings.Contains(err.Error(), "secret pattern") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("proposer refusal = %q, want the field named without the value", err)
+	}
+	if _, err := ProposeRecord(d, secret, proposedRecord("db.driver", "modernc", "pure Go", ""), now); err == nil {
+		t.Fatal("ProposeRecord with a secret proposer succeeded, want a refusal")
+	} else if !strings.Contains(err.Error(), "proposer") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("proposer refusal = %q, want the field named without the value", err)
+	}
+
+	// A secret checked note is refused at approve time.
+	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guess"), now)
+	err := Approve(d, "user", secret, it.ID, now)
+	if err == nil {
+		t.Fatal("Approve with a secret checked note succeeded, want a refusal")
+	} else if !strings.Contains(err.Error(), "checked") || !strings.Contains(err.Error(), "secret pattern") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("checked refusal = %q, want the field named without the value", err)
+	}
+
+	// A secret decider is refused too.
+	err = Approve(d, secret, "checked the notes", it.ID, now)
+	if err == nil {
+		t.Fatal("Approve with a secret decider succeeded, want a refusal")
+	} else if !strings.Contains(err.Error(), "decided_by") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("decided_by refusal = %q, want the field named without the value", err)
+	}
+
+	// A secret rejection reason is refused at reject time.
+	err = Reject(d, "user", secret, it.ID, now)
+	if err == nil {
+		t.Fatal("Reject with a secret reason succeeded, want a refusal")
+	} else if !strings.Contains(err.Error(), "reason") || !strings.Contains(err.Error(), "secret pattern") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("reason refusal = %q, want the field named without the value", err)
+	}
+
+	// Every refusal changes nothing: the item is still open and the
+	// fact was never set.
+	got, gerr := Get(d, it.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open (a refused decision changes nothing)", got.State)
+	}
+	if _, gerr := facts.Get(d, "app.port"); !facts.IsNoFact(gerr) {
+		t.Fatalf("the fact was set by a refused approval (err %v)", gerr)
+	}
+	if open, oerr := Open(d); oerr != nil || len(open) != 1 {
+		t.Fatalf("Open = %d items (%v), want the one still open", len(open), oerr)
+	}
+}
+
+// TestDetailFactItem: a fact proposal's Detail carries the proposed
+// value, kind and evidence, plus the current value it would replace —
+// or "replaces: nothing (new)" when there is none.
+func TestDetailFactItem(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	if _, err := facts.Set(d, "cli", statedFact("app.port", "8080"), now); err != nil {
+		t.Fatalf("facts.Set: %v", err)
+	}
+	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	text, err := Detail(d, it)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	for _, want := range []string{
+		"fact-" + strconv.FormatInt(it.ID, 10), // the Line header
+		"service",                              // the proposed kind
+		"9090",                                 // the proposed value
+		"8080",                                 // the current value
+		"guessed in session",                   // the proposed evidence
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("Detail does not contain %q:\n%s", want, text)
+		}
+	}
+	// A new fact has nothing to replace.
+	fresh := mustPropose(t, d, "mcp", proposedFact("other.port", "1", "guessed"), now)
+	text2, err := Detail(d, fresh)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	if !strings.Contains(text2, "replaces: nothing (new)") {
+		t.Errorf("Detail for a new fact lacks the replaces: nothing (new) line:\n%s", text2)
+	}
+}

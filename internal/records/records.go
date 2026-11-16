@@ -106,13 +106,16 @@ func scanRecord(s rowScanner) (Record, error) {
 // proposed record before it becomes a review item.
 func Validate(r Record) error {
 	if !kinds[r.Kind] {
-		return fmt.Errorf("memorai: invalid record kind %q", r.Kind)
+		// The value failed the syntax check, so it may carry a
+		// secret pattern: the error names the field, never the
+		// value.
+		return fmt.Errorf("memorai: invalid record kind %q", secrets.Redact(r.Kind))
 	}
 	if !idRe.MatchString(r.Key) {
-		return fmt.Errorf("memorai: invalid record key %q", r.Key)
+		return fmt.Errorf("memorai: invalid record key %q", secrets.Redact(r.Key))
 	}
 	if r.Scope != "" && r.Scope != "global" && !repoScopeRe.MatchString(r.Scope) {
-		return fmt.Errorf("memorai: invalid scope %q for record %s", r.Scope, r.Key)
+		return fmt.Errorf("memorai: invalid scope %q for record %s", secrets.Redact(r.Scope), secrets.Redact(r.Key))
 	}
 	if r.Text == "" {
 		return fmt.Errorf("memorai: %s %s needs text", r.Kind, r.Key)
@@ -124,7 +127,7 @@ func Validate(r Record) error {
 		return fmt.Errorf("memorai: lesson %s needs an outcome", r.Key)
 	}
 	if r.SourceClass != "S1" && r.SourceClass != "S2" && r.SourceClass != "S3" {
-		return fmt.Errorf("memorai: invalid source class %q for record %s", r.SourceClass, r.Key)
+		return fmt.Errorf("memorai: invalid source class %q for record %s", secrets.Redact(r.SourceClass), secrets.Redact(r.Key))
 	}
 	// Every string field that will be stored is checked, in a fixed
 	// order, so the reported field is deterministic.
@@ -172,13 +175,13 @@ func CurrentRow(q facts.Querier, kind, key, scope string) (Record, error) {
 // Search coordinate must satisfy.
 func validateCoords(kind, key, scope string) error {
 	if !kinds[kind] {
-		return fmt.Errorf("memorai: invalid record kind %q", kind)
+		return fmt.Errorf("memorai: invalid record kind %q", secrets.Redact(kind))
 	}
 	if !idRe.MatchString(key) {
-		return fmt.Errorf("memorai: invalid record key %q", key)
+		return fmt.Errorf("memorai: invalid record key %q", secrets.Redact(key))
 	}
 	if scope != "" && scope != "global" && !repoScopeRe.MatchString(scope) {
-		return fmt.Errorf("memorai: invalid scope %q for record %s", scope, key)
+		return fmt.Errorf("memorai: invalid scope %q for record %s", secrets.Redact(scope), secrets.Redact(key))
 	}
 	return nil
 }
@@ -394,7 +397,7 @@ func Add(d *db.DB, actor string, r Record, now time.Time) (old Record, changed b
 // evidence.
 func Current(d *db.DB, kind string, scopes []string) ([]Record, error) {
 	if kind != "" && !kinds[kind] {
-		return nil, fmt.Errorf("memorai: invalid record kind %q", kind)
+		return nil, fmt.Errorf("memorai: invalid record kind %q", secrets.Redact(kind))
 	}
 	if len(scopes) == 0 {
 		return nil, nil

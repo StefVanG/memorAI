@@ -159,6 +159,10 @@ func Write(home, out, passphrase string) error {
 	return nil
 }
 
+// rename is the filesystem rename the restore's swap and rollback
+// use, as a variable the tests can replace to fail a step.
+var rename = os.Rename
+
 // Restore installs the encrypted backup in into the data home home.
 //
 // The checks run before the home is touched: the age file decrypts
@@ -252,8 +256,10 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 			if _, err := os.Stat(src); err != nil {
 				continue
 			}
-			if err := os.Rename(src, filepath.Join(replaced, name)); err != nil {
-				moveBack(replaced, home, moved)
+			if err := rename(src, filepath.Join(replaced, name)); err != nil {
+				if back := moveBack(replaced, home, moved); back != nil {
+					return rep, rollbackKeptError(replaced, home)
+				}
 				os.Remove(replaced)
 				return rep, fmt.Errorf("memorai: keep %s: %w", name, err)
 			}
@@ -262,10 +268,13 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return rep, fmt.Errorf("memorai: %s: %w", dbPath, err)
 	}
-	if err := os.Rename(filepath.Join(staging, "memorai.db"), dbPath); err != nil {
-		// The install failed: the old files go back where they were.
-		moveBack(replaced, home, moved)
+	if err := rename(filepath.Join(staging, "memorai.db"), dbPath); err != nil {
+		// The install failed: the old files go back where they were,
+		// and a rollback that fails is reported, never swallowed.
 		if replaced != "" {
+			if back := moveBack(replaced, home, moved); back != nil {
+				return rep, rollbackKeptError(replaced, home)
+			}
 			os.Remove(replaced)
 		}
 		return rep, fmt.Errorf("memorai: install %s: %w", dbPath, err)
@@ -434,17 +443,26 @@ func stage(dec io.Reader, staging string) error {
 		if hdr.Size < 0 || hdr.Size > max {
 			return errors.New("memorai: not a memorai backup")
 		}
-		// The entry is capped: a declared size above the cap was
-		// refused, and the reader returns exactly the declared size
-		// before the entry's EOF.
-		data, err := io.ReadAll(io.LimitReader(tr, max+1))
-		if err != nil || int64(len(data)) != hdr.Size {
+		// The entry streams to the staged file: a database entry
+		// may be up to 4 GiB and must not be buffered. The staged
+		// file is created 0600, freshly, and a copied size that
+		// does not match the declared one (a truncated or padded
+		// entry) is not a memorai backup; the partial file is
+		// removed.
+		dst := filepath.Join(staging, name)
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("memorai: stage %s: %w", name, err)
+		}
+		n, err := io.Copy(f, io.LimitReader(tr, max+1))
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil || n != hdr.Size {
+			os.Remove(dst)
 			return errors.New("memorai: not a memorai backup")
 		}
 		seen[name] = true
-		if err := os.WriteFile(filepath.Join(staging, name), data, 0o600); err != nil {
-			return fmt.Errorf("memorai: stage %s: %w", name, err)
-		}
 	}
 	if len(seen) != len(caps) {
 		return errors.New("memorai: not a memorai backup")
@@ -452,56 +470,44 @@ func stage(dec io.Reader, staging string) error {
 	return nil
 }
 
-// scannedColumns are the stored text columns the secret scan covers:
-// every column a record, fact, evidence, review item or audit event
-// can carry (design §8).
-var scannedColumns = [][2]string{
-	{"records", "key"}, {"records", "scope"}, {"records", "text"},
-	{"records", "question"}, {"records", "reason"}, {"records", "outcome"},
-	{"records", "conditions"}, {"records", "why_changed"}, {"records", "decided_by"},
-	{"facts", "key"}, {"facts", "value"}, {"facts", "kind"},
-	{"evidence", "repo_id"}, {"evidence", "rel_path"}, {"evidence", "adapter"},
-	{"evidence", "session_fp"}, {"evidence", "fingerprint"},
-	{"evidence", "summary"}, {"evidence", "quote"},
-	{"review_items", "kind"}, {"review_items", "fact_key"},
-	{"review_items", "proposal"}, {"review_items", "base_value"},
-	{"review_items", "proposer"}, {"review_items", "decided_by"},
-	{"review_items", "checked"},
-	{"audit", "before"}, {"audit", "after"},
-}
-
 // scanStagedDB opens the staged database and runs secrets.Contains
-// over every stored text column. A hit is a refusal: a backup is a
-// long-lived copy of a store that can be edited by hand, and a
-// secret in it must not be restored (design §8). The count of
-// matching values is kept in rep; the error names the count, never
-// a value.
+// over every stored value: every table the schema has (from
+// sqlite_master, excluding SQLite's own and the FTS index and its
+// shadow tables) and every column of every table, plus the staged
+// config.json bytes. A hit is a refusal: a backup is a long-lived
+// copy of a store that can be edited by hand, and a secret in it
+// must not be restored (design §8). The count of matching values is
+// kept in rep; the error names the count, never a value.
 func scanStagedDB(staging string, rep *Report) error {
 	d, err := db.Open(filepath.Join(staging, "memorai.db"))
 	if err != nil {
 		return errors.New("memorai: not a memorai backup (the database will not open)")
 	}
 	defer d.Close()
-	for _, tc := range scannedColumns {
-		rows, err := d.SQL().Query(`SELECT ` + tc[1] + ` FROM ` + tc[0])
+	q := d.SQL()
+	tables, err := tableNames(q)
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		cols, err := tableColumns(q, table)
 		if err != nil {
-			return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", tc[0], tc[1], err)
+			return err
 		}
-		for rows.Next() {
-			var v sql.NullString
-			if err := rows.Scan(&v); err != nil {
-				rows.Close()
-				return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", tc[0], tc[1], err)
-			}
-			if v.Valid && secrets.Contains(v.String) {
-				rep.SecretHits++
+		for _, col := range cols {
+			if err := scanColumn(q, table, col, rep); err != nil {
+				return err
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", tc[0], tc[1], err)
-		}
-		rows.Close()
+	}
+	// The staged config is store data too: a hand edit can carry a
+	// secret into a root, and a restore would install it.
+	cfg, err := os.ReadFile(filepath.Join(staging, "config.json"))
+	if err != nil {
+		return fmt.Errorf("memorai: not a memorai backup (read config.json: %v)", err)
+	}
+	if secrets.Contains(string(cfg)) {
+		rep.SecretHits++
 	}
 	// The scan opened the staged database in WAL mode; drop the
 	// sidecars so the rename installs the main file alone.
@@ -512,6 +518,101 @@ func scanStagedDB(staging string, rep *Report) error {
 		return fmt.Errorf("memorai: the backup contains %d values matching secret patterns; not restored", rep.SecretHits)
 	}
 	return nil
+}
+
+// tableNames lists the user tables: everything sqlite_master holds
+// as a table that is not SQLite's own (sqlite_%) and not the FTS
+// index or its shadow tables (records_fts%).
+func tableNames(q *sql.DB) ([]string, error) {
+	rows, err := q.Query(
+		`SELECT name FROM sqlite_master WHERE type='table' ` +
+			`AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'records_fts%' ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: not a memorai backup (list tables: %v)", err)
+	}
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("memorai: not a memorai backup (list tables: %v)", err)
+		}
+		out = append(out, name)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("memorai: not a memorai backup (list tables: %v)", err)
+	}
+	return out, nil
+}
+
+// tableColumns lists a table's column names via PRAGMA table_info.
+func tableColumns(q *sql.DB, table string) ([]string, error) {
+	rows, err := q.Query(`PRAGMA table_info(` + quoteIdent(table) + `)`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: not a memorai backup (columns of %s: %v)", table, err)
+	}
+	var out []string
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("memorai: not a memorai backup (columns of %s: %v)", table, err)
+		}
+		out = append(out, name)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("memorai: not a memorai backup (columns of %s: %v)", table, err)
+	}
+	return out, nil
+}
+
+// scanColumn checks every stored value of one column with
+// secrets.Contains; NULLs are skipped.
+func scanColumn(q *sql.DB, table, col string, rep *Report) error {
+	rows, err := q.Query(`SELECT ` + quoteIdent(col) + ` FROM ` + quoteIdent(table))
+	if err != nil {
+		return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", table, col, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v any
+		if err := rows.Scan(&v); err != nil {
+			return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", table, col, err)
+		}
+		if v != nil && secrets.Contains(asText(v)) {
+			rep.SecretHits++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", table, col, err)
+	}
+	return nil
+}
+
+// asText renders a stored value as text for the secret scan:
+// strings and blobs directly, anything else with its %v form.
+func asText(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	default:
+		return fmt.Sprintf("%v", t)
+	}
+}
+
+// quoteIdent double-quotes a SQL identifier and escapes the quotes
+// it contains.
+func quoteIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
 // openStore opens the home's database for the VACUUM INTO: a plain
@@ -577,11 +678,23 @@ func replacedDir(home string) string {
 }
 
 // moveBack undoes a partial move into replaced: every name moved is
-// moved back to the home.
-func moveBack(replaced, home string, moved []string) {
+// moved back to the home. An error here means the old store could
+// not be put back: it is kept in replaced, and the caller must
+// report it, never swallow it.
+func moveBack(replaced, home string, moved []string) error {
 	for _, name := range moved {
-		os.Rename(filepath.Join(replaced, name), filepath.Join(home, name))
+		if err := rename(filepath.Join(replaced, name), filepath.Join(home, name)); err != nil {
+			return fmt.Errorf("memorai: move back %s: %w", name, err)
+		}
 	}
+	return nil
+}
+
+// rollbackKeptError names both directories of a failed rollback: the
+// old store is kept in replaced, and the home must be repaired by
+// hand. The replaced directory is never deleted on this path.
+func rollbackKeptError(replaced, home string) error {
+	return fmt.Errorf("memorai: restore failed and the old store could not be put back; it is kept in %s: move its files back into %s by hand", replaced, home)
 }
 
 // configDiffs lists the keys that differ between the two config

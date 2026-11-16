@@ -117,7 +117,8 @@ func SourceClassFor(origin string) (string, bool) {
 
 func validateID(id string) error {
 	if !idRe.MatchString(id) {
-		return fmt.Errorf("memorai: invalid fact id %q", id)
+		// A malformed id is caller input: redact it in the error.
+		return fmt.Errorf("memorai: invalid fact id %q", secrets.Redact(id))
 	}
 	return nil
 }
@@ -325,7 +326,7 @@ func EvidenceSummarised(ev []Evidence) bool {
 func ValidateEvidence(ev []Evidence) error {
 	for i := range ev {
 		if !evidenceKinds[ev[i].Kind] {
-			return fmt.Errorf("memorai: invalid evidence kind %q", ev[i].Kind)
+			return fmt.Errorf("memorai: invalid evidence kind %q", secrets.Redact(ev[i].Kind))
 		}
 		// The evidence locator is stored too: a secret in any of
 		// these fields would reach the audit and agent-facing
@@ -374,7 +375,7 @@ func Validate(f Fact) error {
 		return err
 	}
 	if f.SourceClass != "S1" && f.SourceClass != "S2" && f.SourceClass != "S3" {
-		return fmt.Errorf("memorai: invalid source class %q for fact %s", f.SourceClass, f.Key)
+		return fmt.Errorf("memorai: invalid source class %q for fact %s", secrets.Redact(f.SourceClass), secrets.Redact(f.Key))
 	}
 	// Every string field that will be stored is checked, not only
 	// the value. The checks run in a fixed order so the reported

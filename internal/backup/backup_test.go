@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/url"
@@ -444,6 +445,112 @@ func TestRestoreRefusesSecretInBackup(t *testing.T) {
 		t.Fatalf("SecretHits = %d, want 1", rep.SecretHits)
 	}
 	same(t, "secret refusal", before, snapshot(t, homeB))
+}
+
+// TestRestoreRefusesSecretInReposTable: the staged secret scan covers
+// every table and column, not a fixed list — a hand-edited repos row
+// whose path matches a secret pattern is refused, and the home is
+// untouched.
+func TestRestoreRefusesSecretInReposTable(t *testing.T) {
+	tmp := t.TempDir()
+	home := newHome(t, filepath.Join(tmp, "a"))
+	populate(t, home, time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC))
+	// A hand edit past the write checks: a repos row whose path
+	// carries URL credentials.
+	secret := "https://" + "user" + ":" + "pass" + "@host.example/"
+	rawExec(t, home,
+		`INSERT INTO repos(id, name, path) VALUES (?, ?, ?)`,
+		strings.Repeat("b", 40), "ghost", secret+"code")
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(home, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	homeB := filepath.Join(tmp, "b")
+	if err := os.MkdirAll(homeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, homeB)
+	_, err := backup.Restore(out, homeB, testPass, false)
+	if err == nil {
+		t.Fatal("restore of a secret-bearing backup: want a refusal, got nil")
+	}
+	if !strings.Contains(err.Error(), "values matching secret patterns") {
+		t.Fatalf("refusal error = %v, want the secret-scan text", err)
+	}
+	same(t, "repos secret refusal", before, snapshot(t, homeB))
+}
+
+// TestRestoreRefusesSecretInConfig: the staged config.json is part of
+// the scan too — a config whose roots carry a secret pattern is
+// refused, and the home is untouched.
+func TestRestoreRefusesSecretInConfig(t *testing.T) {
+	tmp := t.TempDir()
+	home := newHome(t, filepath.Join(tmp, "a"))
+	populate(t, home, time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC))
+	// A hand edit of the config: a root with URL credentials.
+	secret := "https://" + "user" + ":" + "pass" + "@host.example/"
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{secret + "code"}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(home, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(home, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	homeB := filepath.Join(tmp, "b")
+	if err := os.MkdirAll(homeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, homeB)
+	_, err = backup.Restore(out, homeB, testPass, false)
+	if err == nil {
+		t.Fatal("restore of a secret-bearing backup: want a refusal, got nil")
+	}
+	if !strings.Contains(err.Error(), "values matching secret patterns") {
+		t.Fatalf("refusal error = %v, want the secret-scan text", err)
+	}
+	same(t, "config secret refusal", before, snapshot(t, homeB))
+}
+
+// TestRestoreRefusesDeclaredSizeLargerThanData: an entry whose
+// header declares more bytes than its data carries is not a memorai
+// backup. The fixture is hand-built: a tar.Writer would pad a short
+// body to the declared size and hide the mismatch. The refusal is a
+// regression guard for the size check; the memory side of the fix
+// (streaming the entry to disk instead of buffering it) is only
+// reachable at the 4 GiB cap.
+func TestRestoreRefusesDeclaredSizeLargerThanData(t *testing.T) {
+	tmp := t.TempDir()
+	home := newHome(t, filepath.Join(tmp, "a"))
+	populate(t, home, time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC))
+	configBytes, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, home)
+	var data []byte
+	data = append(data, rawTarEntry("format", int64(len(formatLine)), tar.TypeReg, []byte(formatLine))...)
+	data = append(data, rawTarEntry("config.json", int64(len(configBytes)), tar.TypeReg, configBytes)...)
+	// The database declares 4096 bytes; its data is 11.
+	data = append(data, rawTarEntry("memorai.db", 4096, tar.TypeReg, []byte("not sqlite!"))...)
+	data = append(data, make([]byte, 1024)...) // the end-of-archive marker
+	out := filepath.Join(tmp, "truncated.age")
+	ageBytes(t, out, testPass, data)
+	if _, err := backup.Restore(out, home, testPass, false); err == nil {
+		t.Fatal("restore of a truncated entry: want a refusal, got nil")
+	} else if !strings.Contains(err.Error(), "not a memorai backup") {
+		t.Fatalf("restore of a truncated entry: error = %v, want not a memorai backup", err)
+	}
+	same(t, "truncated entry", before, snapshot(t, home))
 }
 
 func TestForceRestoreOverWALStore(t *testing.T) {

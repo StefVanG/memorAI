@@ -488,6 +488,96 @@ func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
 	}
 }
 
+// TestShowPrintsTheDetail: `memorai show` prints the item's full
+// detail — every field of the proposal, its evidence, and the current
+// version the approval would replace — not just its one-line summary:
+// the reviewer must see everything they approve (design §6).
+func TestShowPrintsTheDetail(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+	base := records.Record{
+		Kind: "decision", Key: "cache.ttl", Scope: "global", Text: "300",
+		Question: "how long to cache", Reason: "the default",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}},
+	}
+	if _, _, err := records.Add(d, "cli", base, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	it, err := review.ProposeRecord(d, "mcp", records.Record{
+		Kind: "decision", Key: "cache.ttl", Scope: "global", Text: "600",
+		Question: "how long to cache, revisited", Reason: "origin latency",
+		WhyChanged: "re-measured", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("review.ProposeRecord: %v", err)
+	}
+	id := "decision-" + strconv.FormatInt(it.ID, 10)
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"show", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show %s exited %d: %s", id, rc, errOut.String())
+	}
+	s := out.String()
+	for _, want := range []string{
+		"how long to cache, revisited", // the proposed question
+		"origin latency",               // the proposed reason
+		"re-measured",                  // the proposed why_changed
+		"guessed in session",           // the proposal's evidence
+		"300",                          // the current version's choice
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("show output lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+// TestRestoreReportRedactsSecrets: a store edited by hand can carry a
+// secret in a report field (a repos path); every line the restore
+// report prints goes through the redaction — the secret never
+// reaches the output, and clean lines stay visible.
+func TestRestoreReportRedactsSecrets(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+	secret := "https://" + "user" + ":" + "pass" + "@host.example/"
+	// A tracked repo whose path carries the secret: a hand edit
+	// past the write checks.
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		_, err := tx.Exec(
+			`INSERT INTO repos(id, name, path) VALUES (?, ?, ?)`,
+			strings.Repeat("c", 40), "ghost", secret+"code")
+		if err != nil {
+			return nil, err
+		}
+		return []db.Event{{Actor: "test", Op: "hand-edit", Table: "repos", RecordID: "ghost"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("hand-edit repos: %v", err)
+	}
+
+	// restore --check re-runs the reconcile on the current store:
+	// the ghost repo is not under the roots, so it is listed missing.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"restore", "--check"}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("restore --check exited %d, want 1 (a repo is missing): %s%s", rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if strings.Contains(s, secret) {
+		t.Fatalf("the report carries the secret path:\n%s", s)
+	}
+	if !strings.Contains(s, "repo missing: [hidden]") {
+		t.Fatalf("the report does not redact the missing repo:\n%s", s)
+	}
+	if !strings.Contains(s, repoPath) {
+		t.Fatalf("the report redacts the clean repo line too:\n%s", s)
+	}
+}
+
 // TestSessionStartQuietWhenNothing: an initialized home with no
 // proposals and no drift prints nothing and exits 0.
 func TestSessionStartQuietWhenNothing(t *testing.T) {

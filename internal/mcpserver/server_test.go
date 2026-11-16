@@ -255,10 +255,10 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 }
 
 // TestListsEveryTool: the server exposes the six phase-0 tools plus
-// the four record tools, the two scoped review tools and the two
-// recall tools (query, brief) — and no bare approve, reject or
-// edited tool: a decision tool must carry the "memorai_review_"
-// prefix that scopes it (design §6).
+// the four record tools, the three scoped review tools (approve,
+// reject, show) and the two recall tools (query, brief) — and no bare
+// approve, reject or edited tool: a decision tool must carry the
+// "memorai_review_" prefix that scopes it (design §6).
 func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -289,6 +289,7 @@ func TestListsEveryTool(t *testing.T) {
 		"memorai_rule",
 		"memorai_review_approve",
 		"memorai_review_reject",
+		"memorai_review_show",
 		"memorai_query",
 		"memorai_brief",
 	}
@@ -988,6 +989,52 @@ func rootID(t *testing.T, path string) string {
 		t.Fatalf("repos.RootID: %v", err)
 	}
 	return id
+}
+
+// TestReviewShowReturnsTheDetail: memorai_review_show is read-only
+// and available to any client: it returns the item's full detail —
+// every field of the proposal, its evidence, and the current version
+// it would replace — so the decider sees everything they approve
+// (design §6).
+func TestReviewShowReturnsTheDetail(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+	now := time.Now()
+	base := records.Record{
+		Kind: "decision", Key: "db.driver", Scope: "global", Text: "modernc",
+		Question: "which sqlite driver", Reason: "pure Go",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}},
+	}
+	if _, _, err := records.Add(d, "cli", base, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	it, err := review.ProposeRecord(d, "mcp", records.Record{
+		Kind: "decision", Key: "db.driver", Scope: "global", Text: "libsql",
+		Question: "which sqlite driver, round two", Reason: "vendor maintained",
+		WhyChanged: "revisited", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("review.ProposeRecord: %v", err)
+	}
+	text, isErr := callTool(t, ctx, cs, "memorai_review_show", map[string]any{
+		"id": fmt.Sprintf("decision-%d", it.ID),
+	})
+	if isErr {
+		t.Fatalf("memorai_review_show errored: %s", text)
+	}
+	for _, want := range []string{
+		"which sqlite driver, round two", // the proposed question
+		"vendor maintained",              // the proposed reason
+		"revisited",                      // the proposed why_changed
+		"modernc",                        // the current version's choice
+		"guessed in session",             // the proposal's evidence
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("memorai_review_show output lacks %q:\n%s", want, text)
+		}
+	}
 }
 
 // TestGlobalItemNeedsReviewerAgent: a global item is decidable only

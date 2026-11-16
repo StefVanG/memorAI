@@ -341,6 +341,33 @@ func TestRecordSecretRefused(t *testing.T) {
 	}
 }
 
+// TestValidateErrorsDoNotEchoSecrets: a caller-supplied coordinate
+// that fails the syntax check may carry a secret pattern; the
+// validation error redacts the value — it names the field, never
+// the value.
+func TestValidateErrorsDoNotEchoSecrets(t *testing.T) {
+	// Built at runtime so the source line itself matches no rule.
+	secret := "AKIA" + strings.Repeat("B", 16)
+	cases := []Record{
+		{Kind: "note", Key: "bad." + secret, Scope: "global", Text: "x",
+			SourceClass: "S1", Evidence: evidence("stated")},
+		{Kind: "note", Key: "app.team", Scope: "repo:" + secret, Text: "x",
+			SourceClass: "S1", Evidence: evidence("stated")},
+	}
+	for i, r := range cases {
+		err := Validate(r)
+		if err == nil {
+			t.Fatalf("case %d: Validate passed, want a refusal", i)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("case %d: the error echoes the secret: %v", i, err)
+		}
+		if !strings.Contains(err.Error(), "[hidden]") {
+			t.Fatalf("case %d: the error does not redact the value: %v", i, err)
+		}
+	}
+}
+
 // TestValidateMissingSummaryNamesKind: a record without an evidence
 // summary is refused with the record's kind in the message, not the
 // facts text naming a fact (the facts text is kept for facts).

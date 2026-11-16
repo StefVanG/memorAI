@@ -133,6 +133,12 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 	if err := facts.Validate(f); err != nil {
 		return Item{}, err
 	}
+	// The proposer is stored on the item (and in the audit): it goes
+	// through the same secret gate as every stored string, before the
+	// transaction writes.
+	if secrets.Contains(proposer) {
+		return Item{}, errors.New("memorai: proposer matches a secret pattern; not stored")
+	}
 	nowStr := now.UTC().Format(time.RFC3339)
 	proposal, err := json.Marshal(f)
 	if err != nil {
@@ -193,6 +199,12 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (Item, error) {
 	if err := records.Validate(r); err != nil {
 		return Item{}, err
+	}
+	// The proposer is stored on the item (and in the audit): it goes
+	// through the same secret gate as every stored string, before the
+	// transaction writes.
+	if secrets.Contains(proposer) {
+		return Item{}, errors.New("memorai: proposer matches a secret pattern; not stored")
 	}
 	scope := r.Scope
 	if scope == "" {
@@ -258,11 +270,12 @@ var targets = map[string]bool{
 func ParseID(id string) (string, int64, error) {
 	i := strings.IndexByte(id, '-')
 	if i <= 0 || !targets[id[:i]] {
-		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", id)
+		// A malformed id is caller input: redact it in the error.
+		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", secrets.Redact(id))
 	}
 	n, err := strconv.ParseInt(id[i+1:], 10, 64)
 	if err != nil || n <= 0 {
-		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", id)
+		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", secrets.Redact(id))
 	}
 	return id[:i], n, nil
 }
@@ -348,6 +361,15 @@ func openItem(tx *sql.Tx, id int64) (Item, error) {
 // change's audit events and the item update event commit together,
 // with the same timestamp.
 func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error {
+	// The decision's metadata is stored on the item (and in the
+	// audit): both go through the secret gate before the
+	// transaction writes.
+	if secrets.Contains(decidedBy) {
+		return errors.New("memorai: decided_by matches a secret pattern; not stored")
+	}
+	if secrets.Contains(checked) {
+		return errors.New("memorai: checked matches a secret pattern; not stored")
+	}
 	nowStr := now.UTC().Format(time.RFC3339)
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		it, err := openItem(tx, id)
@@ -427,6 +449,15 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 // note. The item is kept forever (design §4): a rejection is a
 // decision, not a deletion.
 func Reject(d *db.DB, decidedBy, reason string, id int64, now time.Time) error {
+	// The decision's metadata is stored on the item (and in the
+	// audit): both go through the secret gate before the
+	// transaction writes.
+	if secrets.Contains(decidedBy) {
+		return errors.New("memorai: decided_by matches a secret pattern; not stored")
+	}
+	if secrets.Contains(reason) {
+		return errors.New("memorai: reason matches a secret pattern; not stored")
+	}
 	nowStr := now.UTC().Format(time.RFC3339)
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		it, err := openItem(tx, id)
@@ -473,4 +504,106 @@ func Line(it Item) string {
 	return fmt.Sprintf("%s-%d %s: %s (proposed by %s in %s, %s)",
 		it.Target, it.ID, it.FactKey, secrets.Redact(it.Record.Text),
 		secrets.Redact(it.Proposer), it.Scope, secrets.Redact(summary))
+}
+
+// Detail renders the review item in full: the Line header, every
+// field of the proposed change, every evidence entry, and the
+// current version the approval would replace (rendered the same
+// way) — or "replaces: nothing (new)" when there is none. The
+// reviewer must see everything they approve (design §6): Line
+// reduces the proposal to its key and text, and an agent could
+// otherwise change the question, the reason or the why_changed
+// behind the decider's back. Every field goes through
+// secrets.Redact: the store can be edited by hand, and this text
+// is shown to agents and in terminals.
+func Detail(d *db.DB, it Item) (string, error) {
+	var b strings.Builder
+	b.WriteString(Line(it))
+	b.WriteString("\n")
+	if it.Target == "fact" {
+		detailField(&b, "", "kind", it.Proposal.Kind)
+		detailField(&b, "", "value", it.Proposal.Value)
+		for i := range it.Proposal.Evidence {
+			evidenceDetail(&b, "", i+1, it.Proposal.Evidence[i])
+		}
+		cur, err := facts.CurrentRow(d.SQL(), it.FactKey)
+		if err != nil {
+			return "", err
+		}
+		if cur.Key == "" {
+			b.WriteString("replaces: nothing (new)\n")
+		} else {
+			b.WriteString("replaces:\n")
+			detailField(&b, "  ", "value", cur.Value)
+		}
+		return b.String(), nil
+	}
+	recordDetailFields(&b, "", it.Record)
+	cur, err := records.CurrentRow(d.SQL(), it.Record.Kind, it.Record.Key, it.Record.Scope)
+	if err != nil {
+		return "", err
+	}
+	if cur.Key == "" {
+		b.WriteString("replaces: nothing (new)\n")
+		return b.String(), nil
+	}
+	b.WriteString("replaces:\n")
+	recordDetailFields(&b, "  ", cur)
+	return b.String(), nil
+}
+
+// recordDetailFields appends the record's fields — every one of
+// them, in a fixed order — and its evidence entries, redacted, with
+// the given indent (the replaces: block is indented).
+func recordDetailFields(b *strings.Builder, indent string, r records.Record) {
+	detailField(b, indent, "kind", r.Kind)
+	detailField(b, indent, "key", r.Key)
+	detailField(b, indent, "scope", r.Scope)
+	detailField(b, indent, "text", r.Text)
+	detailField(b, indent, "question", r.Question)
+	detailField(b, indent, "reason", r.Reason)
+	detailField(b, indent, "outcome", r.Outcome)
+	detailField(b, indent, "conditions", r.Conditions)
+	detailField(b, indent, "why_changed", r.WhyChanged)
+	for i := range r.Evidence {
+		evidenceDetail(b, indent, i+1, r.Evidence[i])
+	}
+}
+
+// detailField appends one "label: value" line, redacted; an empty
+// value renders as (none), so the absence of a field is visible to
+// the reviewer, and a redacted one as [hidden], never the value.
+func detailField(b *strings.Builder, indent, label, value string) {
+	v := secrets.Redact(value)
+	if v == "" {
+		v = "(none)"
+	}
+	b.WriteString(indent + label + ": " + v + "\n")
+}
+
+// evidenceDetail appends one evidence entry — the summary, the
+// quote, the kind and the locator — redacted.
+func evidenceDetail(b *strings.Builder, indent string, n int, e facts.Evidence) {
+	b.WriteString(indent + fmt.Sprintf("evidence %d:\n", n))
+	detailField(b, indent+"  ", "summary", e.Summary)
+	detailField(b, indent+"  ", "quote", e.Quote)
+	detailField(b, indent+"  ", "kind", e.Kind)
+	detailField(b, indent+"  ", "locator", evidenceLocator(e))
+}
+
+// evidenceLocator is the locator part of an evidence entry: the repo
+// identity and path for a repo file, the adapter and session
+// fingerprint for a session, none for a statement.
+func evidenceLocator(e facts.Evidence) string {
+	var parts []string
+	if e.RepoID != "" {
+		parts = append(parts, e.RepoID)
+		if e.RelPath != "" {
+			parts = append(parts, e.RelPath)
+		}
+	}
+	if e.SessionFP != "" {
+		parts = append(parts, e.Adapter+":"+e.SessionFP)
+	}
+	return strings.Join(parts, " ")
 }

@@ -948,10 +948,13 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runShow prints a review item's line. Every target's id is
-// addressable — fact-<n>, note-<n>, decision-<n>, lesson-<n>,
-// rule-<n> — and a prefix that is not the item's target is an error
-// naming the target (review.GetByID).
+// runShow prints a review item's full detail — the one-line summary,
+// every field of the proposal, its evidence, and the current version
+// the approval would replace: the reviewer must see everything they
+// approve (design §6). Every target's id is addressable — fact-<n>,
+// note-<n>, decision-<n>, lesson-<n>, rule-<n> — and a prefix that
+// is not the item's target is an error naming the target
+// (review.GetByID).
 func runShow(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("show", stderr)
 	pos, err := parseArgs(fs, rest)
@@ -967,7 +970,11 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
-	fmt.Fprintln(stdout, review.Line(it))
+	text, err := review.Detail(d, it)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintln(stdout, text)
 	return 0
 }
 
@@ -1562,18 +1569,24 @@ func runRestore(rest []string, stdout, stderr io.Writer) int {
 // printReport prints the restore report: one line per found repo
 // (its new path), per missing repo, per unresolved piece of
 // evidence, and the differing config keys when the home kept its own
-// config.
+// config. Every stored value that reaches a line goes through
+// secrets.Redact: the store can be edited by hand, and a report is
+// what an agent (or a person) will read.
 func printReport(stdout io.Writer, rep backup.Report) {
 	for _, r := range rep.ReposFound {
-		fmt.Fprintf(stdout, "repo found: %s\n", r)
+		fmt.Fprintf(stdout, "repo found: %s\n", secrets.Redact(r))
 	}
 	for _, r := range rep.ReposMissing {
-		fmt.Fprintf(stdout, "repo missing: %s\n", r)
+		fmt.Fprintf(stdout, "repo missing: %s\n", secrets.Redact(r))
 	}
 	for _, u := range rep.Unresolved {
-		fmt.Fprintf(stdout, "unresolved: %s\n", u)
+		fmt.Fprintf(stdout, "unresolved: %s\n", secrets.Redact(u))
 	}
 	if len(rep.ConfigDiffs) > 0 {
-		fmt.Fprintf(stdout, "config: kept the home's config.json (differing keys: %s)\n", strings.Join(rep.ConfigDiffs, ", "))
+		keys := make([]string, len(rep.ConfigDiffs))
+		for i, k := range rep.ConfigDiffs {
+			keys[i] = secrets.Redact(k)
+		}
+		fmt.Fprintf(stdout, "config: kept the home's config.json (differing keys: %s)\n", strings.Join(keys, ", "))
 	}
 }

@@ -142,8 +142,12 @@ memorai restore --check
 - `pending` lists the fact and record proposals queued for a
   decision; `show`, `approve` and `reject` take the item's id —
   `fact-<n>`, `note-<n>`, `decision-<n>`, `lesson-<n>` or
-  `rule-<n>` — and an id with the wrong prefix is refused. `approve`
-  and `reject` are human-only at the CLI.
+  `rule-<n>` — and an id with the wrong prefix is refused. `show`
+  prints the item's full detail: the header line, every field of the
+  proposal, every evidence entry, and the current version it would
+  replace rendered the same way (or `replaces: nothing (new)`); the
+  output is redacted. `approve` and `reject` are human-only at the
+  CLI.
 - `query` answers a question from the stored memory: an exact key
   match over facts and records first, then the full-text records
   search and the fact keys and values (case-insensitive), at most 10
@@ -339,13 +343,17 @@ Every agent-facing and CLI surface hides matching text as
 
 ## MCP server
 
-The server speaks MCP on stdin/stdout and exposes fourteen tools:
+The server speaks MCP on stdin/stdout and exposes fifteen tools:
 `memorai_session_start`, `memorai_fact_get`, `memorai_fact_search`,
 `memorai_fact_propose`, `memorai_find`, `memorai_pending`, the four
 record tools `memorai_note`, `memorai_decision`, `memorai_lesson`,
-`memorai_rule`, the two review tools `memorai_review_approve`,
-`memorai_review_reject`, and the two recall tools `memorai_query`
-and `memorai_brief`. The server records the client's initialize
+`memorai_rule`, the three review tools `memorai_review_approve`,
+`memorai_review_reject`, `memorai_review_show`, and the two recall
+tools `memorai_query` and `memorai_brief`. `memorai_review_show`
+prints a queued change in full — every field of the proposal, its
+evidence, and the current version it would replace — read-only, open
+to any client, redacted; it is how a decider sees what they approve.
+The server records the client's initialize
 name as its agent identity (the review rules apply to it), and
 resolves the repo it runs in from its working directory once, at
 start-up: the record tools' `scope "repo"`, the repo-local approval

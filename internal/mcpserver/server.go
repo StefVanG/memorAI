@@ -1,5 +1,5 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as fourteen tools. It holds no lock between calls:
+// agent sessions as fifteen tools. It holds no lock between calls:
 // each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
@@ -11,15 +11,18 @@
 // memorai_review_approve / memorai_review_reject refuse the proposer
 // and apply the scope rule — a repo item only from a session inside
 // that repo, a global item only from the configured reviewer agent.
-// The user can always decide every item through the CLI
-// (memorai approve|reject) instead. The server never writes a target
-// repo: a stated fact stores the value and reports its stale copies,
-// a queued change is decided by a second party.
+// memorai_review_show is read-only and open to every client: it
+// returns the item's full detail, so a decider sees everything they
+// approve (design §6). The user can always decide every item through
+// the CLI (memorai approve|reject) instead. The server never writes a
+// target repo: a stated fact stores the value and reports its stale
+// copies, a queued change is decided by a second party.
 package mcpserver
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -89,10 +92,11 @@ func Serve(home string) error {
 }
 
 // New returns the memorAI MCP server for the data home home and the
-// working directory workdir, with exactly fourteen tools:
+// working directory workdir, with exactly fifteen tools:
 // session_start, fact_get, fact_search, fact_propose, find, pending,
-// the four record tools (note, decision, lesson, rule), the two
-// review tools and the two recall tools (query, brief). workdir is
+// the four record tools (note, decision, lesson, rule), the three
+// review tools (approve, reject, show) and the two recall tools
+// (query, brief). workdir is
 // used once, at start-up, to find the repo the server runs in
 // (repos.RootID): scope repo resolves against that repo's root id,
 // the repo-local approval rule compares the item's scope to it, and
@@ -172,6 +176,10 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_review_reject",
 		Description: "Reject a queued change (id like decision-12, plus the reason). Same scope rule as memorai_review_approve.",
 	}, reviewRejectHandler(d, home, serverRepo))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_review_show",
+		Description: "Show a queued change in full: every field of the proposal, its evidence, and the current version it would replace. Read-only, open to any client; the text is redacted.",
+	}, reviewShowHandler(d))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_query",
 		Description: "Answer from the stored memory: an exact key match first, then the full-text records search and the fact keys and values, scoped to global and the repo this session runs in. Decisions and lessons carry their full chain of earlier versions.",
@@ -320,7 +328,9 @@ func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 			return nil, nil, fmt.Errorf("memorai: propose: id, value, kind and origin are required")
 		}
 		if !factIDRe.MatchString(in.ID) {
-			return nil, nil, fmt.Errorf("memorai: invalid fact id %q", in.ID)
+			// Caller input that failed the check: redact it in the
+			// error, never echo the value.
+			return nil, nil, fmt.Errorf("memorai: invalid fact id %q", secrets.Redact(in.ID))
 		}
 		if in.Origin != "stated" && in.Origin != "inferred" {
 			return nil, nil, fmt.Errorf("memorai: origin must be stated or inferred")
@@ -490,7 +500,9 @@ func resolveScope(serverRepo, scope string) (string, error) {
 		}
 		return "repo:" + serverRepo, nil
 	default:
-		return "", fmt.Errorf("memorai: scope must be global or repo, got %q", scope)
+		// Caller input that failed the check: redact it in the
+		// error, never echo the value.
+		return "", fmt.Errorf("memorai: scope must be global or repo, got %q", secrets.Redact(scope))
 	}
 }
 
@@ -505,7 +517,7 @@ func resolveScope(serverRepo, scope string) (string, error) {
 func recordToolHandler(d *db.DB, serverRepo, kind string) mcp.ToolHandlerFor[recordInput, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in recordInput) (*mcp.CallToolResult, any, error) {
 		if in.SaidBy != "user" && in.SaidBy != "agent" {
-			return nil, nil, fmt.Errorf("memorai: said_by must be user or agent, got %q", in.SaidBy)
+			return nil, nil, fmt.Errorf("memorai: said_by must be user or agent, got %q", secrets.Redact(in.SaidBy))
 		}
 		if in.Evidence == "" {
 			return nil, nil, fmt.Errorf("memorai: a %s needs evidence with a summary", kind)
@@ -631,6 +643,30 @@ func reviewRejectHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[r
 			return nil, nil, err
 		}
 		return textResult("rejected: " + in.ID), nil, nil
+	}
+}
+
+type reviewShowIn struct {
+	ID string `json:"id"`
+}
+
+// reviewShowHandler returns the item's full detail (review.Detail):
+// read-only and open to any client — no scope rule, no decider:
+// seeing a proposal is not deciding it (design §6).
+func reviewShowHandler(d *db.DB) mcp.ToolHandlerFor[reviewShowIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in reviewShowIn) (*mcp.CallToolResult, any, error) {
+		if in.ID == "" {
+			return nil, nil, errors.New("memorai: show: id is required")
+		}
+		it, err := review.GetByID(d, in.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		text, err := review.Detail(d, it)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(text), nil, nil
 	}
 }
 
