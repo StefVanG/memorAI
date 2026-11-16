@@ -14,8 +14,10 @@ the MCP server, with review routing: an agent's own idea is queued
 for a second party, never stored on its own word. Recall is in too:
 `query` and `brief` answer from the store (CLI and MCP), the rules
 ride in the MCP server's `instructions`, and `summary` reports what
-changed and what has been waiting. Later phases add
-`backup` / `restore`.
+changed and what has been waiting. The memory is portable too:
+`backup` writes an age-encrypted bundle of the whole data home, and
+`restore` installs it on another machine, re-resolving the repos and
+the evidence against the new paths.
 
 ## Principles
 
@@ -117,6 +119,9 @@ memorai mcp
 memorai setup <agent>
 memorai guard <repo>
 memorai history survey
+memorai backup <file>
+memorai restore <file> [--force]
+memorai restore --check
 ```
 
 - `fact set` stores the value (superseding any previous one) and
@@ -175,6 +180,31 @@ memorai history survey
   one line per failed session (file name and reason, at most 20).
   A missing root is a line, not an error: the agent may not be
   installed.
+- `backup <file>` writes the whole data home (store and config) to
+  `<file>` as an age-encrypted archive — the one write memorAI makes
+  outside the home. The file is mode `0600` and is never overwritten.
+  In a terminal the passphrase is asked twice and must match; when
+  stdin is not a terminal it is read from `MEMORAI_PASSPHRASE`
+  instead. An empty passphrase is refused, and the passphrase never
+  appears in any output. There is no recovery: lose the passphrase,
+  lose the backup.
+- `restore <file>` decrypts the bundle into a staging directory
+  (removed afterwards, in every case), refuses a bundle that carries
+  values matching secret patterns, and installs the store into the
+  data home. A home that already has a store is refused without
+  `--force`; with it, the old store is first checkpointed (its WAL
+  folded into the main file) and moved to `replaced-<UTC
+  timestamp>/` in the home — kept, never deleted. Close every agent
+  session that has the store open first. The home's `config.json`
+  wins over the bundle's, and the report lists the differing keys.
+  After the install the repos of the config roots are re-scanned and
+  saved by identity at their new paths, and every stored evidence is
+  resolved: the report prints the repos found (new path), the repos
+  the scan did not find, and the evidence that cannot be resolved.
+- `restore --check` takes no file and no passphrase: it re-runs the
+  reconcile on the current store and exits 1 while a repo is missing
+  or an evidence is unresolved — the state of the memory after a
+  machine change, in one command.
 
 ## Writing memory
 
@@ -265,7 +295,8 @@ run agents with shell access, tell them not to approve.
 
 All state lives in `$MEMORAI_HOME` (default `~/.memorai`). The
 directory has mode `0700`, every file `0600`, and holds exactly two
-files:
+files — after a forced restore, the `replaced-<UTC timestamp>/`
+directory keeping the previous store is the only addition:
 
 - `config.json` — the configuration below;
 - `memorai.db` — the SQLite database (plus its `-wal`/`-shm`

@@ -1,0 +1,700 @@
+// Package backup writes and restores the data home encrypted with a
+// passphrase (design §8). A backup is an age file (scrypt recipient)
+// over a tar holding exactly three entries: the format line
+// "memorai-backup 1", config.json and memorai.db — the database made
+// with VACUUM INTO, so the backup holds a consistent standalone file
+// with every committed row, un-checkpointed WAL frames included.
+//
+// Restore decrypts into a staging directory next to the home — same
+// filesystem, so the install is a rename — and runs its checks
+// before the home is touched: the tar shape, the format line, then a
+// secret scan of every stored text column in the staged database
+// (the store can be edited by hand; a backup is a long-lived copy of
+// it). A wrong passphrase, a bad file, or a secret in the backup
+// changes nothing in the home. An existing store is replaced only
+// with force: its files are checkpointed and moved into
+// home/replaced-<utc timestamp>/, kept, never deleted — a restore
+// needs every agent session closed first (README).
+package backup
+
+import (
+	"archive/tar"
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
+	"github.com/StefVanG/memorai/internal/secrets"
+	"github.com/StefVanG/memorai/internal/store"
+)
+
+// format is the first line of every backup: the version this restore
+// understands.
+const format = "memorai-backup 1"
+
+// Entry caps: the database may be large; the format line and the
+// config are small, and an entry that does not fit is not a memorai
+// backup.
+const (
+	maxDBBytes    = 4 << 30  // 4 GiB
+	maxSmallBytes = 16 << 20 // 16 MiB
+)
+
+// Report is what a restore — or a restore --check on the current
+// store — found: the repos the scan found (their new paths), the
+// tracked repos the scan did not find, the evidence that still
+// cannot be resolved, the config keys that differ between the
+// backup's config and the home's (when the home kept its own), and
+// the secret values the staged scan counted (0 on success).
+type Report struct {
+	ReposFound   []string
+	ReposMissing []string
+	Unresolved   []string
+	ConfigDiffs  []string
+	SecretHits   int
+}
+
+// Write writes the encrypted backup of the data home home to out
+// (mode 0600). It refuses an empty passphrase and an existing out
+// before anything is written, and it leaves no half-written file
+// behind: any failure removes out again.
+func Write(home, out, passphrase string) error {
+	if passphrase == "" {
+		return errors.New("memorai: the passphrase must not be empty")
+	}
+	if _, err := os.Stat(out); err == nil {
+		return fmt.Errorf("memorai: %s exists; not overwritten", out)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("memorai: %s: %w", out, err)
+	}
+	if err := store.RequireInitialized(home); err != nil {
+		return err
+	}
+	sqlDB, err := openStore(home)
+	if err != nil {
+		return err
+	}
+	defer sqlDB.Close()
+	// A consistent standalone copy of the store: VACUUM INTO reads
+	// every committed row — the un-checkpointed WAL frames included —
+	// and writes them into a fresh file in the home. The temp file is
+	// removed before the backup is handed over.
+	vacuumFile, err := os.CreateTemp(home, "memorai-vacuum-*.db")
+	if err != nil {
+		return fmt.Errorf("memorai: create the vacuum temp in %s: %w", home, err)
+	}
+	vacuumPath := vacuumFile.Name()
+	vacuumFile.Close()
+	defer os.Remove(vacuumPath) // no-op once the backup is written
+	if _, err := sqlDB.Exec("VACUUM INTO ?", vacuumPath); err != nil {
+		return fmt.Errorf("memorai: vacuum %s: %w", home, err)
+	}
+	// O_EXCL makes the create atomic against a concurrent writer of
+	// the same path; the stat above is the readable refusal.
+	f, err := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("memorai: %s exists; not overwritten", out)
+		}
+		return fmt.Errorf("memorai: %s: %w", out, err)
+	}
+	written := false
+	defer func() {
+		if !written {
+			f.Close()
+			os.Remove(out) // never leave a half-written backup
+		}
+	}()
+	if err := os.Chmod(out, 0o600); err != nil {
+		return fmt.Errorf("memorai: chmod %s: %w", out, err)
+	}
+	r, err := age.NewScryptRecipient(passphrase)
+	if err != nil {
+		return fmt.Errorf("memorai: scrypt recipient: %w", err)
+	}
+	enc, err := age.Encrypt(f, r)
+	if err != nil {
+		return fmt.Errorf("memorai: age: %w", err)
+	}
+	tw := tar.NewWriter(enc)
+	if err := putTarString(tw, "format", format+"\n"); err != nil {
+		return fmt.Errorf("memorai: backup tar: %w", err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		return fmt.Errorf("memorai: read config.json: %w", err)
+	}
+	if err := putTarString(tw, "config.json", string(cfg)); err != nil {
+		return fmt.Errorf("memorai: backup tar: %w", err)
+	}
+	if err := putTarFile(tw, "memorai.db", vacuumPath); err != nil {
+		return fmt.Errorf("memorai: backup tar: %w", err)
+	}
+	if err := tw.Close(); err != nil {
+		return fmt.Errorf("memorai: backup tar: %w", err)
+	}
+	// Close finalises the age encoding (footer and MAC); an error
+	// here leaves a file no age can decrypt.
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("memorai: age: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("memorai: %s: %w", out, err)
+	}
+	written = true
+	return nil
+}
+
+// Restore installs the encrypted backup in into the data home home.
+//
+// The checks run before the home is touched: the age file decrypts
+// with the passphrase (a wrong one, or a file that is not age at
+// all, fails here), the tar holds exactly the three expected
+// entries, the format line matches, and the staged database carries
+// no value matching a secret pattern. Only then is the home created
+// when missing; an existing store is replaced only with force —
+// checkpointed, moved into home/replaced-<utc timestamp>/ (kept,
+// never deleted) and swapped out for the staged one, with the old
+// files moved back when the swap fails. The home's config.json wins
+// over the backup's: when it exists, it is kept and the differing
+// keys are listed. After the install the reconcile runs: the repos
+// of the config roots are scanned and saved (a repo found by
+// identity gets its new path), and every stored evidence is
+// resolved; the report lists what it found.
+func Restore(in, home, passphrase string, force bool) (Report, error) {
+	var rep Report
+	if passphrase == "" {
+		return rep, errors.New("memorai: the passphrase must not be empty")
+	}
+	inFile, err := os.Open(in)
+	if err != nil {
+		return rep, fmt.Errorf("memorai: %s: %w", in, err)
+	}
+	defer inFile.Close()
+	id, err := age.NewScryptIdentity(passphrase)
+	if err != nil {
+		return rep, fmt.Errorf("memorai: scrypt identity: %w", err)
+	}
+	dec, err := age.Decrypt(inFile, id)
+	if err != nil {
+		// The library's error names the recipient and the scrypt
+		// parameters; the user's problem is coarser, and the
+		// library's words would leak file internals.
+		return rep, errors.New("memorai: wrong passphrase or not a memorai backup")
+	}
+	// The staging directory sits next to the home: the install is a
+	// rename on the same filesystem. It is removed on every path,
+	// success or failure.
+	staging, err := os.MkdirTemp(filepath.Dir(home), ".memorai-restore-*")
+	if err != nil {
+		return rep, fmt.Errorf("memorai: stage next to %s: %w", home, err)
+	}
+	defer os.RemoveAll(staging)
+	if err := os.Chmod(staging, 0o700); err != nil {
+		return rep, fmt.Errorf("memorai: %s: %w", staging, err)
+	}
+	if err := stage(dec, staging); err != nil {
+		return rep, err
+	}
+	formatBytes, err := os.ReadFile(filepath.Join(staging, "format"))
+	if err != nil || strings.TrimRight(string(formatBytes), "\r\n") != format {
+		return rep, errors.New("memorai: not a memorai backup")
+	}
+	// The secret scan runs on the staged copy, before the home is
+	// touched (design §8).
+	if err := scanStagedDB(staging, &rep); err != nil {
+		return rep, err
+	}
+	// The home: created when it is not there (a fresh machine),
+	// tightened to 0700 like init does.
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return rep, fmt.Errorf("memorai: %s: %w", home, err)
+	}
+	if fi, err := os.Stat(home); err != nil {
+		return rep, fmt.Errorf("memorai: %s: %w", home, err)
+	} else if fi.Mode().Perm() != 0o700 {
+		if err := os.Chmod(home, 0o700); err != nil {
+			return rep, fmt.Errorf("memorai: chmod %s: %w", home, err)
+		}
+	}
+	dbPath := filepath.Join(home, "memorai.db")
+	var replaced string
+	var moved []string
+	if _, err := os.Stat(dbPath); err == nil {
+		if !force {
+			return rep, fmt.Errorf("memorai: %s already has a store; use --force to replace it", home)
+		}
+		// Checkpoint the store's WAL into its main file first: the
+		// moved files must be a complete, openable store.
+		if err := checkpointStore(dbPath); err != nil {
+			return rep, err
+		}
+		replaced = replacedDir(home)
+		if err := os.Mkdir(replaced, 0o700); err != nil {
+			return rep, fmt.Errorf("memorai: %s: %w", replaced, err)
+		}
+		for _, name := range []string{"memorai.db", "memorai.db-wal", "memorai.db-shm"} {
+			src := filepath.Join(home, name)
+			if _, err := os.Stat(src); err != nil {
+				continue
+			}
+			if err := os.Rename(src, filepath.Join(replaced, name)); err != nil {
+				moveBack(replaced, home, moved)
+				os.Remove(replaced)
+				return rep, fmt.Errorf("memorai: keep %s: %w", name, err)
+			}
+			moved = append(moved, name)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return rep, fmt.Errorf("memorai: %s: %w", dbPath, err)
+	}
+	if err := os.Rename(filepath.Join(staging, "memorai.db"), dbPath); err != nil {
+		// The install failed: the old files go back where they were.
+		moveBack(replaced, home, moved)
+		if replaced != "" {
+			os.Remove(replaced)
+		}
+		return rep, fmt.Errorf("memorai: install %s: %w", dbPath, err)
+	}
+	// config.json: installed only when the home has none; otherwise
+	// the home's config is kept and the differing keys are listed.
+	cfgPath := filepath.Join(home, "config.json")
+	if _, err := os.Stat(cfgPath); err == nil {
+		kept, kerr := os.ReadFile(cfgPath)
+		backupCfg, berr := os.ReadFile(filepath.Join(staging, "config.json"))
+		if kerr == nil && berr == nil {
+			if diff, derr := configDiffs(backupCfg, kept); derr == nil {
+				rep.ConfigDiffs = diff
+			}
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := copyIntoPlace(filepath.Join(staging, "config.json"), cfgPath); err != nil {
+			return rep, err
+		}
+	} else {
+		return rep, fmt.Errorf("memorai: %s: %w", cfgPath, err)
+	}
+	// The install is in place: the reconcile — the repos of the
+	// config roots get their new paths, every evidence is resolved.
+	d, err := db.Open(dbPath)
+	if err != nil {
+		return rep, fmt.Errorf("memorai: open %s: %w", dbPath, err)
+	}
+	defer d.Close()
+	out, err := Reconcile(d, home)
+	if err != nil {
+		return rep, err
+	}
+	out.SecretHits = rep.SecretHits
+	out.ConfigDiffs = rep.ConfigDiffs
+	return out, nil
+}
+
+// Reconcile re-runs the post-restore reconcile on the current store
+// at home: the repos of the config roots are scanned and saved — a
+// repo found by identity gets its new path, a repo the scan did not
+// find is kept and listed as missing — and every stored evidence is
+// resolved; the ones that cannot be are listed. It writes only the
+// repos rows that changed (a repo that is new to the store, or whose
+// path or remote moved): a scan that finds the store as it is writes
+// nothing, so restore --check stays a read except for that (design
+// §3, §8).
+func Reconcile(d *db.DB, home string) (Report, error) {
+	var rep Report
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return rep, err
+	}
+	scanned, _ := repos.Scan(cfg.Roots)
+	// Scan errors are roots this machine does not have (a folder or
+	// an agent that is missing): they show up as the repos going
+	// missing, not as a failure — a fresh machine has no code yet.
+	tracked, err := repos.Load(d)
+	if err != nil {
+		return rep, err
+	}
+	found := map[string]repos.Repo{}
+	var toSave []repos.Repo
+	for _, r := range scanned {
+		found[r.ID] = r
+		old, ok := tracked[r.ID]
+		if !ok || old.Path != r.Path || old.Remote != r.Remote {
+			toSave = append(toSave, r)
+		}
+	}
+	if len(toSave) > 0 {
+		if err := repos.Save(d, "restore", toSave); err != nil {
+			return rep, err
+		}
+	}
+	for id, r := range tracked {
+		if nr, ok := found[id]; ok {
+			rep.ReposFound = append(rep.ReposFound, fmt.Sprintf("%s (%s)", nr.Path, id))
+		} else {
+			name := r.Name
+			if name == "" {
+				name = id
+			}
+			rep.ReposMissing = append(rep.ReposMissing, fmt.Sprintf("%s (id %s, last path %s)", name, id, r.Path))
+		}
+	}
+	sort.Strings(rep.ReposFound)
+	sort.Strings(rep.ReposMissing)
+	res, err := resolve.NewResolver(d, home)
+	if err != nil {
+		return rep, err
+	}
+	rows, err := d.SQL().Query(
+		`SELECT record_tbl, record_row, kind, COALESCE(repo_id, ''), ` +
+			`COALESCE(rel_path, ''), COALESCE(session_fp, ''), COALESCE(adapter, '') FROM evidence ORDER BY id`)
+	if err != nil {
+		return rep, fmt.Errorf("memorai: resolve evidence: %w", err)
+	}
+	for rows.Next() {
+		var tbl, kind, repoID, rel, fp, adapter string
+		var row int64
+		if err := rows.Scan(&tbl, &row, &kind, &repoID, &rel, &fp, &adapter); err != nil {
+			rows.Close()
+			return rep, fmt.Errorf("memorai: resolve evidence: %w", err)
+		}
+		if res.Resolve(facts.Evidence{Kind: kind, RepoID: repoID, RelPath: rel, SessionFP: fp, Adapter: adapter}) != resolve.Unresolved {
+			continue
+		}
+		owner, err := ownerName(d, tbl, row)
+		if err != nil {
+			rows.Close()
+			return rep, err
+		}
+		loc := rel
+		if loc == "" && fp != "" {
+			loc = adapter + ":" + fp
+		}
+		if loc != "" {
+			owner += " " + loc
+		}
+		rep.Unresolved = append(rep.Unresolved, owner)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return rep, fmt.Errorf("memorai: resolve evidence: %w", err)
+	}
+	rows.Close()
+	sort.Strings(rep.Unresolved)
+	return rep, nil
+}
+
+// stage extracts the decrypted tar into staging: exactly the three
+// entries format, config.json and memorai.db, each a regular file
+// with a plain base name, each exactly once, each within its cap.
+// The tar is untrusted input — a backup is a long-lived file a
+// stranger could tamper with — and anything else is not a memorai
+// backup.
+func stage(dec io.Reader, staging string) error {
+	caps := map[string]int64{
+		"format":      maxSmallBytes,
+		"config.json": maxSmallBytes,
+		"memorai.db":  maxDBBytes,
+	}
+	seen := map[string]bool{}
+	tr := tar.NewReader(dec)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return errors.New("memorai: not a memorai backup")
+		}
+		// A plain base name: no path separator, no "." or "..".
+		// (The Go tar reader already applied any PAX path override
+		// to hdr.Name, so this check covers both.)
+		name := hdr.Name
+		if name == "" || name == "." || name == ".." ||
+			strings.ContainsAny(name, "/\\") {
+			return errors.New("memorai: not a memorai backup")
+		}
+		max, ok := caps[name]
+		if !ok || seen[name] || hdr.Typeflag != tar.TypeReg {
+			return errors.New("memorai: not a memorai backup")
+		}
+		if hdr.Size < 0 || hdr.Size > max {
+			return errors.New("memorai: not a memorai backup")
+		}
+		// The entry is capped: a declared size above the cap was
+		// refused, and the reader returns exactly the declared size
+		// before the entry's EOF.
+		data, err := io.ReadAll(io.LimitReader(tr, max+1))
+		if err != nil || int64(len(data)) != hdr.Size {
+			return errors.New("memorai: not a memorai backup")
+		}
+		seen[name] = true
+		if err := os.WriteFile(filepath.Join(staging, name), data, 0o600); err != nil {
+			return fmt.Errorf("memorai: stage %s: %w", name, err)
+		}
+	}
+	if len(seen) != len(caps) {
+		return errors.New("memorai: not a memorai backup")
+	}
+	return nil
+}
+
+// scannedColumns are the stored text columns the secret scan covers:
+// every column a record, fact, evidence, review item or audit event
+// can carry (design §8).
+var scannedColumns = [][2]string{
+	{"records", "key"}, {"records", "scope"}, {"records", "text"},
+	{"records", "question"}, {"records", "reason"}, {"records", "outcome"},
+	{"records", "conditions"}, {"records", "why_changed"}, {"records", "decided_by"},
+	{"facts", "key"}, {"facts", "value"}, {"facts", "kind"},
+	{"evidence", "repo_id"}, {"evidence", "rel_path"}, {"evidence", "adapter"},
+	{"evidence", "session_fp"}, {"evidence", "fingerprint"},
+	{"evidence", "summary"}, {"evidence", "quote"},
+	{"review_items", "kind"}, {"review_items", "fact_key"},
+	{"review_items", "proposal"}, {"review_items", "base_value"},
+	{"review_items", "proposer"}, {"review_items", "decided_by"},
+	{"review_items", "checked"},
+	{"audit", "before"}, {"audit", "after"},
+}
+
+// scanStagedDB opens the staged database and runs secrets.Contains
+// over every stored text column. A hit is a refusal: a backup is a
+// long-lived copy of a store that can be edited by hand, and a
+// secret in it must not be restored (design §8). The count of
+// matching values is kept in rep; the error names the count, never
+// a value.
+func scanStagedDB(staging string, rep *Report) error {
+	d, err := db.Open(filepath.Join(staging, "memorai.db"))
+	if err != nil {
+		return errors.New("memorai: not a memorai backup (the database will not open)")
+	}
+	defer d.Close()
+	for _, tc := range scannedColumns {
+		rows, err := d.SQL().Query(`SELECT ` + tc[1] + ` FROM ` + tc[0])
+		if err != nil {
+			return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", tc[0], tc[1], err)
+		}
+		for rows.Next() {
+			var v sql.NullString
+			if err := rows.Scan(&v); err != nil {
+				rows.Close()
+				return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", tc[0], tc[1], err)
+			}
+			if v.Valid && secrets.Contains(v.String) {
+				rep.SecretHits++
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("memorai: not a memorai backup (scan %s.%s: %v)", tc[0], tc[1], err)
+		}
+		rows.Close()
+	}
+	// The scan opened the staged database in WAL mode; drop the
+	// sidecars so the rename installs the main file alone.
+	for _, name := range []string{"memorai.db-wal", "memorai.db-shm"} {
+		os.Remove(filepath.Join(staging, name))
+	}
+	if rep.SecretHits > 0 {
+		return fmt.Errorf("memorai: the backup contains %d values matching secret patterns; not restored", rep.SecretHits)
+	}
+	return nil
+}
+
+// openStore opens the home's database for the VACUUM INTO: a plain
+// connection (no query_only, which would refuse the pragma). The
+// VACUUM writes only the new file in the home; the store itself is
+// not modified.
+func openStore(home string) (*sql.DB, error) {
+	path := filepath.Join(home, "memorai.db")
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("memorai: %s: %w", path, err)
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	u.RawQuery = "_pragma=busy_timeout(5000)"
+	sqlDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("memorai: open %s: %w", path, err)
+	}
+	if err := sqlDB.Ping(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("memorai: open %s: %w", path, err)
+	}
+	return sqlDB, nil
+}
+
+// checkpointStore forces the store's un-checkpointed WAL frames into
+// its main file and truncates the WAL, so the moved files are a
+// complete, openable store. The pragma needs a write connection, and
+// the db package exposes only its read handle (a pragma inside
+// Write's transaction would be a no-op): this is the one place
+// memorAI opens the store file outside db.DB — for the force
+// restore, which is about to move the file.
+func checkpointStore(dbPath string) error {
+	u := url.URL{Scheme: "file", Path: dbPath}
+	u.RawQuery = "_pragma=busy_timeout(5000)"
+	sqlDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return fmt.Errorf("memorai: checkpoint %s: %w", dbPath, err)
+	}
+	defer sqlDB.Close()
+	var busy, logFrames, checkpointed int
+	if err := sqlDB.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("memorai: checkpoint %s: %w", dbPath, err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("memorai: checkpoint of %s was not exclusive: close every agent session that has the store open, then retry", dbPath)
+	}
+	return nil
+}
+
+// replacedDir names the home/replaced-<utc timestamp>/ directory the
+// force restore moves the old store into. The old store is kept,
+// never deleted, and a directory is never overwritten: a colliding
+// timestamp gets a numeric suffix.
+func replacedDir(home string) string {
+	base := "replaced-" + time.Now().UTC().Format("20060102T150405Z")
+	dir := filepath.Join(home, base)
+	for n := 2; ; n++ {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return dir
+		}
+		dir = filepath.Join(home, fmt.Sprintf("%s-%d", base, n))
+	}
+}
+
+// moveBack undoes a partial move into replaced: every name moved is
+// moved back to the home.
+func moveBack(replaced, home string, moved []string) {
+	for _, name := range moved {
+		os.Rename(filepath.Join(replaced, name), filepath.Join(home, name))
+	}
+}
+
+// configDiffs lists the keys that differ between the two config
+// files: a key present in only one, or with a different value. The
+// values are compared as raw JSON, so the report names the key
+// without copying either machine's paths into the other.
+func configDiffs(backupCfg, homeCfg []byte) ([]string, error) {
+	b := map[string]json.RawMessage{}
+	if err := json.Unmarshal(backupCfg, &b); err != nil {
+		return nil, fmt.Errorf("memorai: parse the backup config: %w", err)
+	}
+	h := map[string]json.RawMessage{}
+	if err := json.Unmarshal(homeCfg, &h); err != nil {
+		return nil, fmt.Errorf("memorai: parse the home config: %w", err)
+	}
+	seen := map[string]bool{}
+	keys := make([]string, 0, len(b)+len(h))
+	for k := range b {
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range h {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var diffs []string
+	for _, k := range keys {
+		bv, bok := b[k]
+		hv, hok := h[k]
+		if !bok || !hok || !bytes.Equal(bv, hv) {
+			diffs = append(diffs, k)
+		}
+	}
+	return diffs, nil
+}
+
+// copyIntoPlace installs the staged config.json into the home with
+// mode 0600.
+func copyIntoPlace(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("memorai: %s: %w", src, err)
+	}
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		return fmt.Errorf("memorai: install %s: %w", dst, err)
+	}
+	return nil
+}
+
+// putTarString writes one small text entry into the backup tar.
+func putTarString(tw *tar.Writer, name, body string) error {
+	return putTarBytes(tw, name, []byte(body))
+}
+
+// putTarFile writes one file as a tar entry, streaming it.
+func putTarFile(tw *tar.Writer, name, path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if err := putTarHeader(tw, name, fi.Size()); err != nil {
+		return err
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	_, err = io.Copy(tw, src)
+	return err
+}
+
+// putTarBytes writes one in-memory entry into the backup tar.
+func putTarBytes(tw *tar.Writer, name string, data []byte) error {
+	if err := putTarHeader(tw, name, int64(len(data))); err != nil {
+		return err
+	}
+	_, err := tw.Write(data)
+	return err
+}
+
+// putTarHeader writes the common entry header: a regular file, mode
+// 0600, PAX format.
+func putTarHeader(tw *tar.Writer, name string, size int64) error {
+	return tw.WriteHeader(&tar.Header{
+		Name: name, Mode: 0o600, Size: size,
+		ModTime: time.Now().UTC(), Format: tar.FormatPAX,
+	})
+}
+
+// ownerName names the record or fact an evidence row belongs to:
+// "<kind> <key>" for a record, "fact <key>" for a fact.
+func ownerName(d *db.DB, tbl string, row int64) (string, error) {
+	if tbl == "facts" {
+		var key string
+		err := d.SQL().QueryRow(`SELECT key FROM facts WHERE row=?`, row).Scan(&key)
+		if err == sql.ErrNoRows {
+			return "", errors.New("memorai: evidence points at a missing fact row")
+		}
+		if err != nil {
+			return "", fmt.Errorf("memorai: resolve evidence: %w", err)
+		}
+		return "fact " + key, nil
+	}
+	var kind, key string
+	err := d.SQL().QueryRow(`SELECT kind, key FROM records WHERE row=?`, row).Scan(&kind, &key)
+	if err == sql.ErrNoRows {
+		return "", errors.New("memorai: evidence points at a missing record row")
+	}
+	if err != nil {
+		return "", fmt.Errorf("memorai: resolve evidence: %w", err)
+	}
+	return kind + " " + key, nil
+}

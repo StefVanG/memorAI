@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/StefVanG/memorai/internal/backup"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
@@ -32,6 +33,7 @@ import (
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
+	"golang.org/x/term"
 )
 
 // Run executes args against the data home in store.Home() and returns
@@ -93,6 +95,10 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runGuard(rest, stdout, stderr)
 	case "history":
 		return runHistory(rest, stdout, stderr)
+	case "backup":
+		return runBackup(rest, stdout, stderr)
+	case "restore":
+		return runRestore(rest, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -210,6 +216,9 @@ Usage:
   memorai setup <agent>
   memorai guard <repo>
   memorai history survey
+  memorai backup <file>
+  memorai restore <file> [--force]
+  memorai restore --check
 `)
 }
 
@@ -1430,4 +1439,141 @@ func runHistorySurvey(rest []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+// --- backup / restore ---
+
+// passphraseEnv is the non-interactive passphrase: tests and scripts
+// set it. It is read, never printed and never logged.
+const passphraseEnv = "MEMORAI_PASSPHRASE"
+
+// passphrases reads n passphrases without echo: from the terminal
+// (golang.org/x/term) when stdin is a tty, from $MEMORAI_PASSPHRASE
+// when it is not (one value, used n times — there is no second
+// party to ask). An empty passphrase is refused: an age file with an
+// empty passphrase is encryption for show.
+func passphrases(n int, stderr io.Writer) ([]string, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		pass := os.Getenv(passphraseEnv)
+		if pass == "" {
+			return nil, fmt.Errorf("memorai: no passphrase: use a terminal or set %s", passphraseEnv)
+		}
+		var out []string
+		for i := 0; i < n; i++ {
+			out = append(out, pass)
+		}
+		return out, nil
+	}
+	var out []string
+	for i := 0; i < n; i++ {
+		prompt := "memorai: passphrase: "
+		if i > 0 {
+			prompt = "memorai: passphrase again: "
+		}
+		fmt.Fprint(stderr, prompt)
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(stderr)
+		if err != nil {
+			return nil, fmt.Errorf("memorai: read the passphrase: %w", err)
+		}
+		pass := string(b)
+		if pass == "" {
+			return nil, errors.New("memorai: the passphrase must not be empty")
+		}
+		out = append(out, pass)
+	}
+	return out, nil
+}
+
+// runBackup writes the encrypted backup of the data home to the file
+// the user names — the one write memorAI makes outside the home.
+// The passphrase is asked twice (terminal) and must match; it never
+// appears in the output.
+func runBackup(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("backup", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai backup <file>")
+	}
+	passes, err := passphrases(2, stderr)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if passes[0] != passes[1] {
+		return fail(errors.New("memorai: the passphrases do not match"), stderr)
+	}
+	if err := backup.Write(store.Home(), pos[0], passes[0]); err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "backup: %s\n", pos[0])
+	return 0
+}
+
+// runRestore installs an encrypted backup into the data home, or
+// re-runs the reconcile on the current store with --check (no file,
+// no passphrase). The report prints one line per found repo (its new
+// path), per missing repo, per unresolved piece of evidence, and the
+// config keys that differ when the home kept its own config. --check
+// exits 1 while a repo is missing or evidence is unresolved, like
+// check while drift exists.
+func runRestore(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("restore", stderr)
+	force := fs.Bool("force", false, "replace the existing store (it is kept in home/replaced-<utc timestamp>/)")
+	check := fs.Bool("check", false, "re-run the reconcile on the current store and print the report (no file, no passphrase)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil {
+		return usageErr(stderr, "usage: memorai restore <file> [--force]   (or memorai restore --check)")
+	}
+	if *check {
+		if len(pos) != 0 {
+			return usageErr(stderr, "usage: memorai restore --check   (no file)")
+		}
+		home := store.Home()
+		d, err := openDB(home)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		defer d.Close()
+		rep, err := backup.Reconcile(d, home)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		printReport(stdout, rep)
+		if len(rep.ReposMissing) > 0 || len(rep.Unresolved) > 0 {
+			return 1
+		}
+		return 0
+	}
+	if len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai restore <file> [--force]   (or memorai restore --check)")
+	}
+	passes, err := passphrases(1, stderr)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	rep, err := backup.Restore(pos[0], store.Home(), passes[0], *force)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	printReport(stdout, rep)
+	return 0
+}
+
+// printReport prints the restore report: one line per found repo
+// (its new path), per missing repo, per unresolved piece of
+// evidence, and the differing config keys when the home kept its own
+// config.
+func printReport(stdout io.Writer, rep backup.Report) {
+	for _, r := range rep.ReposFound {
+		fmt.Fprintf(stdout, "repo found: %s\n", r)
+	}
+	for _, r := range rep.ReposMissing {
+		fmt.Fprintf(stdout, "repo missing: %s\n", r)
+	}
+	for _, u := range rep.Unresolved {
+		fmt.Fprintf(stdout, "unresolved: %s\n", u)
+	}
+	if len(rep.ConfigDiffs) > 0 {
+		fmt.Fprintf(stdout, "config: kept the home's config.json (differing keys: %s)\n", strings.Join(rep.ConfigDiffs, ", "))
+	}
 }
