@@ -13,8 +13,11 @@ package recall
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -24,6 +27,8 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
 )
 
 // newDB opens a fresh database for the test and closes it on
@@ -75,7 +80,7 @@ func TestQueryScopeIsolation(t *testing.T) {
 		Text: "the shared handbook", SourceClass: "S1",
 		Evidence: evidence("stated globally")}, now0)
 
-	answers, err := Query(d, "password", []string{"global", repoB}, 10)
+	answers, err := Query(d, "password", []string{"global", repoB}, 10, nil)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -85,7 +90,7 @@ func TestQueryScopeIsolation(t *testing.T) {
 		}
 	}
 	// An in-scope hit still comes back through the same query.
-	answers, err = Query(d, "handbook", []string{"global", repoB}, 10)
+	answers, err = Query(d, "handbook", []string{"global", repoB}, 10, nil)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -120,7 +125,7 @@ func TestQueryFindsDecisionByReasonWithChain(t *testing.T) {
 
 	// "faster" appears only in the current row's reason — not in
 	// the key, choice, question or earlier rows.
-	answers, err := Query(d, "faster", []string{"global"}, 10)
+	answers, err := Query(d, "faster", []string{"global"}, 10, nil)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -160,7 +165,7 @@ func TestQueryFindsDecisionByQuestion(t *testing.T) {
 		Reason: "latency budget", SourceClass: "S1",
 		Evidence: evidence("stated")}, now0)
 
-	answers, err := Query(d, "should", []string{"global"}, 10)
+	answers, err := Query(d, "should", []string{"global"}, 10, nil)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -181,7 +186,7 @@ func TestRenderReasonNotRecorded(t *testing.T) {
 		Text: "5m", Question: "how long do we cache?", Reason: "",
 		SourceClass: "S1", Evidence: evidence("user config")}, now0)
 
-	answers, err := Query(d, "cache.ttl", []string{"global"}, 10)
+	answers, err := Query(d, "cache.ttl", []string{"global"}, 10, nil)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -354,7 +359,7 @@ func TestQueryRedactsSecrets(t *testing.T) {
 		t.Fatalf("hand edit: %v", err)
 	}
 
-	answers, err := Query(d, "launch", []string{"global"}, 10)
+	answers, err := Query(d, "launch", []string{"global"}, 10, nil)
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -367,5 +372,95 @@ func TestQueryRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(s, "[hidden]") {
 		t.Fatalf("render does not redact the secret:\n%s", s)
+	}
+}
+
+// sha256Hex is data's fingerprint in the format the store records.
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// TestQueryEvidenceStatus (phase 1, task 5): a query given a
+// resolver fills Answer.EvidenceStatus in the evidence's own order,
+// and Render appends " [<status>]" to each evidence line whose
+// status is not ok. A query without a resolver — the tests and the
+// brief — resolves nothing: no statuses, no brackets.
+func TestQueryEvidenceStatus(t *testing.T) {
+	d := newDB(t)
+	var repoC = "repo:" + strings.Repeat("c", 40)
+	repoDir := t.TempDir()
+	content := []byte("use the main branch\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "rule.md"), content, 0o644); err != nil {
+		t.Fatalf("write rule.md: %v", err)
+	}
+	res := &resolve.Resolver{
+		Repos:    map[string]repos.Repo{repoC: {ID: repoC, Path: repoDir}},
+		Sessions: resolve.SessionIndex{},
+		Home:     t.TempDir(),
+	}
+	mustAdd(t, d, records.Record{Kind: "note", Key: "evid.status", Scope: "global",
+		Text: "check the statuses", SourceClass: "S2",
+		Evidence: []facts.Evidence{
+			{Kind: "statement", Summary: "stated part"},
+			{Kind: "repo_file", RepoID: repoC, RelPath: "rule.md",
+				Fingerprint: sha256Hex(content), Summary: "in rule.md"},
+			{Kind: "repo_file", RepoID: repoC, RelPath: "rule.md",
+				Fingerprint: sha256Hex([]byte("changed text\n")), Summary: "changed rule.md"},
+			{Kind: "session", Adapter: "codex",
+				SessionFP: "codex:99999999-8888-4777-8666-555544443333", Summary: "from a session"},
+			{Kind: "repo_file", RepoID: "repo:" + strings.Repeat("d", 40), RelPath: "doc.md",
+				Summary: "in a lost repo"},
+		}}, now0)
+
+	answers, err := Query(d, "evid.status", []string{"global"}, 10, res)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(answers) != 1 || answers[0].Record == nil {
+		t.Fatalf("Query returned %d answers, want the evid.status note", len(answers))
+	}
+	a := answers[0]
+	want := []resolve.Status{
+		resolve.OK, resolve.OK, resolve.Stale, resolve.SourceGone, resolve.Unresolved,
+	}
+	if len(a.EvidenceStatus) != len(want) {
+		t.Fatalf("EvidenceStatus has %d entries, want %d", len(a.EvidenceStatus), len(want))
+	}
+	for i := range want {
+		if a.EvidenceStatus[i] != want[i] {
+			t.Errorf("EvidenceStatus[%d] = %q, want %q", i, a.EvidenceStatus[i], want[i])
+		}
+	}
+	s := Render(a)
+	for _, line := range []string{
+		"evidence: stated part",
+		"evidence: in rule.md",
+		"evidence: changed rule.md [stale]",
+		"evidence: from a session [source-gone]",
+		"evidence: in a lost repo [unresolved]",
+	} {
+		if !strings.Contains(s, line) {
+			t.Errorf("render lacks %q:\n%s", line, s)
+		}
+	}
+
+	// Without a resolver nothing is resolved and no status bracket
+	// appears (the tests and the brief run the query this way).
+	plain, err := Query(d, "evid.status", []string{"global"}, 10, nil)
+	if err != nil {
+		t.Fatalf("Query (no resolver): %v", err)
+	}
+	if len(plain) != 1 {
+		t.Fatalf("Query (no resolver) returned %d answers, want 1", len(plain))
+	}
+	if plain[0].EvidenceStatus != nil {
+		t.Errorf("EvidenceStatus = %v, want nil without a resolver", plain[0].EvidenceStatus)
+	}
+	ps := Render(plain[0])
+	for _, tok := range []string{"[stale]", "[source-gone]", "[unresolved]"} {
+		if strings.Contains(ps, tok) {
+			t.Errorf("render without a resolver carries %q:\n%s", tok, ps)
+		}
 	}
 }

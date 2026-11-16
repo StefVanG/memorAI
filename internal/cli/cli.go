@@ -28,6 +28,7 @@ import (
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
@@ -716,7 +717,14 @@ func runQuery(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	answers, err := recall.Query(d, text, scopes, queryLimit)
+	// The resolver is built once per command (phase 1, task 5): the
+	// tracked repos, the session index from the configured history
+	// roots (file names only) and the user's home folder.
+	res, err := resolve.NewResolver(d, store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	answers, err := recall.Query(d, text, scopes, queryLimit, res)
 	if err != nil {
 		return fail(err, stderr)
 	}

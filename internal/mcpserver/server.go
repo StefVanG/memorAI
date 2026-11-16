@@ -35,6 +35,7 @@ import (
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
@@ -174,7 +175,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_query",
 		Description: "Answer from the stored memory: an exact key match first, then the full-text records search and the fact keys and values, scoped to global and the repo this session runs in. Decisions and lessons carry their full chain of earlier versions.",
-	}, queryHandler(d, scopes))
+	}, queryHandler(d, scopes, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_brief",
 		Description: "Report the standing memory of the session's scopes: the current rules, decisions and lessons with their citations, and the pending review count.",
@@ -644,13 +645,20 @@ type queryIn struct {
 // queryHandler answers a query from the store (design §4) in the
 // server's read scope: the rendered answers, one block each, redacted
 // by recall.Render — every line the store can be hand-edited through
-// secrets.Redact on the way out.
-func queryHandler(d *db.DB, scopes []string) mcp.ToolHandlerFor[queryIn, any] {
+// secrets.Redact on the way out. The resolver is built per call
+// (phase 1, task 5): it reads file names and a few files' hashes,
+// never history contents, so a query resolves every evidence it
+// returns.
+func queryHandler(d *db.DB, scopes []string, home string) mcp.ToolHandlerFor[queryIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in queryIn) (*mcp.CallToolResult, any, error) {
 		if in.Text == "" {
 			return nil, nil, fmt.Errorf("memorai: query: text is required")
 		}
-		answers, err := recall.Query(d, in.Text, scopes, queryLimit)
+		res, err := resolve.NewResolver(d, home)
+		if err != nil {
+			return nil, nil, err
+		}
+		answers, err := recall.Query(d, in.Text, scopes, queryLimit, res)
 		if err != nil {
 			return nil, nil, err
 		}

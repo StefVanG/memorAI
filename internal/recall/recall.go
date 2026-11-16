@@ -24,6 +24,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 )
@@ -64,6 +65,12 @@ type Answer struct {
 	Record      *records.Record
 	Fact        *facts.Fact
 	Chain       []records.Record
+	// EvidenceStatus is the resolved state of each evidence, in the
+	// evidence's own order (phase 1, task 5): filled by Query when
+	// it is given a resolver, nil when the resolver is nil (the
+	// tests and the brief). Render appends " [<status>]" to each
+	// evidence line whose status is not ok.
+	EvidenceStatus []resolve.Status
 }
 
 // Query answers text against the store, in three passes:
@@ -79,12 +86,30 @@ type Answer struct {
 // The passes are de-duplicated — a record by (kind, key, scope), a
 // fact by key — and the result is at most limit. Every pass
 // filters by scope before limiting.
-func Query(d *db.DB, text string, scopes []string, limit int) ([]Answer, error) {
+//
+// When res is non-nil, each answer's evidence is resolved against
+// it (Answer.EvidenceStatus, in the evidence's own order) and Render
+// marks the non-ok lines; nil resolves nothing (the tests and the
+// brief) (phase 1, task 5).
+func Query(d *db.DB, text string, scopes []string, limit int, res *resolve.Resolver) ([]Answer, error) {
 	if limit <= 0 || len(scopes) == 0 {
 		return nil, nil
 	}
 	var out []Answer
 	seen := map[string]bool{}
+	// evidenceStatuses resolves the answer's evidence in the
+	// evidence's own order when a resolver was given; nil = do not
+	// resolve (the tests and the brief).
+	evidenceStatuses := func(ev []facts.Evidence) []resolve.Status {
+		if res == nil || len(ev) == 0 {
+			return nil
+		}
+		st := make([]resolve.Status, len(ev))
+		for i := range ev {
+			st[i] = res.Resolve(ev[i])
+		}
+		return st
+	}
 	addRecord := func(r records.Record) error {
 		id := r.Kind + "\x00" + r.Key + "\x00" + r.Scope
 		if seen[id] {
@@ -93,7 +118,7 @@ func Query(d *db.DB, text string, scopes []string, limit int) ([]Answer, error) 
 		seen[id] = true
 		a := Answer{Kind: r.Kind, Key: r.Key, Scope: r.Scope, Text: r.Text,
 			Status: r.Status, SourceClass: r.SourceClass, ValidFrom: r.ValidFrom,
-			Record: &r}
+			Record: &r, EvidenceStatus: evidenceStatuses(r.Evidence)}
 		var err error
 		a.Chain, err = chain(d, r)
 		if err != nil {
@@ -109,7 +134,8 @@ func Query(d *db.DB, text string, scopes []string, limit int) ([]Answer, error) 
 		seen["fact\x00"+f.Key] = true
 		out = append(out, Answer{Kind: "fact", Key: f.Key, Scope: f.Scope,
 			Text: f.Value, Status: f.Status, SourceClass: f.SourceClass,
-			ValidFrom: f.ValidFrom, Fact: &f})
+			ValidFrom: f.ValidFrom, Fact: &f,
+			EvidenceStatus: evidenceStatuses(f.Evidence)})
 	}
 
 	// Pass 1: the exact key. Current (kind, key, scope) rows only,
@@ -242,7 +268,7 @@ func Render(a Answer) string {
 			field(&b, "text", r.Text)
 		}
 		for i := range r.Evidence {
-			evidenceLine(&b, r.Evidence[i])
+			evidenceLine(&b, r.Evidence[i], a.EvidenceStatus, i)
 		}
 		// Each earlier row of the chain (the current row is the
 		// last one and was rendered above): when it left the
@@ -260,7 +286,7 @@ func Render(a Answer) string {
 	if f := a.Fact; f != nil {
 		field(&b, "value", f.Value)
 		for i := range f.Evidence {
-			evidenceLine(&b, f.Evidence[i])
+			evidenceLine(&b, f.Evidence[i], a.EvidenceStatus, i)
 		}
 	}
 	return b.String()
@@ -272,11 +298,17 @@ func field(b *strings.Builder, label, value string) {
 }
 
 // evidenceLine appends one "evidence: <summary>" line, flagged as
-// the agent's account when the evidence is one.
-func evidenceLine(b *strings.Builder, e facts.Evidence) {
+// the agent's account when the evidence is one, and carries the
+// resolved status in brackets when it was resolved and is not ok
+// (phase 1, task 5): a non-ok status is information the reader
+// needs, an ok one is the normal case.
+func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Status, i int) {
 	b.WriteString("evidence: " + secrets.Redact(e.Summary))
 	if e.AgentsAccount {
 		b.WriteString(" (agent's account)")
+	}
+	if i < len(statuses) && statuses[i] != "" && statuses[i] != resolve.OK {
+		b.WriteString(" [" + string(statuses[i]) + "]")
 	}
 	b.WriteString("\n")
 }
