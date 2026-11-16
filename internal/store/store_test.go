@@ -320,6 +320,47 @@ func TestLoadConfigReviewerAgentDefault(t *testing.T) {
 	}
 }
 
+// TestLoadConfigReviewFallbackMinutesDefault: review_fallback_minutes
+// is 15 by default (an item open at least that long may be decided by
+// the configured reviewer agent, design §6), 0 turns the fallback off,
+// a config that carries it is read back unchanged, and a negative
+// value is a config error naming the key.
+func TestLoadConfigReviewFallbackMinutesDefault(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ReviewFallbackMinutes != 15 {
+		t.Errorf("ReviewFallbackMinutes = %d, want 15 by default", cfg.ReviewFallbackMinutes)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"review_fallback_minutes\": 30\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (review_fallback_minutes): %v", err)
+	}
+	if cfg.ReviewFallbackMinutes != 30 {
+		t.Errorf("ReviewFallbackMinutes = %d, want 30", cfg.ReviewFallbackMinutes)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"review_fallback_minutes\": -1\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	_, err = LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted a negative review_fallback_minutes; want a config error")
+	}
+	if !strings.Contains(err.Error(), "review_fallback_minutes") {
+		t.Fatalf("error %q does not name the key", err)
+	}
+}
+
 // TestLoadConfigReviewMaxAgeDaysDefault: review_max_age_days is 7 by
 // default (an open review item older than that moves to the
 // summary's "Needs your eye" list, design §6), and a config that

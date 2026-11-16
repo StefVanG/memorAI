@@ -484,10 +484,11 @@ func TestConcurrentAddSameKeySerializes(t *testing.T) {
 
 // TestMigration2KeepsFacts: a database created at schema version 1
 // (only migration 1, with a stored fact and an open fact review item)
-// opened by the new code runs migration 2 and keeps everything: the
-// fact is intact, the item is intact with target 'fact', and the
-// version is 2. The version-1 file is built by hand with a plain
-// database/sql connection, from the exported migration-1 SQL.
+// opened by the new code runs the pending migrations (2 and 3) and
+// keeps everything: the fact is intact, the item is intact with
+// target 'fact', and the version is current. The version-1 file is
+// built by hand with a plain database/sql connection, from the
+// exported migration-1 SQL.
 func TestMigration2KeepsFacts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "memorai.db")
 	raw, err := sql.Open("sqlite", path)
@@ -522,8 +523,8 @@ func TestMigration2KeepsFacts(t *testing.T) {
 	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3 (migrations 2 and 3 applied)", version)
 	}
 	f, err := facts.Get(d, "app.port")
 	if err != nil {

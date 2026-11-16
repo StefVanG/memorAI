@@ -127,6 +127,12 @@ ALTER TABLE review_items ADD COLUMN base_row INTEGER NOT NULL DEFAULT 0;
 DROP INDEX review_open;
 CREATE UNIQUE INDEX review_open ON review_items(target, fact_key, scope) WHERE state='open';
 `,
+	`
+CREATE TABLE settings(
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

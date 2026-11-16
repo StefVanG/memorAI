@@ -307,6 +307,25 @@ func TestListsEveryTool(t *testing.T) {
 	}
 }
 
+// TestNoUnattendedMCPTool: unattended mode is user-only, from the
+// CLI (design §6): the MCP tool list carries nothing named
+// *unattended* — an agent can never switch itself into the ability
+// to decide review items.
+func TestNoUnattendedMCPTool(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if strings.Contains(tool.Name, "unattended") {
+			t.Fatalf("tool %q exposes unattended mode over MCP; only the CLI may switch it", tool.Name)
+		}
+	}
+}
+
 // TestProposeStatedReportsStaleCopies: an origin stated proposal
 // stores the fact immediately and reports the registered copy: the
 // stored value is stated-unverified (phase 0 cannot verify), so the
@@ -918,14 +937,16 @@ func TestDecisionSaidByAgentQueued(t *testing.T) {
 	}
 }
 
-// TestProposerCannotApproveOwnRecord (Review Focus 2): an agent's own
-// proposal is refused to the same client name — even in a second
-// session, identity is recorded, not authenticated (design §6) — and
-// allowed to a different session that runs inside the item's repo.
+// TestProposerCannotApproveOwnRecord (Review Focus 2, task 8 rule): an
+// agent's own proposal is refused to the same client name — even in a
+// second session, identity is recorded, not authenticated (design §6)
+// — and the item waits for the user: scope no longer matters for
+// deciding, so a second party in the repo is refused too, until the
+// configured reviewer agent decides it while the user is away.
 func TestProposerCannotApproveOwnRecord(t *testing.T) {
 	home, repoPath, d := newEnv(t)
-	// The server runs inside the temp repo, so repo-scoped items
-	// are decidable from a second session.
+	// The server runs inside the temp repo: scope repo resolves
+	// against it for writing; deciding ignores the scope.
 	ca, ctx := connectAs(t, home, repoPath, "a", d)
 
 	text, isErr := callTool(t, ctx, ca, "memorai_rule", map[string]any{
@@ -945,8 +966,8 @@ func TestProposerCannotApproveOwnRecord(t *testing.T) {
 	id := fmt.Sprintf("rule-%d", items[0].ID)
 
 	// The second session with the same client name is still the
-	// proposer: the refusal is by recorded name, not by some
-	// authenticated identity.
+	// proposer: with no reviewer agent configured, the item waits
+	// for the user, and the refusal says so.
 	cb, ctxB := connectAs(t, home, repoPath, "a", d)
 	text, isErr = callTool(t, ctxB, cb, "memorai_review_approve", map[string]any{
 		"id": id, "checked": "checked the lint config",
@@ -954,20 +975,37 @@ func TestProposerCannotApproveOwnRecord(t *testing.T) {
 	if !isErr {
 		t.Fatalf("the proposer approved its own rule: %s", text)
 	}
-	if !strings.Contains(text, "the proposer of a change cannot approve it") {
-		t.Fatalf("refusal %q does not name the self-approval", text)
+	if !strings.Contains(text, "this item waits for the user") {
+		t.Fatalf("refusal %q does not say the item waits for the user", text)
 	}
 	if _, err := records.Get(d, "rule", "style.tabs", "repo:"+rootID(t, repoPath)); err == nil {
 		t.Fatal("the rule was stored, want it still pending after a refused approval")
 	}
 
-	// A second party inside the repo is allowed.
+	// A second party inside the repo is not enough on its own (task
+	// 8 rule): the item still waits for the user.
 	cc, ctxC := connectAs(t, home, repoPath, "b", d)
 	text, isErr = callTool(t, ctxC, cc, "memorai_review_approve", map[string]any{
 		"id": id, "checked": "checked the lint config",
 	})
+	if !isErr {
+		t.Fatalf("an in-repo second party approved without being the reviewer agent: %s", text)
+	}
+	if !strings.Contains(text, "this item waits for the user") {
+		t.Fatalf("refusal %q does not say the item waits for the user", text)
+	}
+
+	// The reviewer agent, while the user is away (unattended), decides it.
+	setReviewerAgent(t, home, "b")
+	now := time.Now()
+	if err := review.SetUnattended(d, now.Add(time.Hour), now); err != nil {
+		t.Fatalf("review.SetUnattended: %v", err)
+	}
+	text, isErr = callTool(t, ctxC, cc, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked the lint config",
+	})
 	if isErr {
-		t.Fatalf("approval by the second party failed: %s", text)
+		t.Fatalf("approval by the reviewer agent failed: %s", text)
 	}
 	if !strings.Contains(text, "approved: "+id) {
 		t.Fatalf("approval reply %q does not confirm the approval", text)
@@ -1037,11 +1075,13 @@ func TestReviewShowReturnsTheDetail(t *testing.T) {
 	}
 }
 
-// TestGlobalItemNeedsReviewerAgent: a global item is decidable only
-// by the user (CLI) or the configured reviewer agent: with
-// reviewer_agent empty every MCP session is refused, and setting it
-// to a session's client name allows exactly that session.
-func TestGlobalItemNeedsReviewerAgent(t *testing.T) {
+// TestReviewerAgentDecidesWhileUserAway: the task 8 rule — the user
+// first, the configured reviewer agent as backup: with reviewer_agent
+// empty every MCP session is refused; a fresh item waits for the
+// user even for the configured reviewer agent until the user is away
+// (unattended mode); while the user is away, the reviewer agent
+// decides and every other client stays refused.
+func TestReviewerAgentDecidesWhileUserAway(t *testing.T) {
 	home, _, d := newEnv(t)
 	cA, ctxA := connectAs(t, home, t.TempDir(), "a", d)
 
@@ -1059,31 +1099,48 @@ func TestGlobalItemNeedsReviewerAgent(t *testing.T) {
 	id := fmt.Sprintf("note-%d", items[0].ID)
 
 	cB, ctxB := connectAs(t, home, t.TempDir(), "b", d)
-	// reviewer_agent is empty: no MCP session may approve a global
-	// item.
+	// reviewer_agent is empty: no MCP session may decide the item.
 	text, isErr = callTool(t, ctxB, cB, "memorai_review_approve", map[string]any{
 		"id": id, "checked": "checked with the user",
 	})
 	if !isErr {
-		t.Fatalf("b approved a global item with reviewer_agent empty: %s", text)
+		t.Fatalf("b decided a global item with reviewer_agent empty: %s", text)
 	}
-	if !strings.Contains(text, "this item needs the user or the reviewer agent") {
-		t.Fatalf("refusal %q does not name the reviewer agent", text)
+	if !strings.Contains(text, "this item waits for the user") {
+		t.Fatalf("refusal %q does not say the item waits for the user", text)
 	}
 
-	// Configure b as the reviewer agent: b may approve now.
+	// Configure b as the reviewer agent: a fresh item still waits
+	// for the user — the user is present and the fallback has not
+	// run, so the refusal names the reviewer agent's two windows.
 	setReviewerAgent(t, home, "b")
 	text, isErr = callTool(t, ctxB, cB, "memorai_review_approve", map[string]any{
 		"id": id, "checked": "checked with the user",
 	})
+	if !isErr {
+		t.Fatalf("b decided a fresh item while the user is present: %s", text)
+	}
+	if !strings.Contains(text, "the reviewer agent may decide it after 15 minutes or while the user is away") {
+		t.Fatalf("refusal %q does not name the reviewer agent's two windows", text)
+	}
+
+	// The user says away (unattended): b may decide now.
+	now := time.Now()
+	if err := review.SetUnattended(d, now.Add(time.Hour), now); err != nil {
+		t.Fatalf("review.SetUnattended: %v", err)
+	}
+	text, isErr = callTool(t, ctxB, cB, "memorai_review_approve", map[string]any{
+		"id": id, "checked": "checked with the user",
+	})
 	if isErr {
-		t.Fatalf("the reviewer agent was refused: %s", text)
+		t.Fatalf("the reviewer agent was refused while the user is away: %s", text)
 	}
 	if !strings.Contains(text, "approved: "+id) {
 		t.Fatalf("approval reply %q does not confirm the approval", text)
 	}
 
-	// a (a different client name) is still refused on a fresh item.
+	// a (a different client name) is still refused on a fresh item,
+	// unattended or not.
 	if text, isErr := callTool(t, ctxA, cA, "memorai_note", map[string]any{
 		"key": "app.maintainer", "text": "maintained by the platform team", "scope": "global",
 		"said_by": "agent", "evidence": "guessed from the repo",
@@ -1099,18 +1156,19 @@ func TestGlobalItemNeedsReviewerAgent(t *testing.T) {
 		"id": id2, "checked": "checked with the user",
 	})
 	if !isErr {
-		t.Fatalf("a approved a global item that needs the reviewer agent: %s", text)
+		t.Fatalf("a decided an item that needs the reviewer agent: %s", text)
 	}
-	if !strings.Contains(text, "this item needs the user or the reviewer agent") {
-		t.Fatalf("refusal %q does not name the reviewer agent", text)
+	if !strings.Contains(text, "the reviewer agent may decide it after 15 minutes or while the user is away") {
+		t.Fatalf("refusal %q does not name the reviewer agent's two windows", text)
 	}
 }
 
 // TestFactProposalRecordsClientName: the fact proposal path records
 // the real client name as proposer (it used to record a flat "mcp"
 // for everyone), so the self-approval refusal holds for fact items
-// too: with the proposer made the reviewer agent, only the
-// self-approval rule can refuse.
+// too: with the proposer made the reviewer agent and unattended mode
+// on, the routing rule lets the decision through to review.Approve,
+// where only the proposer rule can refuse it.
 func TestFactProposalRecordsClientName(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
@@ -1130,6 +1188,13 @@ func TestFactProposalRecordsClientName(t *testing.T) {
 		t.Fatalf("proposer = %q, want the client name a", items[0].Proposer)
 	}
 	setReviewerAgent(t, home, "a")
+	// The item is fresh and the user is present: without unattended
+	// mode the routing rule would refuse first, so switch it on to
+	// reach the proposer rule — the point of this test.
+	now := time.Now()
+	if err := review.SetUnattended(d, now.Add(time.Hour), now); err != nil {
+		t.Fatalf("review.SetUnattended: %v", err)
+	}
 	id := "fact-" + strconv.FormatInt(items[0].ID, 10)
 	text, isErr = callTool(t, ctx, cs, "memorai_review_approve", map[string]any{
 		"id": id, "checked": "checked with the user",

@@ -1352,6 +1352,109 @@ func TestSummaryNeedsYourEye(t *testing.T) {
 	}
 }
 
+// TestSummaryDecidedForYou: after the change lines and before
+// "Needs your eye:", the summary reports every item decided in the
+// window by someone other than the user — the reviewer agent — one
+// line each: the id, the verb, the decider, the decision time, the
+// item's line and the checked note, with the way to reverse. Items
+// the user decided are the user's own and are not reported; with
+// nothing decided for the user, the section is absent.
+func TestSummaryDecidedForYou(t *testing.T) {
+	home, _, now := mainEnv(t)
+	d := openDB(t, home)
+
+	codex, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "cache.ttl", Kind: "service", Value: "5m", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("review.Propose (codex): %v", err)
+	}
+	user, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "db.host", Kind: "service", Value: "db1", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("review.Propose (user): %v", err)
+	}
+	codex2, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "app.timeout", Kind: "service", Value: "30s", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now.Add(-3*time.Hour))
+	if err != nil {
+		t.Fatalf("review.Propose (codex reject): %v", err)
+	}
+
+	// Nothing decided yet: no section.
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"summary"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("summary (all open) exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), "Decided for you by the reviewer agent:") {
+		t.Fatalf("summary with no one-decided items carries the decided section:\n%s", out.String())
+	}
+
+	decidedAt := now.Add(-30 * time.Minute)
+	if err := review.Approve(d, "codex", "checked the notes", codex.ID, decidedAt); err != nil {
+		t.Fatalf("review.Approve (codex): %v", err)
+	}
+	if err := review.Approve(d, "user", "verified at the terminal", user.ID, now.Add(-20*time.Minute)); err != nil {
+		t.Fatalf("review.Approve (user): %v", err)
+	}
+	if err := review.Reject(d, "codex", "no evidence for the value", codex2.ID, now.Add(-10*time.Minute)); err != nil {
+		t.Fatalf("review.Reject (codex): %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"summary"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("summary exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	header := "Decided for you by the reviewer agent:"
+	if !strings.Contains(s, header) {
+		t.Fatalf("summary lacks the decided section:\n%s", s)
+	}
+	// The section sits after the change lines, before "Needs your
+	// eye:" — cut it there for the assertions below.
+	dec := s[strings.Index(s, header):]
+	if i := strings.Index(dec, "Needs your eye:"); i >= 0 {
+		dec = dec[:i]
+	}
+	// The approved item: the id, the verb, the decider, the decision
+	// time (UTC RFC3339, as stored), the item's line, the checked
+	// note.
+	wantID := "fact-" + strconv.FormatInt(codex.ID, 10)
+	if !strings.Contains(dec, wantID+" approved by codex") {
+		t.Fatalf("decided section lacks the approved line:\n%s", dec)
+	}
+	if !strings.Contains(dec, "at "+decidedAt.UTC().Format(time.RFC3339)+":") {
+		t.Fatalf("decided section lacks the stored decision time:\n%s", dec)
+	}
+	if !strings.Contains(dec, "cache.ttl = 5m (proposed by an agent, guessed in session)") {
+		t.Fatalf("decided section lacks the item's line:\n%s", dec)
+	}
+	if !strings.Contains(dec, "— checked: checked the notes") {
+		t.Fatalf("decided section lacks the checked note:\n%s", dec)
+	}
+	// The rejected item: the verb switches, the note is the reason.
+	if !strings.Contains(dec, "fact-"+strconv.FormatInt(codex2.ID, 10)+" rejected by codex") {
+		t.Fatalf("decided section lacks the rejected line:\n%s", dec)
+	}
+	if !strings.Contains(dec, "— checked: no evidence for the value") {
+		t.Fatalf("decided section lacks the rejection note:\n%s", dec)
+	}
+	// The user's own decision is not reported as decided for the user.
+	if strings.Contains(dec, "db.host") {
+		t.Fatalf("the user-decided item is listed under the decided section:\n%s", dec)
+	}
+	// The way to reverse.
+	wantReverse := "To reverse one, record the previous version again (memorai record history shows it); memorai undo comes in a later phase."
+	if !strings.Contains(s, wantReverse) {
+		t.Fatalf("summary lacks the reversal line:\n%s", s)
+	}
+}
+
 // resolvedBinary is the absolute path of the running test binary,
 // symlinks resolved — the same resolution memorai setup applies to
 // the running memorai binary, so the expected registration is built
@@ -1446,5 +1549,92 @@ func TestSetupUnknownAgent(t *testing.T) {
 	errOut.Reset()
 	if rc := cli.Run([]string{"setup"}, &out, &errOut, time.Now()); rc != 2 {
 		t.Fatalf("setup (no agent) exited %d, want 2 (usage): %s", rc, errOut.String())
+	}
+}
+
+// TestUnattendedCLI: memorai unattended until <HH:MM> switches the
+// mode on at the next occurrence of the wall-clock time — today when
+// it is later, tomorrow when it already passed today — and prints it;
+// memorai unattended off switches it off; memorai unattended prints
+// the state (off when absent or expired); a malformed time is a usage
+// error, exit 2. Only the CLI exposes the mode (design §6).
+func TestUnattendedCLI(t *testing.T) {
+	loc := time.FixedZone("TestTZ", 0)
+	now := time.Date(2026, 11, 16, 10, 0, 0, 0, loc)
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	d := openDB(t, home)
+	const onLine = "unattended until %s (local); the reviewer agent may decide review items until then"
+
+	// A later wall-clock time: today.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended", "until", "23:00"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("unattended until exited %d: %s", rc, errOut.String())
+	}
+	if want := fmt.Sprintf(onLine, "2026-11-16 23:00") + "\n"; out.String() != want {
+		t.Fatalf("unattended until output = %q, want %q", out.String(), want)
+	}
+	until, on, err := review.Unattended(d, now)
+	if err != nil || !on || !until.Equal(time.Date(2026, 11, 16, 23, 0, 0, 0, loc)) {
+		t.Fatalf("Unattended = %v %v, want 2026-11-16 23:00 on (err %v)", until, on, err)
+	}
+	// No argument prints the state.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("unattended exited %d: %s", rc, errOut.String())
+	}
+	if want := fmt.Sprintf(onLine, "2026-11-16 23:00") + "\n"; out.String() != want {
+		t.Fatalf("unattended state output = %q, want %q", out.String(), want)
+	}
+	// An already-passed wall-clock time: tomorrow.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended", "until", "08:00"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("unattended until 08:00 exited %d: %s", rc, errOut.String())
+	}
+	if want := fmt.Sprintf(onLine, "2026-11-17 08:00") + "\n"; out.String() != want {
+		t.Fatalf("unattended until 08:00 output = %q, want %q (tomorrow)", out.String(), want)
+	}
+	// off switches the mode off.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended", "off"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("unattended off exited %d: %s", rc, errOut.String())
+	}
+	if out.String() != "unattended: off\n" {
+		t.Fatalf("unattended off output = %q, want \"unattended: off\"", out.String())
+	}
+	if _, on, err := review.Unattended(d, now); err != nil || on {
+		t.Fatalf("Unattended = %v %v after off, want off", on, err)
+	}
+	// The state prints off when the key is absent.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("unattended (absent) exited %d: %s", rc, errOut.String())
+	}
+	if out.String() != "unattended: off\n" {
+		t.Fatalf("unattended (absent) output = %q, want \"unattended: off\"", out.String())
+	}
+	// A malformed time is a usage error, exit 2, and changes nothing.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended", "until", "25:00"}, &out, &errOut, now); rc != 2 {
+		t.Fatalf("unattended until 25:00 exited %d, want 2 (usage): %s%s", rc, out.String(), errOut.String())
+	}
+	if _, on, err := review.Unattended(d, now); err != nil || on {
+		t.Fatalf("a malformed time changed the mode: %v %v", on, err)
+	}
+	// Unknown subcommands are usage errors too.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"unattended", "maybe"}, &out, &errOut, now); rc != 2 {
+		t.Fatalf("unattended maybe exited %d, want 2 (usage): %s%s", rc, out.String(), errOut.String())
 	}
 }

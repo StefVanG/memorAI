@@ -27,10 +27,16 @@ type Config struct {
 	GraduationThreshold int           `json:"graduation_threshold"`
 	PrivateTerms        []string      `json:"private_terms"`
 	History             []HistoryRoot `json:"history"`
-	// ReviewerAgent is the MCP client name allowed to approve global
-	// review items; empty (the default) means only the user, through
-	// the CLI, approves global items (design §6).
+	// ReviewerAgent is the MCP client name that may decide review
+	// items as a backup while the user is away (unattended mode or
+	// the fallback age); empty (the default) means only the user,
+	// through the CLI, decides them (design §6).
 	ReviewerAgent string `json:"reviewer_agent"`
+	// ReviewFallbackMinutes is how long an item may have been open
+	// (counted from its created_at) before the configured reviewer
+	// agent may decide it without unattended mode; 0 turns the
+	// fallback off. The default is 15 (design §6).
+	ReviewFallbackMinutes int `json:"review_fallback_minutes"`
 	// ReviewMaxAgeDays is the age at which an open review item moves
 	// to the summary's "Needs your eye" list: the queue must not pile
 	// up silently (design §6). Zero disables the aging; the default
@@ -51,8 +57,9 @@ type HistoryRoot struct {
 
 func defaultConfig() Config {
 	return Config{
-		GraduationThreshold: 10,
-		ReviewMaxAgeDays:    7,
+		GraduationThreshold:   10,
+		ReviewFallbackMinutes: 15,
+		ReviewMaxAgeDays:      7,
 		// The default history roots (docs/history-formats.md): one
 		// per installed agent, codex in its two locations.
 		History: []HistoryRoot{
@@ -69,13 +76,14 @@ func defaultConfig() Config {
 // an error, so a stale config fails loudly instead of being silently
 // ignored (docs/design.md §10).
 var configKeys = map[string]bool{
-	"roots":                true,
-	"live_config_dirs":     true,
-	"graduation_threshold": true,
-	"private_terms":        true,
-	"history":              true,
-	"reviewer_agent":       true,
-	"review_max_age_days":  true,
+	"roots":                   true,
+	"live_config_dirs":        true,
+	"graduation_threshold":    true,
+	"private_terms":           true,
+	"history":                 true,
+	"reviewer_agent":          true,
+	"review_fallback_minutes": true,
+	"review_max_age_days":     true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with
@@ -336,6 +344,11 @@ func LoadConfig(home string) (Config, error) {
 			return cfg, fmt.Errorf("memorai: config.json: history: %w", err)
 		}
 		cfg.History[i].Path = expanded
+	}
+	// The fallback age is a duration: a negative value is a config
+	// error, not a zero (0 already means "fallback off").
+	if cfg.ReviewFallbackMinutes < 0 {
+		return cfg, fmt.Errorf("memorai: config.json: review_fallback_minutes must not be negative (0 turns the fallback off)")
 	}
 	return cfg, nil
 }

@@ -67,7 +67,7 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		if id, err := repos.RootID(wd); err == nil {
 			scopes = append(scopes, "repo:"+id)
 		}
-		if b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes); err == nil && b != "" {
+		if b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, now); err == nil && b != "" {
 			lines = append(lines, strings.Split(strings.TrimRight(b, "\n"), "\n")...)
 		}
 	}

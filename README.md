@@ -10,11 +10,13 @@ agent-proposed values.
 store is SQLite with a transactional audit, the read-only history
 adapters report on agent sessions (docs/history-formats.md), records
 — notes, decisions, lessons and rules — are written from the CLI and
-the MCP server, with review routing: an agent's own idea is queued
-for a second party, never stored on its own word. Recall is in too:
+the MCP server, with review: an agent's own idea is queued and waits
+for you (or, while you are away, for the reviewer agent), never
+stored on its own word. Recall is in too:
 `query` and `brief` answer from the store (CLI and MCP), the rules
 ride in the MCP server's `instructions`, and `summary` reports what
-changed and what has been waiting. The memory is portable too:
+changed, what was decided for you and what has been waiting. The
+memory is portable too:
 `backup` writes an age-encrypted bundle of the whole data home, and
 `restore` installs it on another machine, re-resolving the repos and
 the evidence against the new paths.
@@ -114,6 +116,7 @@ memorai reject <id>
 memorai query <text> [--repo <path>]
 memorai brief [--repo <path>]
 memorai summary [--days N]
+memorai unattended [until <HH:MM> | off]
 memorai session-start
 memorai mcp
 memorai setup <agent>
@@ -160,14 +163,28 @@ memorai restore --check
 - `brief` prints the standing memory of the scope: the current rules,
   then the current decisions (newest first, at most 20) and lessons
   (at most 10), each as `- <key>: <text> [<evidence citation>]` — a
-  lesson's line is `- <key>: <tried> → <outcome> [<citation>]` — plus
-  the pending review count. It is bounded in bytes (8192 by default);
-  a brief that does not fit ends with `… more: run memorai query`.
+  lesson's line is `- <key>: <tried> → <outcome> [<citation>]` — then
+  what the reviewer agent decided for you in the last 7 days (the
+  approval model, below), plus the pending review count. It is
+  bounded in bytes (8192 by default); a brief that does not fit ends
+  with `… more: run memorai query`.
 - `summary [--days N]` (default 7) reports the memory changes of the
   window — one line per fact set and per record set or supersede,
-  from the audit table — and, under `Needs your eye:`, the open
-  review items older than `review_max_age_days`: a queue that has
-  been waiting gets your attention instead of piling up silently.
+  from the audit table — then, under `Decided for you by the
+  reviewer agent:`, the items the reviewer agent approved or rejected
+  in the window (the decider, the decision time, the checked note,
+  and the way to reverse one), and, under `Needs your eye:`, the
+  open review items older than `review_max_age_days`: a queue that
+  has been waiting gets your attention instead of piling up
+  silently.
+- `unattended [until <HH:MM> | off]` switches unattended mode on or
+  off: while it is on, the client named in `reviewer_agent` may
+  decide review items (the approval model, below). `until 23:00`
+  switches the mode on at the next 23:00 of your local zone —
+  tomorrow, if it already passed today — and prints the end time;
+  `off` switches it off; with no argument it prints the state (off
+  when absent or expired). It is yours to switch: there is no MCP
+  tool for it.
 - `setup <agent>` (claude-code, codex or qwen-code) prints the MCP
   registration for that agent — the `mcp add` command with the
   absolute path of the running binary, symlinks resolved — and the
@@ -227,9 +244,10 @@ An agent stores them through the MCP record tools —
   is queued for review (S3) as `queued for review: <kind>-<n>`.
 
 The queue is decided the way fact proposals are: by you at the CLI
-(`memorai approve|reject <id>`), or by a second party in the item's
-scope through `memorai_review_approve` / `memorai_review_reject` —
-never by the proposer (see the approval model).
+(`memorai approve|reject <id>`), at any time — or, while you are
+away, by the client named in `reviewer_agent` through
+`memorai_review_approve` / `memorai_review_reject` — never by the
+proposer (see the approval model).
 
 ## Recall
 
@@ -254,8 +272,10 @@ inside one.
   (only current, scoped rules — never a superseded one), then the
   current decisions (newest first, at most 20) and lessons (at most
   10), each line carrying its first evidence summary in brackets as
-  the citation, then the pending review count. It is capped in bytes;
-  what the cap cut stays reachable through `memorai query`.
+  the citation, then what the reviewer agent decided for you in the
+  last 7 days (the approval model, below), then the pending review
+  count. It is capped in bytes; what the cap cut stays reachable
+  through `memorai query`.
 - **Rules in the MCP instructions.** The MCP server's initialize
   response carries a fixed preamble — call `memorai_brief` at the
   start of a session and `memorai_query` before answering from
@@ -265,30 +285,46 @@ inside one.
   `memorai_brief` carries the rest.
 - **Summary.** `memorai summary` (default: the last 7 days) reports
   what changed in the window, one line per change from the audit
-  table, then the open review items older than
-  `review_max_age_days` under `Needs your eye:`.
+  table, then the items the reviewer agent decided for you under
+  `Decided for you by the reviewer agent:`, then the open review
+  items older than `review_max_age_days` under `Needs your eye:`.
 
 Every line these surfaces print goes through the secret redaction:
 a hand-edited store cannot leak through them.
 
 ## The approval model
 
-Every queued change is decided by a second party, never by its
-proposer. A `stated` fact proposal stores the fact and reports its
-stale copies or possible conflicts; an `inferred` fact proposal and
-every record an agent came up with itself are only queued.
-`memorai pending` lists the queue by id (`fact-<n>`, `note-<n>`,
-`decision-<n>`, `lesson-<n>`, `rule-<n>`); an id with the wrong
-target prefix is refused.
+You decide every item, at any time, at the CLI: `memorai
+approve|reject <id>`. The reviewer agent is your backup for when you
+are away — not a colleague with standing approval.
 
-The server's review tools decide too, under a scope rule: a
-repo-scoped item only from a server session running inside that repo;
-a global item only from the client named in `reviewer_agent` (empty:
-no MCP client may decide it, only you through the CLI). Approving
-also needs a `checked` note — what was actually checked. The
-proposer's client name is recorded on every item, and the proposer is
-refused in every path, even from a second session with the same
-name: identity is recorded, not authenticated.
+An MCP client may decide an item only when both hold: its name —
+the initialize `clientInfo.name`, recorded, not authenticated — is
+the client named in `reviewer_agent`, and you are away: unattended
+mode is on (`memorai unattended until <HH:MM>`, off with
+`memorai unattended off`, on until its end time) or the item has
+been open at least `review_fallback_minutes` (default 15; 0 turns
+the age fallback off). Otherwise the tool refuses with `this item
+waits for the user` — and, when `reviewer_agent` is set, tells you
+the reviewer agent may decide it after the fallback minutes or
+while you are away. Scope plays no part in deciding: a repo item
+and a global item wait for the same user.
+
+`reviewer_agent` is empty by default: with it empty, no MCP client
+may decide anything — only you, through the CLI. In his own config,
+Stef sets it to `codex`.
+
+The proposer is refused in every path, even from a second session
+with the same name: the reviewer agent's own proposals always wait
+for you. Approving also needs a `checked` note — what was actually
+checked.
+
+What the reviewer agent decides is not hidden from you: `memorai
+summary` reports every item it approved or rejected in the window
+under `Decided for you by the reviewer agent:` — the decider, the
+decision time, the checked note, and the way to reverse one (record
+the previous version again; `memorai record history` shows it). The
+session-start brief carries the same section, inside its byte cap.
 
 The no-self-approval guarantee is a property of the recorded
 identity, not of the machine: any process with a shell can run
@@ -319,7 +355,8 @@ mode serialises the writers. It is never pushed.
 | `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `history` | The agent-history roots `history survey` reads: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
-| `reviewer_agent` | The MCP client name allowed to approve global review items; empty (default) means only you, through the CLI, approve them. |
+| `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes`; empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
+| `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
@@ -354,11 +391,11 @@ prints a queued change in full — every field of the proposal, its
 evidence, and the current version it would replace — read-only, open
 to any client, redacted; it is how a decider sees what they approve.
 The server records the client's initialize
-name as its agent identity (the review rules apply to it), and
+name as its agent identity (the decision rule applies to it), and
 resolves the repo it runs in from its working directory once, at
-start-up: the record tools' `scope "repo"`, the repo-local approval
-rule and the recall scope (global plus that repo) all compare
-against it. Its initialize response also carries the recall
+start-up: the record tools' `scope "repo"` and the recall scope
+(global plus that repo) both compare against it. Its initialize
+response also carries the recall
 instructions: the preamble plus the current in-scope rules with
 their citation, so the rules reach the agent's context from the
 first message.
@@ -376,8 +413,9 @@ qwen mcp add -s user memorai /path/to/memorai mcp
 ## Session-start hook
 
 `memorai session-start` reports the brief for the working
-directory's scopes (the current rules, decisions and lessons, the
-pending count), then the open review items and the drift count, in
+directory's scopes (the current rules, decisions and lessons, what
+the reviewer agent decided for you, the pending count), then the
+open review items and the drift count, in
 at most 40 lines. It never fails a session: any error is one line
 on stdout and the exit code stays 0, so register it as a
 session-start hook as plain stdout.

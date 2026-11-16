@@ -8,15 +8,17 @@
 // clientInfo.name (empty → "mcp"): it is recorded, not authenticated
 // (design §6). A record the agent came up with itself (said_by agent)
 // is never stored: it is queued for review, and the review tools
-// memorai_review_approve / memorai_review_reject refuse the proposer
-// and apply the scope rule — a repo item only from a session inside
-// that repo, a global item only from the configured reviewer agent.
-// memorai_review_show is read-only and open to every client: it
-// returns the item's full detail, so a decider sees everything they
-// approve (design §6). The user can always decide every item through
-// the CLI (memorai approve|reject) instead. The server never writes a
+// memorai_review_approve / memorai_review_reject apply the decision
+// rule — the user decides every item at any time through the CLI; a
+// client may decide only when it is the configured reviewer agent and
+// the user is away (unattended mode on, or the item open at least
+// review_fallback_minutes), and the proposer of a change can never
+// approve it. memorai_review_show is read-only and open to every
+// client: it returns the item's full detail, so a decider sees
+// everything they approve (design §6). The server never writes a
 // target repo: a stated fact stores the value and reports its stale
-// copies, a queued change is decided by a second party.
+// copies, a queued change is decided by the user or, while the user
+// is away, by the reviewer agent.
 package mcpserver
 
 import (
@@ -48,10 +50,11 @@ import (
 // time: -ldflags "-X github.com/StefVanG/memorai/internal/mcpserver.Version=<v>"
 var Version = "dev"
 
-// reminder is what the pending report ends with: every item is
-// decidable by the user at the CLI or by a second party in the item's
-// scope, never by its proposer.
-const reminder = "Ask the user (memorai approve <id> or memorai reject <id>) or a second party in the item's scope (memorai_review_approve or memorai_review_reject); the proposer of a change cannot decide it"
+// reminder is what the pending report ends with: the user decides
+// every item at the CLI at any time; the reviewer agent may take an
+// item over only while the user is away; the proposer is refused
+// always.
+const reminder = "Ask the user (memorai approve <id> or memorai reject <id> — the user may decide at any time); the configured reviewer agent may decide it with memorai_review_approve or memorai_review_reject after the fallback minutes or while the user is away; the proposer of a change cannot decide it"
 
 // factIDRe is the shape of a valid fact ID (also a path component).
 var factIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
@@ -99,11 +102,13 @@ func Serve(home string) error {
 // (query, brief). workdir is
 // used once, at start-up, to find the repo the server runs in
 // (repos.RootID): scope repo resolves against that repo's root id,
-// the repo-local approval rule compares the item's scope to it, and
-// the read scope of the recall tools and of the initialize
+// and the read scope of the recall tools and of the initialize
 // instructions is global plus that repo. A workdir outside every
-// repo makes scope repo unavailable, makes the recall scope
-// global-only and leaves repo items undecided from this server.
+// repo makes scope repo unavailable and makes the recall scope
+// global-only. The decision rule does not look at the repo: the user
+// decides every item at any time through the CLI, and a client may
+// decide only when it is the configured reviewer agent and the user
+// is away (review.MayDecide).
 //
 // The server's initialize response carries the recall instructions:
 // the preamble plus the current in-scope rules with their citation
@@ -154,28 +159,28 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	}, pendingHandler(d))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_note",
-		Description: "Store a note. said_by user stores it directly (S1, your account flagged on the evidence); said_by agent queues it for review (S3) — an agent's own idea never becomes memory without a second party.",
+		Description: "Store a note. said_by user stores it directly (S1, your account flagged on the evidence); said_by agent queues it for review (S3) — an agent's own idea never becomes memory without a decision.",
 	}, recordToolHandler(d, serverRepo, "note"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_decision",
-		Description: "Store a decision (question, choice, optional reason). said_by user stores it directly (S1); said_by agent queues it for review (S3), which a second party must approve.",
+		Description: "Store a decision (question, choice, optional reason). said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
 	}, recordToolHandler(d, serverRepo, "decision"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_lesson",
-		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). said_by user stores it directly (S1); said_by agent queues it for review (S3), which a second party must approve.",
+		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
 	}, recordToolHandler(d, serverRepo, "lesson"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_rule",
-		Description: "Store a rule. said_by user stores it directly (S1); said_by agent queues it for review (S3), which a second party must approve.",
+		Description: "Store a rule. said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
 	}, recordToolHandler(d, serverRepo, "rule"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_approve",
-		Description: "Approve a queued change (id like decision-12, plus what you checked). Allowed only to a second party in the item's scope: a session inside the item's repo, or the configured reviewer agent for a global item. The proposer of a change cannot approve it.",
-	}, reviewApproveHandler(d, home, serverRepo))
+		Description: "Approve a queued change (id like decision-12, plus what you checked). Allowed only to the configured reviewer agent while the user is away — unattended mode on (memorai unattended until <HH:MM>) or the item open at least review_fallback_minutes; without reviewer_agent the item waits for the user. The proposer of a change cannot approve it.",
+	}, reviewApproveHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_reject",
-		Description: "Reject a queued change (id like decision-12, plus the reason). Same scope rule as memorai_review_approve.",
-	}, reviewRejectHandler(d, home, serverRepo))
+		Description: "Reject a queued change (id like decision-12, plus the reason). Same decision rule as memorai_review_approve.",
+	}, reviewRejectHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_show",
 		Description: "Show a queued change in full: every field of the proposal, its evidence, and the current version it would replace. Read-only, open to any client; the text is redacted.",
@@ -572,35 +577,12 @@ type reviewRejectIn struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// canDecide applies the review tools' scope rule (design §6): a repo
-// item is decidable from a server running inside that repo — any
-// second party; the proposer refusal is review.Approve's — and a
-// global item only by the configured reviewer agent. With
-// reviewer_agent empty, no MCP session decides a global item: only
-// the user, through the CLI.
-func canDecide(home, serverRepo, scope, decider string) error {
-	need := fmt.Errorf("memorai: this item needs the user or the reviewer agent")
-	if scope == "global" {
-		cfg, err := store.LoadConfig(home)
-		if err != nil {
-			return err
-		}
-		if cfg.ReviewerAgent != "" && cfg.ReviewerAgent == decider {
-			return nil
-		}
-		return need
-	}
-	if serverRepo != "" && scope == "repo:"+serverRepo {
-		return nil
-	}
-	return need
-}
-
 // reviewApproveHandler approves a queued change as the client of this
-// session: the scope rule must allow it (canDecide), the decider must
+// session: the decision rule must allow it (review.MayDecide — the
+// configured reviewer agent while the user is away), the decider must
 // say what was checked (checked required), and the proposer can never
 // approve (review.Approve enforces that).
-func reviewApproveHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[reviewApproveIn, any] {
+func reviewApproveHandler(d *db.DB, home string) mcp.ToolHandlerFor[reviewApproveIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in reviewApproveIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" {
 			return nil, nil, fmt.Errorf("memorai: approve: id is required")
@@ -612,8 +594,12 @@ func reviewApproveHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg, err := store.LoadConfig(home)
+		if err != nil {
+			return nil, nil, err
+		}
 		decider := clientName(req)
-		if err := canDecide(home, serverRepo, it.Scope, decider); err != nil {
+		if err := review.MayDecide(d, cfg, it, decider, time.Now()); err != nil {
 			return nil, nil, err
 		}
 		if err := review.Approve(d, decider, in.Checked, it.ID, time.Now()); err != nil {
@@ -624,9 +610,9 @@ func reviewApproveHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[
 }
 
 // reviewRejectHandler rejects a queued change as the client of this
-// session, if the scope rule allows it (canDecide). The reason is
-// recorded on the item, kept forever (design §4).
-func reviewRejectHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[reviewRejectIn, any] {
+// session, if the decision rule allows it (review.MayDecide). The
+// reason is recorded on the item, kept forever (design §4).
+func reviewRejectHandler(d *db.DB, home string) mcp.ToolHandlerFor[reviewRejectIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in reviewRejectIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" {
 			return nil, nil, fmt.Errorf("memorai: reject: id is required")
@@ -635,8 +621,12 @@ func reviewRejectHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[r
 		if err != nil {
 			return nil, nil, err
 		}
+		cfg, err := store.LoadConfig(home)
+		if err != nil {
+			return nil, nil, err
+		}
 		decider := clientName(req)
-		if err := canDecide(home, serverRepo, it.Scope, decider); err != nil {
+		if err := review.MayDecide(d, cfg, it, decider, time.Now()); err != nil {
 			return nil, nil, err
 		}
 		if err := review.Reject(d, decider, in.Reason, it.ID, time.Now()); err != nil {
@@ -714,7 +704,7 @@ func queryHandler(d *db.DB, scopes []string, home string) mcp.ToolHandlerFor[que
 // citations and the pending count, bounded in bytes.
 func briefHandler(d *db.DB, scopes []string) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-		b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes)
+		b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, time.Now())
 		if err != nil {
 			return nil, nil, err
 		}

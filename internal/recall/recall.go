@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
@@ -42,6 +43,11 @@ const instructionsMaxBytes = 4096
 // moreLine is the final line of a capped brief: it points at the
 // command that reaches what the cap cut.
 const moreLine = "… more: run memorai query"
+
+// decidedWindowDays is how far back the brief's "Decided for you by
+// the reviewer agent:" section reaches (phase 1, task 8): the same
+// 7 days as the summary's default window.
+const decidedWindowDays = 7
 
 // Preamble is the fixed first paragraph of the MCP instructions and
 // of the setup snippet (task 4): it tells an agent what to do with
@@ -315,15 +321,17 @@ func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Statu
 
 // Brief is the session-start report (design §3): the rules first,
 // then the current decisions (newest first, at most 20) and
-// lessons (newest first, at most 10), then the pending count. Each
-// line is the short form "- <key>: <text> [<first evidence
-// summary>]" — the citation on the same line (design §4: only
-// current, scoped rules go into the brief, with citations). The
-// output — headers, lines and the more line — never exceeds
-// maxBytes: a line is added only while there is still room for it
-// and for the more line, and the more line is appended when the
-// cap cut anything.
-func Brief(d *db.DB, scopes []string, maxBytes int) (string, error) {
+// lessons (newest first, at most 10), then what the reviewer agent
+// decided for the user in the last 7 days (DecidedByOthers — the
+// session-start brief says what happened while the agent was away),
+// then the pending count. Each line is the short form "- <key>:
+// <text> [<first evidence summary>]" — the citation on the same
+// line (design §4: only current, scoped rules go into the brief,
+// with citations). The output — headers, lines and the more line —
+// never exceeds maxBytes: a line is added only while there is still
+// room for it and for the more line, and the more line is appended
+// when the cap cut anything.
+func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, error) {
 	if len(scopes) == 0 {
 		return "", nil
 	}
@@ -360,6 +368,16 @@ func Brief(d *db.DB, scopes []string, maxBytes int) (string, error) {
 	addSection("Rules", rules)
 	addSection("Decisions", decisions)
 	addSection("Lessons", lessons)
+	decided, err := review.DecidedByOthers(d, now.Add(-decidedWindowDays*24*time.Hour))
+	if err != nil {
+		return "", err
+	}
+	if len(decided) > 0 {
+		all = append(all, "Decided for you by the reviewer agent:")
+		for i := range decided {
+			all = append(all, review.DecidedLine(decided[i]))
+		}
+	}
 	items, err := review.Open(d)
 	if err != nil {
 		return "", err

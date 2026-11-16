@@ -29,6 +29,7 @@ import (
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
+	"github.com/StefVanG/memorai/internal/review"
 )
 
 // newDB opens a fresh database for the test and closes it on
@@ -218,7 +219,7 @@ func TestBriefScopesAndCap(t *testing.T) {
 		Evidence: evidence("stated globally")}, now0)
 
 	// Without repo A's scope the repo rule is absent.
-	b, err := Brief(d, []string{"global"}, 8192)
+	b, err := Brief(d, []string{"global"}, 8192, now0)
 	if err != nil {
 		t.Fatalf("Brief: %v", err)
 	}
@@ -229,7 +230,7 @@ func TestBriefScopesAndCap(t *testing.T) {
 		t.Fatalf("brief lacks the global rule:\n%s", b)
 	}
 	// With it, present, with its citation.
-	b, err = Brief(d, []string{"global", repoA}, 8192)
+	b, err = Brief(d, []string{"global", repoA}, 8192, now0)
 	if err != nil {
 		t.Fatalf("Brief: %v", err)
 	}
@@ -244,7 +245,7 @@ func TestBriefScopesAndCap(t *testing.T) {
 			Text:        "rule number " + strconv.Itoa(i) + " with a little more text to fill the budget",
 			SourceClass: "S1", Evidence: evidence("stated")}, now0)
 	}
-	small, err := Brief(d, []string{"global", repoA}, 300)
+	small, err := Brief(d, []string{"global", repoA}, 300, now0)
 	if err != nil {
 		t.Fatalf("Brief (capped): %v", err)
 	}
@@ -270,13 +271,89 @@ func TestBriefLessonLineKeepsOutcome(t *testing.T) {
 		Text: "shell out to zstd", Outcome: "the binary is not installed",
 		SourceClass: "S1", Evidence: evidence("stated")}, now0)
 
-	b, err := Brief(d, []string{"global"}, 8192)
+	b, err := Brief(d, []string{"global"}, 8192, now0)
 	if err != nil {
 		t.Fatalf("Brief: %v", err)
 	}
 	want := "- zstd: shell out to zstd → the binary is not installed [stated]"
 	if !strings.Contains(b, want) {
 		t.Fatalf("brief lesson line lacks the outcome:\n%s", b)
+	}
+}
+
+// TestBriefDecidedForYouSection: the session-start brief carries the
+// same "Decided for you by the reviewer agent:" section as the
+// summary — the in-window items approved or rejected by someone
+// other than the user, one line each — inside the byte cap: the
+// section's lines are part of the capped stream, so a small budget
+// cuts them like any other line. Items the user decided are absent,
+// and a decision outside the window (7 days) is reported to no one.
+func TestBriefDecidedForYouSection(t *testing.T) {
+	d := newDB(t)
+	codex, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "cache.ttl", Kind: "service", Value: "5m", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now0.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("review.Propose: %v", err)
+	}
+	user, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "db.host", Kind: "service", Value: "db1", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now0.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("review.Propose (user): %v", err)
+	}
+	if err := review.Approve(d, "codex", "checked the notes", codex.ID, now0); err != nil {
+		t.Fatalf("review.Approve (codex): %v", err)
+	}
+	if err := review.Approve(d, "user", "verified at the terminal", user.ID, now0); err != nil {
+		t.Fatalf("review.Approve (user): %v", err)
+	}
+	// A decision 10 days old is outside the 7-day window.
+	old, err := review.Propose(d, "mcp", facts.Fact{
+		Key: "old.key", Kind: "service", Value: "1", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed long ago"}},
+	}, now0.Add(-12*24*time.Hour))
+	if err != nil {
+		t.Fatalf("review.Propose (old): %v", err)
+	}
+	if err := review.Approve(d, "codex", "checked long ago", old.ID, now0.Add(-10*24*time.Hour)); err != nil {
+		t.Fatalf("review.Approve (old): %v", err)
+	}
+
+	b, err := Brief(d, []string{"global"}, 8192, now0)
+	if err != nil {
+		t.Fatalf("Brief: %v", err)
+	}
+	header := "Decided for you by the reviewer agent:"
+	if !strings.Contains(b, header) {
+		t.Fatalf("brief lacks the decided section:\n%s", b)
+	}
+	if !strings.Contains(b, "fact-"+strconv.FormatInt(codex.ID, 10)+" approved by codex") {
+		t.Fatalf("brief lacks the decided line:\n%s", b)
+	}
+	if !strings.Contains(b, "— checked: checked the notes") {
+		t.Fatalf("brief lacks the checked note:\n%s", b)
+	}
+	if strings.Contains(b, "db.host") {
+		t.Fatalf("the user-decided item is listed in the brief:\n%s", b)
+	}
+	if strings.Contains(b, "old.key") {
+		t.Fatalf("the out-of-window decision is listed in the brief:\n%s", b)
+	}
+
+	// The section counts against the cap: a budget that fits the
+	// rules but not the section's lines cuts, with the more line.
+	small, err := Brief(d, []string{"global"}, 160, now0)
+	if err != nil {
+		t.Fatalf("Brief (capped): %v", err)
+	}
+	if len(small) > 160 {
+		t.Fatalf("capped brief is %d bytes, want at most 160:\n%s", len(small), small)
+	}
+	if !strings.Contains(small, "… more: run memorai query") {
+		t.Fatalf("capped brief lacks the more line:\n%s", small)
 	}
 }
 

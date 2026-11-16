@@ -66,7 +66,7 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 	case "query":
 		return runQuery(rest, stdout, stderr)
 	case "brief":
-		return runBrief(rest, stdout, stderr)
+		return runBrief(rest, stdout, stderr, now)
 	case "use":
 		return runUse(rest, stdout, stderr)
 	case "find":
@@ -83,6 +83,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runReject(rest, stdout, stderr, now)
 	case "summary":
 		return runSummary(rest, stdout, stderr, now)
+	case "unattended":
+		return runUnattended(rest, stdout, stderr, now)
 	case "edited", "rules", "sync":
 		return removedCommand(cmd, stderr)
 	case "session-start":
@@ -211,6 +213,7 @@ Usage:
   memorai approve <id>
   memorai reject <id>
   memorai summary [--days N]
+  memorai unattended [until <HH:MM> | off]
   memorai session-start
   memorai mcp
   memorai setup <agent>
@@ -753,10 +756,11 @@ func runQuery(rest []string, stdout, stderr io.Writer) int {
 }
 
 // runBrief prints the standing memory for the recall scopes: the
-// rules, the current decisions and lessons, and the pending count —
+// rules, the current decisions and lessons, what the reviewer agent
+// decided for the user in the last 7 days, and the pending count —
 // bounded to recall.DefaultBriefBytes so a large store cannot flood
 // a terminal or an agent's context.
-func runBrief(rest []string, stdout, stderr io.Writer) int {
+func runBrief(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("brief", stderr)
 	var repo string
 	fs.StringVar(&repo, "repo", "", "the repo path the brief is about (default: the repo of the current directory, if any)")
@@ -773,7 +777,7 @@ func runBrief(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes)
+	b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, now)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -1031,9 +1035,12 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 
 // runSummary reports the memory that changed in the window — the
 // records and facts created or superseded, one line each from the
-// audit table, newest first — and, under "Needs your eye:", every
-// open review item older than review_max_age_days: the queue must
-// not pile up silently (design §6). Quiet when there is nothing to
+// audit table, newest first — then, under "Decided for you by the
+// reviewer agent:", the items the reviewer agent decided in the
+// window, with the way to reverse one, and, under "Needs your eye:",
+// every open review item older than review_max_age_days: the queue
+// must not pile up silently, and a decision made while the user was
+// away must be seen (design §6). Quiet when there is nothing to
 // report, like check when everything is in sync.
 func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("summary", stderr)
@@ -1077,6 +1084,22 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return fail(err, stderr)
+	}
+	// What the reviewer agent decided for the user in the window
+	// (design §6, task 8): the decisions are made while the user is
+	// away, and the user must see them, with the way to reverse one.
+	// Items the user decided are not reported (they are the user's
+	// own).
+	decided, err := review.DecidedByOthers(d, since)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if len(decided) > 0 {
+		fmt.Fprintln(stdout, "Decided for you by the reviewer agent:")
+		for i := range decided {
+			fmt.Fprintln(stdout, review.DecidedLine(decided[i]))
+		}
+		fmt.Fprintln(stdout, "To reverse one, record the previous version again (memorai record history shows it); memorai undo comes in a later phase.")
 	}
 	// Open review items older than the configured age. A count of 0
 	// disables the aging: the user keeps the queue as a pure log.
@@ -1134,6 +1157,89 @@ func summaryLine(at, op, tbl, after string) string {
 		line += ": " + secrets.Redact(text)
 	}
 	return line
+}
+
+// runUnattended implements memorai unattended (design §6): only the
+// user, from the CLI, decides when the configured reviewer agent may
+// decide review items while the user is away — there is no MCP tool
+// for it. until <HH:MM> switches the mode on at the next occurrence
+// of that wall-clock time in the local zone (tomorrow when it already
+// passed today), off switches it off, and no argument prints the
+// state (off when absent or expired). A malformed time is a usage
+// error, exit 2.
+func runUnattended(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	if len(rest) == 0 {
+		until, on, err := review.Unattended(d, now)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		if !on {
+			fmt.Fprintln(stdout, "unattended: off")
+			return 0
+		}
+		printUnattendedUntil(stdout, until.In(now.Location()))
+		return 0
+	}
+	switch rest[0] {
+	case "until":
+		fs := newFlagSet("unattended until", stderr)
+		pos, err := parseArgs(fs, rest[1:])
+		if err != nil || len(pos) != 1 {
+			return usageErr(stderr, "usage: memorai unattended until <HH:MM> | memorai unattended off")
+		}
+		target, ok := nextWallClock(now, pos[0])
+		if !ok {
+			return usageErr(stderr, "unattended until: %q is not a wall-clock time <HH:MM>", pos[0])
+		}
+		if err := review.SetUnattended(d, target, now); err != nil {
+			return fail(err, stderr)
+		}
+		printUnattendedUntil(stdout, target)
+		return 0
+	case "off":
+		fs := newFlagSet("unattended off", stderr)
+		pos, err := parseArgs(fs, rest[1:])
+		if err != nil || len(pos) != 0 {
+			return usageErr(stderr, "usage: memorai unattended until <HH:MM> | memorai unattended off")
+		}
+		if err := review.ClearUnattended(d, now); err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintln(stdout, "unattended: off")
+		return 0
+	default:
+		return usageErr(stderr, "usage: memorai unattended until <HH:MM> | memorai unattended off")
+	}
+}
+
+// printUnattendedUntil prints the confirmation and state line for an
+// unattended mode that runs until (rendered in the local zone).
+func printUnattendedUntil(stdout io.Writer, until time.Time) {
+	fmt.Fprintf(stdout, "unattended until %s (local); the reviewer agent may decide review items until then\n",
+		until.Format("2006-01-02 15:04"))
+}
+
+// nextWallClock returns the next occurrence of the strict HH:MM
+// wall-clock time in now's local zone: today when it is later than
+// now, tomorrow when it has already passed (a time equal to now has
+// passed: the mode needs a time in the future). ok is false for a
+// malformed time.
+func nextWallClock(now time.Time, s string) (time.Time, bool) {
+	t, err := time.Parse("15:04", s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	target := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
+	if !target.After(now) {
+		target = target.AddDate(0, 0, 1)
+	}
+	return target, true
 }
 
 // RunMCP runs the MCP server on stdin/stdout for the data home home.

@@ -2,10 +2,12 @@
 // record proposals made by agents. The proposals live in the database,
 // not in files: every change and its audit event commit in one
 // transaction (design §3), and decided items are kept forever —
-// supersede, never delete (design §4). Approvals are human-only,
-// through the CLI (memorai approve|reject): the MCP server has no
-// approve or reject tool, so an agent can never approve its own
-// proposal.
+// supersede, never delete (design §4). The user decides every item at
+// any time through the CLI (memorai approve|reject); an MCP client
+// may decide only when it is the configured reviewer agent and the
+// user is away — unattended mode on, or the item open at least
+// review_fallback_minutes (MayDecide) — and the proposer of a change
+// can never approve it (Approve).
 package review
 
 import (
@@ -22,6 +24,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/secrets"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // Item is one decision that awaits or has received a human answer:
@@ -255,6 +258,150 @@ func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (
 		return Item{}, err
 	}
 	return it, nil
+}
+
+// unattendedKey is the settings key holding the unattended mode's
+// end time (migration 3).
+const unattendedKey = "unattended_until"
+
+// readingSetting returns the settings table's value for key, or ""
+// when the key is absent (the read handle: settings are written only
+// through SetUnattended and ClearUnattended, both audited).
+func readingSetting(d *db.DB, key string) (string, error) {
+	var value string
+	err := d.SQL().QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("memorai: read setting %s: %w", key, err)
+	}
+	return value, nil
+}
+
+// SetUnattended switches unattended mode on until (design §6): from
+// now until that time, the configured reviewer agent may decide
+// review items while the user is away. It stores until as UTC RFC3339
+// under the settings key unattended_until through one db.Write, with
+// an audit event — actor user, op unattended, the old value in
+// before and the new one in after. until must be after now. Setting
+// the value the key already holds is a no-op (no write, no event).
+func SetUnattended(d *db.DB, until, now time.Time) error {
+	if !until.After(now) {
+		return errors.New("memorai: unattended needs a time in the future")
+	}
+	value := until.UTC().Format(time.RFC3339)
+	old, err := readingSetting(d, unattendedKey)
+	if err != nil {
+		return err
+	}
+	if old == value {
+		return nil
+	}
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			unattendedKey, value); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: "user", Op: "unattended", Table: "settings",
+			RecordID: unattendedKey, Before: old, After: value,
+		}}, nil
+	})
+}
+
+// ClearUnattended switches unattended mode off (design §6): it
+// deletes the settings key through one db.Write, with an audit event
+// — actor user, op unattended_clear, the old value in before — and is
+// a no-op, no write and no event, when the key is absent.
+func ClearUnattended(d *db.DB, now time.Time) error {
+	old, err := readingSetting(d, unattendedKey)
+	if err != nil {
+		return err
+	}
+	if old == "" {
+		return nil
+	}
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		res, err := tx.Exec(`DELETE FROM settings WHERE key=?`, unattendedKey)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			// Cleared concurrently: no change, no event.
+			return nil, nil
+		}
+		return []db.Event{{
+			Actor: "user", Op: "unattended_clear", Table: "settings",
+			RecordID: unattendedKey, Before: old,
+		}}, nil
+	})
+}
+
+// Unattended reports unattended mode at now: the stored end time and
+// whether the mode is on — now before the end time. Absent, off.
+func Unattended(d *db.DB, now time.Time) (until time.Time, on bool, err error) {
+	value, err := readingSetting(d, unattendedKey)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if value == "" {
+		return time.Time{}, false, nil
+	}
+	until, err = time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("memorai: parse the unattended end time: %w", err)
+	}
+	return until, now.Before(until), nil
+}
+
+// waitsForUser is the refusal an MCP client receives for an item that
+// is not yet its to decide (design §6): with reviewer_agent
+// configured, the reviewer agent may take it over after
+// review_fallback_minutes or while the user is away; without it, the
+// item waits for the user, full stop.
+func waitsForUser(cfg store.Config) error {
+	if cfg.ReviewerAgent == "" {
+		return errors.New("memorai: this item waits for the user")
+	}
+	return fmt.Errorf("memorai: this item waits for the user; the reviewer agent may decide it after %d minutes or while the user is away",
+		cfg.ReviewFallbackMinutes)
+}
+
+// MayDecide is the MCP decision rule (design §6): the user decides
+// every item at any time through the CLI; an MCP client may decide
+// only when it is the configured reviewer agent and the user is away
+// — unattended mode on at now, or the item open at least
+// review_fallback_minutes (0 disables the age fallback). The scope of
+// the item no longer matters for deciding; the proposer rule stays in
+// Approve, so the reviewer agent's own proposals always wait for the
+// user. The CLI never calls this: the user is never refused.
+func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Time) error {
+	if cfg.ReviewerAgent == "" || decider != cfg.ReviewerAgent {
+		return waitsForUser(cfg)
+	}
+	_, on, err := Unattended(d, now)
+	if err != nil {
+		return err
+	}
+	if on {
+		return nil
+	}
+	if cfg.ReviewFallbackMinutes > 0 {
+		created, err := time.Parse(time.RFC3339, it.CreatedAt)
+		if err != nil {
+			return fmt.Errorf("memorai: parse created_at of review item %d: %w", it.ID, err)
+		}
+		if now.Sub(created) >= time.Duration(cfg.ReviewFallbackMinutes)*time.Minute {
+			return nil
+		}
+	}
+	return waitsForUser(cfg)
 }
 
 // targets are the review item targets: fact, or the record kind a
@@ -504,6 +651,51 @@ func Line(it Item) string {
 	return fmt.Sprintf("%s-%d %s: %s (proposed by %s in %s, %s)",
 		it.Target, it.ID, it.FactKey, secrets.Redact(it.Record.Text),
 		secrets.Redact(it.Proposer), it.Scope, secrets.Redact(summary))
+}
+
+// DecidedByOthers returns the items decided in the window —
+// decided_at at or after since — by someone other than the user
+// (phase 1, task 8): the reviewer agent's decisions are reported to
+// the user, the user's own are not. Newest first; open items are
+// never listed.
+func DecidedByOthers(d *db.DB, since time.Time) ([]Item, error) {
+	rows, err := d.SQL().Query(
+		`SELECT ` + itemColumns + ` FROM review_items ` +
+			`WHERE state IN ('approved','rejected') AND decided_by != 'user' ORDER BY id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: list decided review items: %w", err)
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		decided, err := time.Parse(time.RFC3339, it.DecidedAt)
+		if err != nil {
+			continue
+		}
+		if !decided.Before(since) {
+			out = append(out, it)
+		}
+	}
+	return out, rows.Err()
+}
+
+// DecidedLine is one line of the summary's and the brief's
+// "Decided for you by the reviewer agent:" section: the item's id,
+// the verb, the decider, the stored decision time, the item's own
+// line, and the checked note. Every field goes through
+// secrets.Redact (the store can be edited by hand).
+func DecidedLine(it Item) string {
+	verb := "approved"
+	if it.State == "rejected" {
+		verb = "rejected"
+	}
+	return fmt.Sprintf("%s-%d %s by %s at %s: %s — checked: %s",
+		it.Target, it.ID, verb, secrets.Redact(it.DecidedBy), secrets.Redact(it.DecidedAt),
+		Line(it), secrets.Redact(it.Checked))
 }
 
 // Detail renders the review item in full: the Line header, every
