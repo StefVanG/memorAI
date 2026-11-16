@@ -1632,6 +1632,7 @@ func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fmt.Fprintf(stdout, "backfill: skipped %d\n", rep.Skipped)
 	fmt.Fprintf(stdout, "backfill: failed %d\n", rep.Failed)
 	fmt.Fprintf(stdout, "backfill: pending %d\n", rep.Pending)
+	fmt.Fprintf(stdout, "backfill: duplicates %d\n", rep.Duplicates)
 	fmt.Fprintf(stdout, "backfill: candidates %d\n", rep.Candidates)
 	fmt.Fprintf(stdout, "backfill: dropped certain %d\n", rep.DroppedCertain)
 	fmt.Fprintf(stdout, "backfill: dropped uncertain %d\n", rep.DroppedUncertain)
@@ -1681,6 +1682,9 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 	}
 	if len(s.Reasons) > 0 {
 		fmt.Fprintf(stdout, "  reasons: %s\n", joinPairs(s.Reasons))
+	}
+	if s.Duplicates > 0 {
+		fmt.Fprintf(stdout, "  duplicates: %d file(s) share a session id with a longer file (the longest is used)\n", s.Duplicates)
 	}
 	fmt.Fprintf(stdout, "  dropped: certain %d, uncertain %d\n", s.DroppedCertain, s.DroppedUncertain)
 	if s.Complete {

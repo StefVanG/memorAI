@@ -33,6 +33,7 @@ const (
 	lastRunKey    = "backfill_last_run"
 	discoveredKey = "backfill_discovered"
 	rootErrorsKey = "backfill_root_errors"
+	duplicatesKey = "backfill_duplicates"
 )
 
 // covRow is one row of the coverage table (migration 4). Source is
@@ -69,13 +70,17 @@ type Options struct {
 
 // Report is what one Backfill run did. The counters count the rows
 // written by the run: a source that is unchanged since the last run
-// is skipped without a write and counts under nothing.
+// is skipped without a write and counts under nothing. Duplicates
+// counts the sources that share a session id with a longer file (or a
+// file whose path sorts last on a tie): they are not processed and
+// not written, because the winner already carries their content.
 type Report struct {
 	Sources          int      // sources discovered
 	Parsed           int      // rows written as parsed
 	Skipped          int      // rows written as skipped
 	Failed           int      // rows written as failed
 	Pending          int      // rows written as pending at the cap
+	Duplicates       int      // sources that share a session id with a longer file
 	Candidates       int      // candidates the extractors produced
 	DroppedCertain   int      // certain secret spans dropped
 	DroppedUncertain int      // uncertain secret spans dropped
@@ -84,7 +89,9 @@ type Report struct {
 
 // Summary is the coverage table's state plus the completeness
 // verdict (design §7): an explicit "cannot prove complete" state,
-// with the reasons.
+// with the reasons. Duplicates is the last run's count of sources
+// that share a session id with a longer file; they do not make the
+// coverage incomplete, because the winner carries their content.
 type Summary struct {
 	ByKind           map[string]int
 	ByAdapter        map[string]int
@@ -92,16 +99,27 @@ type Summary struct {
 	Reasons          map[string]int
 	DroppedCertain   int
 	DroppedUncertain int
+	Duplicates       int
 	Complete         bool
 	Why              []string
 }
 
 // Backfill runs one bounded, resumable pass over the configured
-// history roots (design §7, pass 1). It discovers the sessions
-// (history.Discover), reads each one (history.Parse) and records it
-// as one coverage row in its own db.Write, so a stop mid-run loses
-// nothing:
+// history roots (design §7, pass 1), in two phases:
 //
+//   - Phase A discovers the sessions (history.Discover) and parses
+//     each one (history.Parse) once, keeping only the light metadata
+//     that winner selection and the unchanged check need (fingerprint,
+//     digest, origin, turn counts) — no turn text;
+//   - Phase B records one coverage row per source in its own db.Write,
+//     so a stop mid-run loses nothing:
+//   - per session fingerprint only the winner is processed: the
+//     source with the most turns, the path that sorts last on a
+//     tie. The other sources of the same fingerprint are duplicates:
+//     counted, not processed, not written — the winner carries their
+//     content, so re-reading them every run is pure waste. This is
+//     what stops a resumed session (two files, one id) from flapping
+//     its row between the two digests on every run;
 //   - a source whose stored digest equals the current one and whose
 //     state is parsed or skipped is unchanged: no write, nothing
 //     counted, nothing proposed twice;
@@ -111,10 +129,11 @@ type Summary struct {
 //   - a source the run stops at because of MaxSources is recorded as
 //     pending (reason max reached) and re-read in full next time.
 //
-// Every row and the last-run settings (time, discovered count, root
-// errors) are audited. The function never returns a partial error
-// from a source: a read failure becomes the source's failed state,
-// and a root it cannot read is a root error, not a stop.
+// Every row and the last-run settings (time, discovered count,
+// duplicates count, root errors) are audited. The function never
+// returns a partial error from a source: a read failure becomes the
+// source's failed state, and a root it cannot read is a root error,
+// not a stop.
 func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time.Time) (Report, error) {
 	// userHome is the user's home folder: file sources and
 	// home_file evidence are relative to it (tasks 3-5). It is
@@ -128,11 +147,21 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	type source struct {
-		adapter history.Adapter
-		path    string
+	// Phase A: discover and parse every source once, keeping only
+	// the light metadata that winner selection and the unchanged
+	// check need — no turn text, so a run over many sessions holds
+	// at most one full Session in memory at a time.
+	type meta struct {
+		adapter   history.Adapter
+		path      string
+		fp        string // fingerprint; empty when the parse failed
+		digest    string
+		origin    history.Origin
+		userTurns int
+		turns     int
+		err       error // parse error; nil on success
 	}
-	var sources []source
+	var metas []meta
 	seenPath := map[string]bool{}
 	var rep Report
 	for _, h := range cfg.History {
@@ -161,20 +190,73 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 				continue
 			}
 			seenPath[p] = true
-			sources = append(sources, source{adapter: a, path: p})
+			m := meta{adapter: a, path: p}
+			if s, perr := a.Parse(p); perr != nil {
+				// A failed parse carries no id: it is not part of
+				// a fingerprint collision and is processed in
+				// Phase B under its path.
+				m.err = perr
+			} else {
+				m.fp = s.Fingerprint()
+				m.digest = s.Digest
+				m.origin = s.Origin
+				m.turns = len(s.Turns)
+				for _, tr := range s.Turns {
+					if tr.Kind == history.User {
+						m.userTurns++
+					}
+				}
+			}
+			metas = append(metas, m)
 		}
 	}
-	rep.Sources = len(sources)
+	rep.Sources = len(metas)
 
+	// One winner per fingerprint: the source with the most turns,
+	// the path that sorts last on a tie. The other sources of the
+	// same fingerprint are duplicates: counted, not processed, not
+	// written — the winner carries their content.
+	byFP := map[string][]int{}
+	for i, m := range metas {
+		if m.err == nil {
+			byFP[m.fp] = append(byFP[m.fp], i)
+		}
+	}
+	isDup := map[int]bool{}
+	for _, idxs := range byFP {
+		best := idxs[0]
+		for _, i := range idxs[1:] {
+			if metas[i].turns > metas[best].turns ||
+				(metas[i].turns == metas[best].turns && metas[i].path > metas[best].path) {
+				best = i
+			}
+		}
+		for _, i := range idxs {
+			if i != best {
+				isDup[i] = true
+			}
+		}
+	}
+	rep.Duplicates = len(isDup)
+
+	// Phase B: process the winners and the failed parses, one
+	// coverage row per source in its own db.Write. A winner unchanged
+	// since the last run is skipped without a write and without a
+	// re-parse; a winner that changed is re-parsed so the extractors
+	// (task 3) read its turn text.
 	var processed int
-	for _, src := range sources {
-		s, err := src.adapter.Parse(src.path)
-		if err != nil {
+	for i, m := range metas {
+		if isDup[i] {
+			// A duplicate of a longer file: its content is in the
+			// winner. Not processed, not written.
+			continue
+		}
+		if m.err != nil {
 			// Failed sessions carry no id: the row is keyed by
 			// the file path, with the adapter's safe error.
 			r := covRow{
-				Source: src.path, Kind: "session", Adapter: src.adapter.Name(),
-				State: "failed", Reason: err.Error(), ScannedAt: nowStr,
+				Source: m.path, Kind: "session", Adapter: m.adapter.Name(),
+				State: "failed", Reason: m.err.Error(), ScannedAt: nowStr,
 			}
 			if changed, err := upsertCoverage(d, r, ""); err != nil {
 				return rep, err
@@ -185,11 +267,10 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 			}
 			continue
 		}
-		fp := s.Fingerprint()
-		row, have := stored[fp]
-		if have && row.Digest == s.Digest && (row.State == "parsed" || row.State == "skipped") {
+		row, have := stored[m.fp]
+		if have && row.Digest == m.digest && (row.State == "parsed" || row.State == "skipped") {
 			// Unchanged and already covered: no write, nothing
-			// counted, nothing re-proposed.
+			// counted, nothing re-proposed, no re-parse.
 			continue
 		}
 		if opt.MaxSources > 0 && processed >= opt.MaxSources {
@@ -197,23 +278,41 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 			// processed; it stays pending and is re-read in
 			// full next time.
 			r := covRow{
-				Source: fp, Kind: "session", Adapter: src.adapter.Name(),
-				Digest: s.Digest, State: "pending", Reason: "max reached", ScannedAt: nowStr,
+				Source: m.fp, Kind: "session", Adapter: m.adapter.Name(),
+				Digest: m.digest, State: "pending", Reason: "max reached", ScannedAt: nowStr,
 			}
 			supersede := ""
-			if _, ok := stored[src.path]; ok {
+			if _, ok := stored[m.path]; ok {
 				// This session failed before its file was fixed:
 				// drop the stale path-keyed row with the new one.
-				supersede = src.path
+				supersede = m.path
 			}
 			if changed, err := upsertCoverage(d, r, supersede); err != nil {
 				return rep, err
 			} else if changed {
-				stored[fp] = r
+				stored[m.fp] = r
 				if supersede != "" {
 					delete(stored, supersede)
 				}
 				rep.Pending++
+			}
+			continue
+		}
+		s, err := parseForProcessing(m.adapter, m.path)
+		if err != nil {
+			// Phase A parsed this file a moment ago; a re-parse
+			// failure means it changed under the run. Record it as
+			// failed under its path, like any unreadable source.
+			r := covRow{
+				Source: m.path, Kind: "session", Adapter: m.adapter.Name(),
+				State: "failed", Reason: err.Error(), ScannedAt: nowStr,
+			}
+			if changed, err := upsertCoverage(d, r, ""); err != nil {
+				return rep, err
+			} else if changed {
+				stored[r.Source] = r
+				rep.Failed++
+				processed++
 			}
 			continue
 		}
@@ -235,17 +334,17 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 			}
 		}
 		r := covRow{
-			Source: fp, Kind: "session", Adapter: src.adapter.Name(),
+			Source: m.fp, Kind: "session", Adapter: m.adapter.Name(),
 			Digest: s.Digest, State: state, Reason: reason, Units: units, ScannedAt: nowStr,
 		}
 		supersede := ""
-		if _, ok := stored[src.path]; ok {
-			supersede = src.path
+		if _, ok := stored[m.path]; ok {
+			supersede = m.path
 		}
 		if changed, err := upsertCoverage(d, r, supersede); err != nil {
 			return rep, err
 		} else if changed {
-			stored[fp] = r
+			stored[m.fp] = r
 			if supersede != "" {
 				delete(stored, supersede)
 			}
@@ -258,10 +357,20 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 		}
 	}
 
-	if err := writeRunSettings(d, len(sources), rep.RootErrors, nowStr); err != nil {
+	if err := writeRunSettings(d, len(metas), rep.Duplicates, rep.RootErrors, nowStr); err != nil {
 		return rep, err
 	}
 	return rep, nil
+}
+
+// parseForProcessing re-parses one session file into its full
+// Session. Phase A keeps only the light metadata (no turn text), so a
+// winner that Phase B actually processes is re-parsed here to recover
+// its turns: the extractors (task 3) read the turn text from the
+// returned Session. Unchanged winners are skipped before this call, so
+// they are never re-parsed.
+func parseForProcessing(a history.Adapter, path string) (history.Session, error) {
+	return a.Parse(path)
 }
 
 // readCoverage reads the whole coverage table, keyed by source.
@@ -367,9 +476,9 @@ func rowJSON(r *covRow) string {
 }
 
 // writeRunSettings stores the last run's time, the number of sources
-// it discovered and its root errors in settings (migration 3), one
-// audited write for the three keys together.
-func writeRunSettings(d *db.DB, discovered int, rootErrors []string, nowStr string) error {
+// it discovered, its duplicates count and its root errors in settings
+// (migration 3), one audited write for the four keys together.
+func writeRunSettings(d *db.DB, discovered, duplicates int, rootErrors []string, nowStr string) error {
 	if rootErrors == nil {
 		rootErrors = []string{}
 	}
@@ -380,6 +489,7 @@ func writeRunSettings(d *db.DB, discovered int, rootErrors []string, nowStr stri
 	values := [][2]string{
 		{lastRunKey, nowStr},
 		{discoveredKey, strconv.Itoa(discovered)},
+		{duplicatesKey, strconv.Itoa(duplicates)},
 		{rootErrorsKey, string(errs)},
 	}
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
@@ -466,7 +576,6 @@ func Coverage(d *db.DB) (Summary, error) {
 
 	lastRun := ""
 	discovered := 0
-	var rootErrs []string
 	if v, err := settingOf(q, lastRunKey); err != nil {
 		return s, err
 	} else {
@@ -477,6 +586,12 @@ func Coverage(d *db.DB) (Summary, error) {
 	} else if v != "" {
 		discovered, _ = strconv.Atoi(v)
 	}
+	if v, err := settingOf(q, duplicatesKey); err != nil {
+		return s, err
+	} else if v != "" {
+		s.Duplicates, _ = strconv.Atoi(v)
+	}
+	var rootErrs []string
 	if v, err := settingOf(q, rootErrorsKey); err != nil {
 		return s, err
 	} else if v != "" && v != "null" {

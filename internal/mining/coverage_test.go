@@ -6,6 +6,7 @@ package mining
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -148,6 +149,31 @@ func uniqueS1(t *testing.T, src, dst, id string) {
 	}
 }
 
+// userLine renders one synthetic Claude Code user turn as a JSONL line:
+// an interactive user turn whose text carries no secret, so it parses to
+// exactly one user turn.
+func userLine(id, uuid, ts, text string) string {
+	return fmt.Sprintf(
+		`{"type":"user","sessionId":%q,"uuid":%q,"parentUuid":"","timestamp":%q,`+
+			`"cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325",`+
+			`"message":{"role":"user","content":%q}}`, id, uuid, ts, text)
+}
+
+// clearRoot removes every entry under root (files and subdirs), leaving
+// the empty root dir, so a test can lay down exactly the files it needs.
+func clearRoot(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestBackfillCoverageStates: one run over the fixture root records
 // every session by its fingerprint — parsed with its user-turn count,
 // skipped with its origin as the reason (delegated, subagent) and
@@ -215,8 +241,8 @@ func TestBackfillCoverageStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 8 {
-		t.Fatalf("audit events = %d, want 8 (5 rows + 3 settings)", len(evs))
+	if len(evs) != 9 {
+		t.Fatalf("audit events = %d, want 9 (5 rows + 4 settings)", len(evs))
 	}
 	for _, ev := range evs {
 		if ev.Actor != "memorai" || ev.Op != "backfill" || (ev.Table != "coverage" && ev.Table != "settings") {
@@ -268,8 +294,8 @@ func TestBackfillResumesAndSkipsUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs2) != len(evs1)+3 {
-		t.Errorf("run 2 audit events = %d, want %d (the 3 settings writes only)", len(evs2), len(evs1)+3)
+	if len(evs2) != len(evs1)+4 {
+		t.Errorf("run 2 audit events = %d, want %d (the 4 settings writes only)", len(evs2), len(evs1)+4)
 	}
 
 	// Grow one session: a new user line under its own session id.
@@ -494,5 +520,112 @@ func TestBackfillMaxStopsAndResumes(t *testing.T) {
 	}
 	if !s.Complete || len(s.Why) != 0 {
 		t.Errorf("final coverage: Complete = %v, Why = %v, want complete", s.Complete, s.Why)
+	}
+}
+
+// TestBackfillDuplicateSessionIDStable (phase 2, task 2b): two files that
+// share one session id (a resumed session) must not flap the coverage row
+// between the two digests on every run. The longest file wins; on a tie the
+// path that sorts last wins. The loser is a duplicate: counted, never
+// written, never re-read.
+func TestBackfillDuplicateSessionIDStable(t *testing.T) {
+	userHome, root, cfg, d := env(t)
+	// Replace the fixture with exactly two files that share one
+	// session id: a.jsonl (2 user turns) and b.jsonl (1 user turn).
+	// b.jsonl sorts after a.jsonl, so on a tie b wins.
+	clearRoot(t, root)
+	const sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	aFile := userLine(sid, "11111111-0000-4000-8000-000000000001", "2026-01-02T09:00:00.000Z", "first line") + "\n" +
+		userLine(sid, "11111111-0000-4000-8000-000000000002", "2026-01-02T09:00:05.000Z", "second line") + "\n"
+	bFile := userLine(sid, "22222222-0000-4000-8000-000000000001", "2026-01-02T10:00:00.000Z", "only line") + "\n"
+	if err := os.WriteFile(filepath.Join(root, "a.jsonl"), []byte(aFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "b.jsonl"), []byte(bFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := testNow()
+
+	// Run 1: a.jsonl is longer (2 turns vs 1): it wins, its digest is
+	// stored, b.jsonl is the duplicate.
+	rep, err := Backfill(d, cfg, userHome, Options{}, now)
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep.Sources != 2 || rep.Parsed != 1 || rep.Duplicates != 1 ||
+		rep.Skipped != 0 || rep.Failed != 0 || rep.Pending != 0 {
+		t.Fatalf("run 1 report = %+v, want 2 sources: 1 parsed (a), 1 duplicate (b)", rep)
+	}
+	aSess := parseFixture(t, root, "a.jsonl")
+	rows1 := coverageRows(t, d)
+	if len(rows1) != 1 {
+		t.Fatalf("run 1 coverage rows = %d, want 1 (the shared fingerprint)", len(rows1))
+	}
+	if r := rows1[aSess.Fingerprint()]; r.State != "parsed" || r.Digest != aSess.Digest || r.Units != 2 {
+		t.Errorf("run 1 row = %+v, want a.jsonl parsed with its digest and 2 units", r)
+	}
+	if got := setting(t, d, "backfill_duplicates"); got != "1" {
+		t.Errorf("backfill_duplicates = %q, want \"1\"", got)
+	}
+
+	// Run 2: nothing changed: a still wins, 0 sources processed, the
+	// row is untouched (no write), b is still the duplicate.
+	rep, err = Backfill(d, cfg, userHome, Options{}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep.Sources != 2 || rep.Parsed != 0 || rep.Duplicates != 1 ||
+		rep.Skipped != 0 || rep.Failed != 0 || rep.Pending != 0 {
+		t.Fatalf("run 2 report = %+v, want 2 sources discovered and nothing processed", rep)
+	}
+	if rows2 := coverageRows(t, d); !reflect.DeepEqual(rows1, rows2) {
+		t.Errorf("run 2 changed the coverage table")
+	}
+
+	// Grow b.jsonl by one user turn: it ties a at 2 turns, and the tie
+	// goes to the path that sorts last (b.jsonl), so b becomes the
+	// winner with a new digest.
+	data, err := os.ReadFile(filepath.Join(root, "b.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := userLine(sid, "22222222-0000-4000-8000-000000000002", "2026-01-02T10:00:10.000Z", "one more line")
+	if err := os.WriteFile(filepath.Join(root, "b.jsonl"), append(data, []byte(added+"\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bSess := parseFixture(t, root, "b.jsonl")
+
+	// Run 3: b is now the winner: exactly one write, with b's new
+	// digest. a is now the duplicate.
+	rep, err = Backfill(d, cfg, userHome, Options{}, now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	if rep.Sources != 2 || rep.Parsed != 1 || rep.Duplicates != 1 ||
+		rep.Skipped != 0 || rep.Failed != 0 || rep.Pending != 0 {
+		t.Fatalf("run 3 report = %+v, want 2 sources: 1 parsed (b), 1 duplicate (a)", rep)
+	}
+	rows3 := coverageRows(t, d)
+	if len(rows3) != 1 {
+		t.Fatalf("run 3 coverage rows = %d, want 1 (the shared fingerprint)", len(rows3))
+	}
+	if r := rows3[bSess.Fingerprint()]; r.State != "parsed" || r.Digest != bSess.Digest || r.Units != 2 {
+		t.Errorf("run 3 row = %+v, want b.jsonl parsed with its new digest and 2 units", r)
+	}
+	if got := setting(t, d, "backfill_duplicates"); got != "1" {
+		t.Errorf("run 3 backfill_duplicates = %q, want \"1\"", got)
+	}
+
+	// The duplicates do not make the coverage incomplete: the content
+	// is in the winner, and nothing failed or stopped early.
+	s, err := Coverage(d)
+	if err != nil {
+		t.Fatalf("Coverage: %v", err)
+	}
+	if !s.Complete || len(s.Why) != 0 {
+		t.Errorf("coverage: Complete = %v, Why = %v, want complete (duplicates are not a hole)", s.Complete, s.Why)
+	}
+	if s.Duplicates != 1 {
+		t.Errorf("coverage Duplicates = %d, want 1", s.Duplicates)
 	}
 }

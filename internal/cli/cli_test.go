@@ -1748,11 +1748,16 @@ coverage: cannot prove complete: no backfill has run yet
 	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("backfill exited %d: %s", rc, errOut.String())
 	}
+	// The claude fixture's s1.jsonl and tail.jsonl share one session
+	// id: the longer file (s1.jsonl) is the winner, the shorter
+	// (tail.jsonl) is a duplicate — counted, not written — so parsed
+	// drops by one versus distinct files and duplicates is 1.
 	want = `backfill: sources 14
-backfill: parsed 6
+backfill: parsed 5
 backfill: skipped 2
 backfill: failed 6
 backfill: pending 0
+backfill: duplicates 1
 backfill: candidates 0
 backfill: dropped certain 0
 backfill: dropped uncertain 0
@@ -1771,11 +1776,15 @@ backfill: dropped uncertain 0
 	if rc := cli.Run([]string{"coverage"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("coverage exited %d: %s", rc, errOut.String())
 	}
+	// The summary is unchanged in its per-state counts (the winner's
+	// row is still one parsed row) but gains the duplicates line: the
+	// shorter file that shares a session id with the longer one.
 	want = `coverage: 13 sources
   by kind: session 13
   by adapter: claude-code 5, codex 5, qwen-code 3
   by state: failed 6, parsed 5, skipped 2
   reasons: delegated 1, subagent 1, unknown block type "hologram" at line 1 1, unknown entry type "brand-new-type" at line 2 2, unknown entry type "response_item/brand-new-item" at line 3 1, unknown part at line 2 1, unknown role "oracle" at line 2 1
+  duplicates: 1 file(s) share a session id with a longer file (the longest is used)
   dropped: certain 0, uncertain 0
 coverage: cannot prove complete: 6 source(s) failed to read
 `
