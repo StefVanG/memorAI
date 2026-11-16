@@ -80,7 +80,7 @@ func TestScanFindsReposAndSkipsSymlinks(t *testing.T) {
 	}
 	git(t, empty, "init")
 
-	repos, errs := Scan([]string{root})
+	repos, errs := Scan([]string{root}, nil)
 
 	if len(repos) != 2 {
 		t.Fatalf("Scan returned %d repos, want 2: %+v", len(repos), repos)
@@ -127,7 +127,7 @@ func TestScanFindsNestedRepos(t *testing.T) {
 	}
 	git(t, ghost, "init")
 
-	repos, errs := Scan([]string{root})
+	repos, errs := Scan([]string{root}, nil)
 	if len(errs) != 0 {
 		t.Fatalf("Scan returned %d errors, want 0 (nothing under a .git is visited): %v", len(errs), errs)
 	}
@@ -151,13 +151,99 @@ func TestScanFindsNestedRepos(t *testing.T) {
 	}
 }
 
+// TestScanSkipsWorktrees: a linked worktree is the same repo as its
+// main checkout, not a duplicate: its .git entry is a regular file
+// reading "gitdir: <main>/.git/worktrees/<name>", and the scan skips
+// the directory and its subtree with no error. A submodule's .git
+// file points into .git/modules/ instead of /worktrees/, so it stays
+// a repo (the check is on the gitdir target, not the file's presence).
+func TestScanSkipsWorktrees(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	id := newRepo(t, app, map[string]string{"a.txt": "a"})
+	// A linked worktree inside the repo: git worktree add makes
+	// .worktrees/w with a .git file pointing into .git/worktrees/.
+	git(t, app, "worktree", "add", ".worktrees/w")
+
+	repos, errs := Scan([]string{root}, nil)
+	if len(errs) != 0 {
+		t.Fatalf("Scan returned %d errors, want 0 (a worktree is the main repo, not a duplicate): %v", len(errs), errs)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("Scan returned %d repos, want 1 (the main checkout): %+v", len(repos), repos)
+	}
+	if repos[0].ID != id {
+		t.Errorf("Scan ID = %s, want %s (the main checkout)", repos[0].ID, id)
+	}
+	if repos[0].Path != app {
+		t.Errorf("Scan path = %q, want %q", repos[0].Path, app)
+	}
+}
+
+// TestScanSkipList: skip is a list of folders the scan must not enter
+// (LoadConfig has already expanded their ~): a repo under a skipped
+// folder is not returned, neither is a repo whose path equals a skip
+// entry, and the match compares whole path components — skipping
+// /a/b skips /a/b/c but not /a/bc. Skipping never errors.
+func TestScanSkipList(t *testing.T) {
+	root := t.TempDir()
+	inside := filepath.Join(root, "b", "inner")
+	newRepo(t, inside, map[string]string{"i.txt": "i"})
+	exact := filepath.Join(root, "exact")
+	newRepo(t, exact, map[string]string{"e.txt": "e"})
+	sibling := newRepo(t, filepath.Join(root, "bc", "repo"), map[string]string{"s.txt": "s"})
+
+	repos, errs := Scan([]string{root}, []string{filepath.Join(root, "b"), exact})
+	if len(errs) != 0 {
+		t.Fatalf("Scan returned %d errors, want 0 (a skipped folder is not an error): %v", len(errs), errs)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("Scan returned %d repos, want 1 (only %s; %s and %s are skipped): %+v",
+			len(repos), filepath.Join(root, "bc", "repo"), inside, exact, repos)
+	}
+	if repos[0].ID != sibling {
+		t.Errorf("Scan ID = %s, want %s (skipping /a/b must not skip /a/bc: whole components)", repos[0].ID, sibling)
+	}
+	if repos[0].Path != filepath.Join(root, "bc", "repo") {
+		t.Errorf("Scan path = %q, want %q", repos[0].Path, filepath.Join(root, "bc", "repo"))
+	}
+}
+
+// TestScanNoCommitRepoOneLine: a repo with no commits is one line of
+// scan error — "<path> has no commits yet; skipped", the text the CLI
+// prints under its memorai: prefix — not git's multi-line
+// "ambiguous argument 'HEAD'" output.
+func TestScanNoCommitRepoOneLine(t *testing.T) {
+	root := t.TempDir()
+	empty := filepath.Join(root, "fresh")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatalf("mkdir fresh: %v", err)
+	}
+	git(t, empty, "init")
+
+	repos, errs := Scan([]string{root}, nil)
+	if len(repos) != 0 {
+		t.Fatalf("Scan returned %d repos, want 0: %+v", len(repos), repos)
+	}
+	if len(errs) != 1 {
+		t.Fatalf("Scan returned %d errors, want 1: %v", len(errs), errs)
+	}
+	want := empty + " has no commits yet; skipped"
+	if errs[0].Error() != want {
+		t.Errorf("Scan error = %q, want %q", errs[0].Error(), want)
+	}
+	if strings.Contains(errs[0].Error(), "\n") {
+		t.Errorf("Scan error has more than one line: %q", errs[0].Error())
+	}
+}
+
 func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	d := newDB(t)
 	root := t.TempDir()
 	p1 := filepath.Join(root, "app")
 	id := newRepo(t, p1, map[string]string{"main.go": "package main"})
 
-	rs, errs := Scan([]string{root})
+	rs, errs := Scan([]string{root}, nil)
 	if len(rs) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(rs), len(errs), rs, errs)
 	}
@@ -172,7 +258,7 @@ func TestSaveKeepsRoleAndFollowsMove(t *testing.T) {
 	if err := os.Rename(p1, p2); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
-	rs2, errs2 := Scan([]string{root})
+	rs2, errs2 := Scan([]string{root}, nil)
 	if len(rs2) != 1 || len(errs2) != 0 {
 		t.Fatalf("rescan = %d repos, %d errs, want 1, 0", len(rs2), len(errs2))
 	}
@@ -239,7 +325,7 @@ func TestScanStripsRemoteCredentials(t *testing.T) {
 	// reaching across the seam.
 	git(t, p, "remote", "add", "origin", "https"+"://someone:abc123secret@example.invalid/x.git")
 
-	repos, errs := Scan([]string{root})
+	repos, errs := Scan([]string{root}, nil)
 	if len(repos) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(repos), len(errs), repos, errs)
 	}
@@ -292,7 +378,7 @@ func TestScanDropsRemoteQueryAndFragment(t *testing.T) {
 	token := "abcdef" + "123456"
 	git(t, p, "remote", "add", "origin", "https://host/org/repo.git?token="+token)
 
-	repos, errs := Scan([]string{root})
+	repos, errs := Scan([]string{root}, nil)
 	if len(repos) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1 repo, 0 errs: %+v %v", len(repos), len(errs), repos, errs)
 	}
@@ -417,7 +503,7 @@ func TestScanReportsDuplicateClone(t *testing.T) {
 	newRepo(t, filepath.Join(root, "a"), map[string]string{"a.txt": "a"})
 	git(t, root, "clone", filepath.Join(root, "a"), filepath.Join(root, "a2"))
 
-	repos, errs := Scan([]string{root})
+	repos, errs := Scan([]string{root}, nil)
 	if len(repos) != 1 {
 		t.Fatalf("Scan returned %d repos, want 1 (duplicates keep the first): %+v", len(repos), repos)
 	}

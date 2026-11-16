@@ -101,7 +101,7 @@ func mustSet(t *testing.T, d *db.DB, f Fact, now time.Time) Fact {
 // tracks it through repos.Save, and returns the repo ID.
 func newTrackedRepo(t *testing.T, d *db.DB, root string, files map[string]string) string {
 	t.Helper()
-	rs, errs := repos.Scan([]string{root})
+	rs, errs := repos.Scan([]string{root}, nil)
 	if len(rs) != 1 || len(errs) != 0 {
 		t.Fatalf("Scan = %d repos, %d errs, want 1, 0: %+v %v", len(rs), len(errs), rs, errs)
 	}

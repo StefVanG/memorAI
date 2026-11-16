@@ -292,6 +292,42 @@ func TestLoadConfigExpandsTilde(t *testing.T) {
 	}
 }
 
+// TestLoadConfigSkip: skip is a list of folders repos scan must not
+// enter (a folder and everything below it), default empty, ~-expanded
+// like roots, and accepted by the strict key list.
+func TestLoadConfigSkip(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.Skip) != 0 {
+		t.Errorf("Skip = %v, want empty by default", cfg.Skip)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"skip\": [\"~/junk\", \"/abs/scratch\"]\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (skip): %v", err)
+	}
+	want := []string{filepath.Join(userHome, "junk"), "/abs/scratch"}
+	if len(cfg.Skip) != len(want) {
+		t.Fatalf("Skip = %v, want %v", cfg.Skip, want)
+	}
+	for i := range want {
+		if cfg.Skip[i] != want[i] {
+			t.Errorf("Skip[%d] = %q, want %q", i, cfg.Skip[i], want[i])
+		}
+	}
+}
+
 // TestLoadConfigReviewerAgentDefault: reviewer_agent is absent from
 // the default config (empty: only the user approves global items),
 // and a config that carries it is read back unchanged.

@@ -22,7 +22,11 @@ import (
 
 // Config holds the user-tunable settings stored in config.json.
 type Config struct {
-	Roots               []string      `json:"roots"`
+	Roots []string `json:"roots"`
+	// Skip is the list of folders repos scan must not enter: a
+	// folder and everything below it (whole path components: skipping
+	// /a/b keeps /a/bc in scope). The default is empty.
+	Skip                []string      `json:"skip"`
 	LiveConfigDirs      []string      `json:"live_config_dirs"`
 	GraduationThreshold int           `json:"graduation_threshold"`
 	PrivateTerms        []string      `json:"private_terms"`
@@ -77,6 +81,7 @@ func defaultConfig() Config {
 // ignored (docs/design.md §10).
 var configKeys = map[string]bool{
 	"roots":                   true,
+	"skip":                    true,
 	"live_config_dirs":        true,
 	"graduation_threshold":    true,
 	"private_terms":           true,
@@ -287,8 +292,8 @@ func writeConfig(path string, v any) error {
 // rework removed), so a stale phase-1 config fails loudly instead of
 // being silently ignored.
 //
-// Paths in roots, live_config_dirs and the history roots starting
-// with ~/ (or a bare ~) are expanded against the user's home
+// Paths in roots, skip, live_config_dirs and the history roots
+// starting with ~/ (or a bare ~) are expanded against the user's home
 // directory here, at read time: the stored config keeps ~ and stays
 // portable across machines (a different home folder needs no edit,
 // docs/design.md §8). ~user/ is left as is. Each history entry keeps
@@ -327,6 +332,13 @@ func LoadConfig(home string) (Config, error) {
 			return cfg, fmt.Errorf("memorai: config.json: roots: %w", err)
 		}
 		cfg.Roots[i] = expanded
+	}
+	for i, p := range cfg.Skip {
+		expanded, err := expandHome(p)
+		if err != nil {
+			return cfg, fmt.Errorf("memorai: config.json: skip: %w", err)
+		}
+		cfg.Skip[i] = expanded
 	}
 	for i, p := range cfg.LiveConfigDirs {
 		expanded, err := expandHome(p)

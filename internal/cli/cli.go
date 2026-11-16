@@ -277,7 +277,7 @@ func runReposScan(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	rs, errs := repos.Scan(cfg.Roots)
+	rs, errs := repos.Scan(cfg.Roots, cfg.Skip)
 	for _, e := range errs {
 		// A scan error names a repo that could not be tracked; the
 		// rest of the scan is still saved.

@@ -52,16 +52,30 @@ var roles = map[string]bool{
 // other repos: the walk keeps descending after it records one, so a
 // root that itself holds independent repos (not submodules) reports
 // all of them, plus an error for every repository that has no commits
-// yet. It never follows directory symlinks: a folder like
+// yet. It never enters a directory the skip list covers (whole path
+// components: skipping /a/b keeps /a/bc in scope) nor a linked git
+// worktree: its .git file points into the main repo's
+// .git/worktrees/, so it is the same repo, not a duplicate — a
+// submodule's .git file points into .git/modules/ and is still a repo.
+// It never follows directory symlinks: a folder like
 // references/config -> ~/.app stays outside, which later tasks rely
 // on for the live_config hard floor. And it never enters a .git
 // directory, so git internals are never walked.
-func Scan(roots []string) ([]Repo, []error) {
+func Scan(roots []string, skip []string) ([]Repo, []error) {
 	var repos []Repo
 	var errs []error
 	seen := map[string]string{} // root commit -> path kept first
+	skipAbs := absList(skip)
 	for _, root := range roots {
-		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		// The walk runs on the cleaned absolute root, so every
+		// visited path is absolute and the skip comparison (whole
+		// components) needs no per-entry path processing.
+		rootAbs, err := filepath.Abs(root)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		walkErr := filepath.WalkDir(filepath.Clean(rootAbs), func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				errs = append(errs, err)
 				return nil
@@ -78,6 +92,15 @@ func Scan(roots []string) ([]Repo, []error) {
 				// Git internals: never walked (the worktree's
 				// .git file is a file, not a directory, and is
 				// still seen by hasGit on its parent).
+				return fs.SkipDir
+			}
+			if underSkip(p, skipAbs) {
+				// A configured folder the scan must not enter.
+				return fs.SkipDir
+			}
+			if isWorktree(p) {
+				// A linked worktree is the main repo, not a new one:
+				// skip the directory and its subtree, silently.
 				return fs.SkipDir
 			}
 			if !hasGit(p) {
@@ -116,11 +139,63 @@ func hasGit(p string) bool {
 	return err == nil
 }
 
+// absList cleans and absolutizes paths; an entry whose absolute path
+// cannot be determined is dropped (the scan then simply does not skip
+// it).
+func absList(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if a, err := filepath.Abs(p); err == nil {
+			out = append(out, filepath.Clean(a))
+		}
+	}
+	return out
+}
+
+// underSkip reports whether the cleaned absolute path p equals a skip
+// entry or lies below one, comparing whole path components: /a/b
+// skips /a/b/c but not /a/bc.
+func underSkip(p string, skipAbs []string) bool {
+	for _, s := range skipAbs {
+		if p == s || strings.HasPrefix(p, s+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isWorktree reports whether p is a linked git worktree: its .git is
+// a regular file whose first line is "gitdir: <path>" and <path>
+// contains /worktrees/ (the main repo's worktree metadata). A real
+// clone's .git is a directory, and a submodule's .git file points
+// into .git/modules/, so neither is a worktree.
+func isWorktree(p string) bool {
+	b, err := os.ReadFile(filepath.Join(p, ".git"))
+	if err != nil {
+		return false
+	}
+	first := string(b)
+	if i := strings.IndexByte(first, '\n'); i >= 0 {
+		first = first[:i]
+	}
+	first = strings.TrimSpace(first)
+	if !strings.HasPrefix(first, "gitdir:") {
+		return false
+	}
+	return strings.Contains(first[len("gitdir:"):], "/worktrees/")
+}
+
 // RootID identifies the repository at path by its root commit:
 // git rev-list --max-parents=0 HEAD. A repository with several root
 // commits (merged unrelated histories) gets the lexicographically
-// smallest hash, so the ID is deterministic.
+// smallest hash, so the ID is deterministic. A repository with no
+// commits has no HEAD at all; the failure of
+// git rev-parse --verify -q HEAD tells the scan so, and it reports
+// one line of its own instead of git's multi-line error text.
 func RootID(path string) (string, error) {
+	if _, err := gitOutput(path, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
+		return "", fmt.Errorf("%s has no commits yet; skipped", path)
+	}
 	out, err := gitOutput(path, "rev-list", "--max-parents=0", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("memorai: root id of %s: %w", path, err)
@@ -302,14 +377,19 @@ func cleanRemote(raw string) string {
 }
 
 // gitOutput runs a read-only git command in dir with the system config
-// disabled and returns its trimmed output. The error carries git's
-// output.
+// disabled and returns its trimmed output. The error carries only the
+// first line of git's output: a scan reports one line per problem,
+// and git's follow-up hints are not the point.
 func gitOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		msg := strings.TrimSpace(string(out))
+		if i := strings.IndexByte(msg, '\n'); i >= 0 {
+			msg = strings.TrimSpace(msg[:i])
+		}
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
 	}
 	return strings.TrimSpace(string(out)), nil
 }

@@ -72,10 +72,23 @@ memorai init && $EDITOR $MEMORAI_HOME/config.json
 }
 ```
 
-Paths in `roots`, `live_config_dirs` and the `history` roots may start
-with `~` (or be a bare `~`); they are expanded at read time against
-your home directory, so the stored config stays portable to a machine
-with a different home path. `~user/` is left as is.
+Paths in `roots`, `skip`, `live_config_dirs` and the `history` roots
+may start with `~` (or be a bare `~`); they are expanded at read time
+against your home directory, so the stored config stays portable to a
+machine with a different home path. `~user/` is left as is.
+
+`skip` keeps `repos scan` out of the folders it should not enter — a
+folder and everything below it:
+
+```json
+{
+  "roots": ["~/code"],
+  "skip": ["~/code/git-mirrors", "~/code/scratch"]
+}
+```
+
+The match is on whole path components: `~/code/git-mirrors` skips
+`~/code/git-mirrors/…` but not `~/code/git-mirrors-v2`.
 
 Then discover the repos, register a fact and a copy to watch:
 
@@ -351,6 +364,7 @@ mode serialises the writers. It is never pushed.
 | Key | Meaning |
 |---|---|
 | `roots` | Folders `repos scan` and `find` walk. `~` allowed. |
+| `skip` | Folders `repos scan` must not enter (the folder and everything below it); whole path components, so `~/code/vendor` keeps `~/code/ventures` in scope. `~` allowed. Default: empty. |
 | `live_config_dirs` | Folders treated as live configuration (a hard floor for any future autonomy). `~` allowed. |
 | `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
