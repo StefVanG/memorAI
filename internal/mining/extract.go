@@ -233,9 +233,12 @@ func startsWithAny(s string, prefixes []string) bool {
 	return false
 }
 
-// splitSentences splits text into sentences on ., !, ? and newline,
-// the terminators kept with their sentence (surrounding whitespace
-// not; the caller trims).
+// splitSentences splits text into sentences on ., !, ? and newline:
+// a terminator (and any run of terminators) ends the sentence only
+// when it is followed by whitespace or the end of the text, so the
+// dot in main.go, v1.2.3 or example.com is inside a word, not a
+// terminator. The terminators are kept with their sentence
+// (surrounding whitespace not; the caller trims).
 func splitSentences(text string) []string {
 	var out []string
 	start := 0
@@ -249,8 +252,24 @@ func splitSentences(text string) []string {
 			for j+1 < len(text) && strings.ContainsRune(".!?", rune(text[j+1])) {
 				j++
 			}
-			out = append(out, text[start:j+1])
-			start = j + 1
+			// A terminator followed by a non-space (the "." in
+			// main.go) does not end the sentence: keep scanning.
+			if j+1 < len(text) && !isSentenceSpace(text[j+1]) {
+				i = j
+				continue
+			}
+			end := j + 1
+			// A terminator on its own line: the newline is the
+			// sentence's boundary, not a second split of the same
+			// break (which would emit an empty sentence).
+			if end < len(text) && text[end] == '\n' {
+				end++
+			}
+			out = append(out, text[start:end])
+			start = end
+			// Resume past what the split consumed (terminators and,
+			// when it was the boundary, the newline).
+			i = end - 1
 		}
 	}
 	if start < len(text) {
@@ -260,6 +279,17 @@ func splitSentences(text string) []string {
 		out[i] = strings.TrimSpace(out[i])
 	}
 	return out
+}
+
+// isSentenceSpace reports whether the byte following a terminator
+// ends the sentence: ASCII whitespace only (a high byte is a UTF-8
+// continuation byte, part of the next word, not a separator).
+func isSentenceSpace(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\v', '\f', '\r':
+		return true
+	}
+	return false
 }
 
 // firstSentence is the first sentence of text, or the whole text cut

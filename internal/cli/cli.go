@@ -1469,10 +1469,36 @@ func runMCP(rest []string, stdout, stderr io.Writer) int {
 // resolved) and the agent's global instruction file — printed as the
 // file to edit, never edited (design §3: per-repo setup is not
 // memorAI's job; the user or their own tooling puts both in place).
+// reviewHint is an extra printed step for agents whose unattended
+// runs need their own config entries first (codex: its MCP tools
+// must be approved in Codex's config or codex exec refuses them).
 type setupAgent struct {
-	command func(bin string) string
-	file    string
+	command    func(bin string) string
+	file       string
+	reviewHint string
 }
+
+// codexReviewHint is the user's step to let Codex decide review
+// items unattended (codex exec): without an approval entry per tool
+// in Codex's own config, codex exec refuses every MCP tool call
+// (its approval policy is never). It also carries the reviewer
+// agent's identity: the MCP client name Codex's initialize reports
+// (clientInfo.name), which is what reviewer_agent must name.
+// memorai setup prints it, never writes it.
+const codexReviewHint = `To let Codex review unattended (codex exec), add this to ~/.codex/config.toml:
+[mcp_servers.memorai.tools.memorai_brief]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_query]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_next]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_show]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_approve]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_reject]
+approval_mode = "approve"
+and set "reviewer_agent": "codex-mcp-client" in <MEMORAI_HOME>/config.json`
 
 // setupAgents is the agents setup knows, with each registration
 // checked against the CLI's mcp add --help on 2026-11-16 (Claude
@@ -1483,8 +1509,9 @@ var setupAgents = map[string]setupAgent{
 		file:    "~/.claude/CLAUDE.md",
 	},
 	"codex": {
-		command: func(bin string) string { return "codex mcp add memorai -- " + bin + " mcp" },
-		file:    "~/.codex/AGENTS.md",
+		command:    func(bin string) string { return "codex mcp add memorai -- " + bin + " mcp" },
+		file:       "~/.codex/AGENTS.md",
+		reviewHint: codexReviewHint,
 	},
 	"qwen-code": {
 		command: func(bin string) string { return "qwen mcp add -s user memorai " + bin + " mcp" },
@@ -1511,8 +1538,10 @@ func executablePath() (string, error) {
 // runSetup prints the agent's MCP registration and the startup
 // snippet for its global instruction file — recall.Preamble, the
 // same text the MCP server sends in its initialize response, the
-// fallback for agents that ignore server instructions (design §3).
-// It prints, never writes, and reads no data home.
+// fallback for agents that ignore server instructions (design §3) —
+// and, when the agent has one, the extra step its unattended review
+// needs (codex: the tool approvals in Codex's own config). It
+// prints, never writes, and reads no data home.
 func runSetup(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("setup", stderr)
 	pos, err := parseArgs(fs, rest)
@@ -1529,6 +1558,9 @@ func runSetup(rest []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Register memorai with %s (run this):\n%s\n\n", pos[0], agent.command(bin))
 	fmt.Fprintf(stdout, "Then add this to %s:\n%s\n", agent.file, recall.Preamble)
+	if agent.reviewHint != "" {
+		fmt.Fprintf(stdout, "\n%s\n", agent.reviewHint)
+	}
 	return 0
 }
 

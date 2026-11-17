@@ -263,8 +263,11 @@ memorai restore --check
   startup snippet for its global instruction file (`~/.claude/CLAUDE.md`,
   `~/.codex/AGENTS.md` or `~/.qwen/QWEN.md`): the same preamble the
   server sends in its initialize response, the fallback for agents
-  that ignore server instructions. It prints, never writes: you (or
-  your own tooling) put both in place.
+  that ignore server instructions. For codex it also prints the
+  `~/.codex/config.toml` entries that let `codex exec` approve the
+  memorAI tools, and the `reviewer_agent` value
+  (`codex-mcp-client`) for the data home's config. It prints, never
+  writes: you (or your own tooling) put both in place.
 - `history survey` reads the configured agent-history roots
   (read-only: no database, and turn text never reaches the output)
   and reports per root the sessions found, parsed, incomplete,
@@ -551,8 +554,9 @@ queue, `memorai summary` reports what it approved and rejected
 same way.
 
 `reviewer_agent` is empty by default: with it empty, no MCP client
-may decide anything — only you, through the CLI. In his own config,
-Stef sets it to `codex`.
+may decide anything — only you, through the CLI. For Codex the value
+is `codex-mcp-client`, the MCP client name its `initialize` reports
+— the name `memorai setup codex` prints for the data home's config.
 
 The proposer is refused in every path, even from a second session
 with the same name: the reviewer agent's own proposals always wait
@@ -604,7 +608,7 @@ mode serialises the writers. It is never pushed.
 | `memory_files` | The paths or globs of the agents' native memory files (source class S3 — written by a model, not you), same syntax and rules as `instruction_files`. Default: `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/MEMORY.md`, `~/.codex/memories/memory_summary.md`, `~/.codex/memories/raw_memories.md`, `~/.qwen/memories/*.md`, `~/.qwen/memories/*/*.md`. The codex rollout summaries are deliberately not a source: they are per-session summaries, read by the next phase. |
 | `probes` | The allowlist of machine commands `memorai verify` may run: a list of `{ "fact", "exec", "args", "pattern", "timeout_seconds" }`. `exec` must be an absolute path (checked at config read, its existence is not — a config from another machine must still load); `pattern` is a Go regexp that must compile and carry the named group `v`; `timeout_seconds` must be 1–30. Every error names the fact. Default: empty. |
 | `machine_kinds` | The fact kinds the restore demotes on a new machine: a `verified` fact whose kind is listed goes back to `stated-unverified` (keeping `last_checked`) when a backup is restored — an old-machine value must never mark a copy stale. A list that is absent or `null` keeps the default; an explicit `[]` demotes nothing. Default: `version`, `port`, `path`. |
-| `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes` — and, for the mined candidates, at once: a mined item waits only for this client. Empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
+| `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes` — and, for the mined candidates, at once: a mined item waits only for this client. Empty (default) means no MCP client may decide, only you, through the CLI. For Codex: `codex-mcp-client` (Codex's MCP client name). |
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
 | `repo_names` | Maps a repo folder (`~` allowed) to a name that joins the repo's identity (`<root-commit>-<name>`): two projects sharing a first commit (a started-as-copy site) then keep separate memory. Default: empty; a name must match `^[a-z0-9][a-z0-9._-]*$`. |
@@ -650,6 +654,30 @@ Point the reviewer agent at it:
 ```sh
 codex exec "Review memorAI's mined candidates: call memorai_review_next, compare each quote with the proposed record, approve with what you checked or reject with why."
 ```
+
+For that to work unattended, Codex's own config must approve the
+memorAI tools it may call — without the entries, `codex exec`
+refuses every MCP tool call (its approval policy is never). Add to
+`~/.codex/config.toml` (`memorai setup codex` prints the same):
+
+```toml
+[mcp_servers.memorai.tools.memorai_brief]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_query]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_next]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_show]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_approve]
+approval_mode = "approve"
+[mcp_servers.memorai.tools.memorai_review_reject]
+approval_mode = "approve"
+```
+
+and set `"reviewer_agent": "codex-mcp-client"` in
+`<MEMORAI_HOME>/config.json` — that is the MCP client name Codex's
+`initialize` reports.
 
 The server records the client's initialize
 name as its agent identity (the decision rule applies to it), and

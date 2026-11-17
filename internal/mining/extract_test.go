@@ -287,3 +287,42 @@ func TestExtractMarkerOrderAndCap(t *testing.T) {
 		t.Errorf("Text = %q, want a cut at a word boundary", cands[0].Text)
 	}
 }
+
+// TestSplitSentencesKeepsDottedWords (fix B.1): a ., ! or ? (and any
+// run of them) ends a sentence only when followed by whitespace or
+// the end of the text — a dot inside a word does not end the
+// sentence, so file names, version numbers and domains stay whole;
+// a newline still splits.
+func TestSplitSentencesKeepsDottedWords(t *testing.T) {
+	// The real-run finding: "… of main.go to count" must stay one
+	// sentence — the dot in the file name is not a terminator.
+	got := splitSentences("rename the variable on line 3 of main.go to count")
+	if len(got) != 1 || got[0] != "rename the variable on line 3 of main.go to count" {
+		t.Fatalf("got %v, want the whole text as one sentence", got)
+	}
+	for _, s := range []string{
+		"keep v1.2.3 as the tag",
+		"open memorai.db for the audit",
+		"load example.com/path first",
+		"the build is v1.2.3 must always run",
+	} {
+		if got := splitSentences(s); len(got) != 1 {
+			t.Errorf("%q -> %v, want one sentence (dotted words stay whole)", s, got)
+		}
+	}
+	// Terminators followed by whitespace or the end still split.
+	got = splitSentences("Done. Next one!")
+	if len(got) != 2 || got[0] != "Done." || got[1] != "Next one!" {
+		t.Errorf("got %v, want [Done. Next one!]", got)
+	}
+	// A run of terminators ends the sentence the same way.
+	got = splitSentences("What?! That must change.")
+	if len(got) != 2 || got[0] != "What?!" || got[1] != "That must change." {
+		t.Errorf("got %v, want [What?! That must change.]", got)
+	}
+	// A newline still splits.
+	got = splitSentences("First line.\nSecond line.")
+	if len(got) != 2 || got[0] != "First line." || got[1] != "Second line." {
+		t.Errorf("got %v, want the two lines as two sentences", got)
+	}
+}

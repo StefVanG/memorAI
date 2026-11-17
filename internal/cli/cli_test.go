@@ -1566,8 +1566,12 @@ func TestSetupClaudeCode(t *testing.T) {
 	}
 }
 
-// TestSetupCodex: same for codex — its registration and the
-// instruction file it adds the snippet to.
+// TestSetupCodex: same for codex — its registration, the
+// instruction file it adds the snippet to, and the config entries
+// that let codex exec decide the review items unattended: one
+// approval section per memorAI tool the reviewer may call (without
+// them codex exec refuses every MCP tool call) and the reviewer
+// agent's client name for the data home's config.
 func TestSetupCodex(t *testing.T) {
 	bin := resolvedBinary(t)
 	s := setupOutput(t, "codex")
@@ -1575,9 +1579,22 @@ func TestSetupCodex(t *testing.T) {
 		"codex mcp add memorai -- " + bin + " mcp",
 		"~/.codex/AGENTS.md",
 		recall.Preamble,
+		"To let Codex review unattended (codex exec), add this to ~/.codex/config.toml:",
+		`and set "reviewer_agent": "codex-mcp-client" in <MEMORAI_HOME>/config.json`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("setup codex output lacks %q:\n%s", want, s)
+		}
+	}
+	// Every tool the reviewer agent may call gets its own approval
+	// section — codex exec approves nothing by itself.
+	for _, tool := range []string{
+		"memorai_brief", "memorai_query", "memorai_review_next",
+		"memorai_review_show", "memorai_review_approve", "memorai_review_reject",
+	} {
+		section := "[mcp_servers.memorai.tools." + tool + "]\napproval_mode = \"approve\""
+		if !strings.Contains(s, section) {
+			t.Errorf("setup codex output lacks the approval section for %s:\n%s", tool, s)
 		}
 	}
 }

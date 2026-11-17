@@ -73,6 +73,10 @@ const minUnitChars = 20
 // leading whitespace.
 var listItemRe = regexp.MustCompile(`^\s*(?:[-*]|\d+\.)\s+`)
 
+// indexPointerRe is the leading markdown link of a memory file's
+// index pointer: a list item that starts with [text](target).
+var indexPointerRe = regexp.MustCompile(`^\[[^\]]*\]\(([^)]+)\)`)
+
 // fileSource is one file the patterns matched: its absolute and
 // home-relative paths, the pattern that found it first (a file under
 // two patterns belongs to the first), and whether it is a memory
@@ -222,8 +226,17 @@ func fileUnits(cleaned string, memory bool) ([]fileUnit, Skips) {
 			// agent's instruction file: not the user's statement.
 			skips["snippet"]++
 		case listItemRe.MatchString(line):
+			item := strings.TrimSpace(listItemRe.ReplaceAllString(line, ""))
+			if memory && isIndexPointer(item) {
+				// An index pointer (a MEMORY.md line like
+				// "- [Title](file.md) — hook") names a file
+				// that is read on its own anyway: the index's
+				// structure, not a statement.
+				skips["pointer"]++
+				continue
+			}
 			units = append(units, fileUnit{
-				text:  strings.TrimSpace(listItemRe.ReplaceAllString(line, "")),
+				text:  item,
 				quote: trimmed,
 				line:  i + 1,
 			})
@@ -239,6 +252,22 @@ func fileUnits(cleaned string, memory bool) ([]fileUnit, Skips) {
 		}
 	}
 	return units, skips
+}
+
+// isIndexPointer reports whether a memory file's list item is an
+// index pointer: it starts with a markdown link whose target is a
+// relative .md path — no scheme, no leading slash — the shape of a
+// MEMORY.md index line. A link to a non-.md target, a URL or an
+// absolute path is ordinary content and stays a unit.
+func isIndexPointer(text string) bool {
+	m := indexPointerRe.FindStringSubmatch(text)
+	if m == nil {
+		return false
+	}
+	target := m[1]
+	return strings.HasSuffix(target, ".md") &&
+		!strings.Contains(target, "://") &&
+		!strings.HasPrefix(target, "/")
 }
 
 // fileMarkerKind is the kind of a file unit: a rule marker gives a

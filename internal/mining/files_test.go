@@ -488,3 +488,45 @@ func TestChangedFileRetractsBackedRule(t *testing.T) {
 		t.Errorf("rejected mined rows = %d, want 1 (the rejected retraction)", n)
 	}
 }
+
+// TestMemoryIndexPointersSkipped (fix B.2): a memory file's index
+// pointer — a list item starting with a markdown link to a relative
+// .md target — is the file's own index, not a statement: it is
+// skipped and counted under pointer, never a note candidate. The
+// file the pointer names is read on its own anyway.
+func TestMemoryIndexPointersSkipped(t *testing.T) {
+	content := "# Notes\n\n" +
+		"- [User preference](user/prefs.md) — how the user likes the output\n" +
+		"- [Old decision](decision-12.md) — the zstd choice and why\n" +
+		"- A real note that is not a pointer at all.\n"
+	userHome, cfg, d := fileEnv(t, nil, []string{"~/.qwen/memories/*.md"}, map[string]string{
+		".qwen/memories/MEMORY.md": content,
+	})
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, testNow())
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 || rep.Parsed != 1 {
+		t.Fatalf("report = %+v, want 1 candidate, 1 proposed, 1 parsed (the pointers are no units)", rep)
+	}
+	if n := rep.TurnSkips["pointer"]; n != 2 {
+		t.Errorf("TurnSkips[pointer] = %d, want 2 (the two index pointers)", n)
+	}
+	// The pointer text never reaches a proposal, with or without
+	// its hook after the link.
+	if items := openReviewItems(t, d); len(items) != 1 {
+		t.Fatalf("open items = %d, want exactly the real note", len(items))
+	}
+	item := openReviewItems(t, d)[0]
+	if item.Target != "note" || item.Record.Text != "A real note that is not a pointer at all." {
+		t.Errorf("item = %+v, want the note, not a pointer", item)
+	}
+	if strings.Contains(item.Record.Text, "prefs.md") || strings.Contains(item.Record.Text, "decision-12.md") {
+		t.Errorf("item %+v carries pointer text", item)
+	}
+	rows := coverageRows(t, d)
+	if row := rows["file:.qwen/memories/MEMORY.md"]; row.State != "parsed" || row.Units != 1 {
+		t.Errorf("row = %+v, want parsed with 1 unit (the pointers are skipped, not units)", row)
+	}
+}
