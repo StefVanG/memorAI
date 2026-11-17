@@ -616,10 +616,57 @@ mode serialises the writers. It is never pushed.
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
 | `repo_names` | Maps a repo folder (`~` allowed) to a name that joins the repo's identity (`<root-commit>-<name>`): two projects sharing a first commit (a started-as-copy site) then keep separate memory. Default: empty; a name must match `^[a-z0-9][a-z0-9._-]*$`. |
+| `model` | The optional local-model block the chat-summary mining (pass 2) sends to — `enabled` (default false), `base_url`, `model`, `key_env` (the environment variable holding the key — the key itself is never in the config), `allow_remote` (default false), `timeout_seconds` (default 300; 10–1800), `window_chars` (default 24000; 4000–200000), `max_windows` (default 12; 1–100). Validated only when enabled — see the **Model (optional)** section below. |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
 move it away and run `init` again — there is no migration, the new
 store has no history to migrate (docs/design.md §10).
+
+## Model (optional)
+
+The `model` block of `config.json` configures the local,
+OpenAI-compatible endpoint the chat-summary mining (pass 2) sends
+bounded windows of your sessions to. It is **off by default**: with
+`enabled` false — or the block absent — no command makes a model
+request, and a disabled block is never a config error.
+
+- **What is sent.** One request at a time, each a POST to
+  `<base_url>/chat/completions` with the model name, a system message
+  and one user message — a bounded window of one of your own
+  interactive sessions, secret-cleaned before it leaves — with
+  `temperature` 0, non-streaming. The response is read to at most
+  1 MiB, and the model's reasoning blocks are stripped from the
+  answer.
+- **Loopback only, unless you opt in.** A remote provider would
+  receive your private chat content, so `base_url` must be `http` or
+  `https` on a loopback host (`127.0.0.1`, `::1`, `localhost`)
+  unless `allow_remote` is true; otherwise the config is refused,
+  naming the rule. The client never follows a redirect, so a local
+  endpoint cannot forward the text to another host.
+- **The key is from the environment.** `key_env` names the
+  environment variable holding the endpoint key; it is read at
+  request time and sent as a `Bearer` header. The key is never in
+  `config.json`, never stored, never printed — an error carries the
+  HTTP status, never the response body.
+- **Bounded.** `timeout_seconds` (default 300; 10–1800) is the
+  deadline of each request; `window_chars` (default 24000; 4000–
+  200000) caps the text of one window; `max_windows` (default 12;
+  1–100) caps the windows one session may use — a longer session is
+  skipped, counted and shown, never cut silently.
+
+An oMLX endpoint on this machine, the key in an environment
+variable:
+
+```json
+{
+  "model": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": "qwen3.8-27b",
+    "key_env": "MY_MODEL_API_KEY"
+  }
+}
+```
 
 ## Secrets
 

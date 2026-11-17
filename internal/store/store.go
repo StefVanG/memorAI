@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,6 +105,16 @@ type Config struct {
 	// until a probe confirms it there (phase 2, task 6, design
 	// §8). Default: version, port, path.
 	MachineKinds []string `json:"machine_kinds"`
+	// Model is the optional local-model block the mining job reads
+	// (phase 3, task 1, design §7 pass 2). It is off by default
+	// (Enabled false): with it disabled, or with base_url or model
+	// empty, no command makes a model request. When enabled it is
+	// validated at config read — the URL scheme, the numeric ranges
+	// and the loopback rule — but a disabled block is never an
+	// error, so a config without the key loads exactly as before.
+	// The endpoint key is never stored: KeyEnv names the environment
+	// variable read at request time (design §8).
+	Model ModelConfig `json:"model"`
 }
 
 // Probe is one entry of the config's probes list: an allowlisted
@@ -131,6 +142,31 @@ type HistoryRoot struct {
 	Adapter string `json:"adapter"`
 	Root    string `json:"root"`
 	Path    string `json:"-"`
+}
+
+// ModelConfig is the config's model block (key model, phase 3,
+// task 1): the local, OpenAI-compatible endpoint the mining job may
+// send bounded, secret-cleaned windows to. Every field is optional;
+// a zero value is a disabled block, so a config without the key is
+// unchanged by this phase. The endpoint key is never a field:
+// KeyEnv names the environment variable the client reads at request
+// time, so the key is neither stored in the config nor printable.
+//
+// Defaults (applied at config read, only when enabled):
+// TimeoutSeconds 300, WindowChars 24000, MaxWindows 12. The ranges
+// are limits, not defaults: an out-of-range value is a config error,
+// a zero value keeps the default. MaxWindows bounds the windows one
+// session may use; a longer session is skipped (reason too long),
+// counted and shown, never cut silently.
+type ModelConfig struct {
+	Enabled        bool   `json:"enabled"`
+	BaseURL        string `json:"base_url"`
+	Model          string `json:"model"`
+	KeyEnv         string `json:"key_env"`
+	AllowRemote    bool   `json:"allow_remote"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	WindowChars    int    `json:"window_chars"`
+	MaxWindows     int    `json:"max_windows"`
 }
 
 // defaultConfig returns the config a fresh data home carries.
@@ -206,6 +242,7 @@ var configKeys = map[string]bool{
 	"memory_files":            true,
 	"probes":                  true,
 	"machine_kinds":           true,
+	"model":                   true,
 }
 
 // miningMarkerKinds are the marker kinds mining_markers may carry
@@ -552,6 +589,13 @@ func LoadConfig(home string) (Config, error) {
 			return cfg, fmt.Errorf("memorai: config.json: mining_skip_prefixes carries an empty prefix")
 		}
 	}
+	// The model block (phase 3, task 1): validated and defaulted only
+	// when enabled — a disabled (or absent) block is never an error,
+	// so a config without the key loads exactly as before.
+	cfg.Model, err = normalizeModel(cfg.Model)
+	if err != nil {
+		return cfg, err
+	}
 	// probes: the syntax of the allowlist (phase 2, task 6) is
 	// checked at config read, and every error names the fact.
 	// Whether the exec exists is not checked here: a config from
@@ -620,6 +664,52 @@ func LoadConfig(home string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// normalizeModel applies the model block's defaults and validates it
+// (phase 3, task 1). A disabled block is returned unchanged — it is
+// never an error, so an absent or off block keeps the config loading
+// exactly as before. When enabled: a zero numeric field keeps its
+// built-in default; an out-of-range one, a non-http(s) base_url, or a
+// base_url whose host is not loopback without allow_remote, is a
+// config error naming the key (design §8: a remote endpoint would
+// receive private chat content, so it is an explicit opt-in, never a
+// default).
+func normalizeModel(m ModelConfig) (ModelConfig, error) {
+	if !m.Enabled {
+		return m, nil
+	}
+	// Zero keeps the built-in default (the value is used at request
+	// time); a non-zero out-of-range value is a config error.
+	if m.TimeoutSeconds == 0 {
+		m.TimeoutSeconds = 300
+	}
+	if m.WindowChars == 0 {
+		m.WindowChars = 24000
+	}
+	if m.MaxWindows == 0 {
+		m.MaxWindows = 12
+	}
+	if m.TimeoutSeconds < 10 || m.TimeoutSeconds > 1800 {
+		return m, fmt.Errorf("memorai: config.json: model.timeout_seconds must be between 10 and 1800")
+	}
+	if m.WindowChars < 4000 || m.WindowChars > 200000 {
+		return m, fmt.Errorf("memorai: config.json: model.window_chars must be between 4000 and 200000")
+	}
+	if m.MaxWindows < 1 || m.MaxWindows > 100 {
+		return m, fmt.Errorf("memorai: config.json: model.max_windows must be between 1 and 100")
+	}
+	u, err := url.Parse(m.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return m, fmt.Errorf("memorai: config.json: model.base_url must be an http or https URL")
+	}
+	if !m.AllowRemote {
+		host := u.Hostname()
+		if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+			return m, fmt.Errorf("memorai: config.json: model.base_url host must be loopback (127.0.0.1, ::1, localhost) unless model.allow_remote is true")
+		}
+	}
+	return m, nil
 }
 
 // expandHome applies the config's ~ expansion (docs/design.md §8) to
