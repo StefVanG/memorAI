@@ -1,14 +1,20 @@
-// TestPortability is design test 9 at phase-1 scope: the whole
-// memory survives an encrypted backup and restore on another
-// machine. Home A holds a repo under A/code plus a decision with a
-// chain, a rule, a note and a fact (and a repo-scoped lesson whose
-// evidence points at a repo file); the backup restores into an empty
-// home B, whose config roots point at a copy of the repo under a
-// different root and whose HOME is a different folder. Brief and
-// query outputs equal A's — every evidence resolves, so no status
-// annotations appear — the repo resolves by identity, and restore
-// lists nothing unresolved. Then the repo copy is removed and the
-// exact command memorai restore --check lists it as unresolved.
+// TestPortability is design test 9: the whole memory survives an
+// encrypted backup and restore on another machine. Home A holds a
+// repo under A/code plus a decision with a chain, a rule, a note
+// and a fact (and a repo-scoped lesson whose evidence points at a
+// repo file); the backup restores into an empty home B, whose
+// config roots point at a copy of the repo under a different root
+// and whose HOME is a different folder. Brief and query outputs
+// equal A's — every evidence resolves, so no status annotations
+// appear — the repo resolves by identity, and restore lists nothing
+// unresolved. Then the repo copy is removed and the exact command
+// memorai restore --check lists it as unresolved.
+//
+// Phase-2 scope: A also carries a backfilled session record — a
+// Claude Code session under A's home, mined and approved before the
+// backup. On B, where the session is not on disk, the record's
+// evidence resolves source-gone, never stale, and the record's text
+// and quote equal A's.
 package cli_test
 
 import (
@@ -39,7 +45,16 @@ func TestPortability(t *testing.T) {
 	if err := store.Init(homeA); err != nil {
 		t.Fatalf("init A: %v", err)
 	}
-	writeConfigFile(t, homeA, store.Config{Roots: []string{codeA}})
+	// The config starts from init's (the full defaults) and is
+	// modified, not rebuilt: a rebuilt Config marshals its unset
+	// lists as JSON null, and a null clears the default history
+	// roots — the backfill would never discover A's session.
+	cfg, err := store.LoadConfig(homeA)
+	if err != nil {
+		t.Fatalf("LoadConfig A: %v", err)
+	}
+	cfg.Roots = []string{codeA}
+	writeConfigFile(t, homeA, cfg)
 	t.Setenv("MEMORAI_HOME", homeA)
 	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 
@@ -86,6 +101,51 @@ func TestPortability(t *testing.T) {
 		t.Fatalf("add lesson: %v", err)
 	}
 	d.Close()
+
+	// A backfilled session record (design test 9, phase-2 scope):
+	// a Claude Code session under A's home carries a marked user
+	// sentence; the backfill mines it, the user approves it, and
+	// the record rides the backup. A's config keeps the default
+	// history roots, which expand against A's home ($HOME is A):
+	// on B the session is not on disk, so the evidence must
+	// resolve source-gone, never stale.
+	t.Setenv("HOME", A)
+	writeJSONL(t, filepath.Join(A, ".claude", "projects", "proj", "aaaa1111-2222-4333-8444-555566667777.jsonl"),
+		map[string]any{
+			"type": "user", "sessionId": "aaaa1111-2222-4333-8444-555566667777",
+			"uuid": "bbbb1111-0000-4000-8000-000000000001", "parentUuid": "",
+			"timestamp": "2026-01-02T09:00:00.000Z", "cwd": "/tmp/proj",
+			"gitBranch": "main", "version": "2.1.325",
+			"message": map[string]any{"role": "user", "content": "Always keep the logs in English."},
+		})
+	run("backfill")
+	if n := approveMined(t, homeA, run); n != 2 {
+		t.Fatalf("approved %d mined candidate(s), want 2 (the session rule and the superseded-decision lesson)", n)
+	}
+	// On A the session is on disk: the evidence resolves ok, so
+	// the answer carries no status annotation.
+	queryEnglishA := run("query", "English", "--repo", repoA)
+	if !strings.Contains(queryEnglishA, "Always keep the logs in English.") {
+		t.Fatalf("query English on A does not carry the backfilled rule:\n%s", queryEnglishA)
+	}
+	if strings.Contains(queryEnglishA, "[source-gone]") || strings.Contains(queryEnglishA, "[stale]") {
+		t.Fatalf("query English on A carries a status annotation:\n%s", queryEnglishA)
+	}
+	// The record as stored on A: the text and the quote the
+	// restore must carry over unchanged.
+	var minedKey string
+	dA := openDB(t, homeA)
+	if err := dA.SQL().QueryRow(
+		`SELECT key FROM records WHERE kind='rule' AND scope='global'
+		 AND status NOT IN ('superseded','retracted') AND text=?`,
+		"Always keep the logs in English.").Scan(&minedKey); err != nil {
+		t.Fatalf("the backfilled rule is not stored on A: %v", err)
+	}
+	recA, err := records.Get(dA, "rule", minedKey, "global")
+	if err != nil {
+		t.Fatalf("read the backfilled rule on A: %v", err)
+	}
+	dA.Close()
 
 	briefA := run("brief", "--repo", repoA)
 	querySqliteA := run("query", "sqlite", "--repo", repoA)
@@ -135,6 +195,29 @@ func TestPortability(t *testing.T) {
 	}
 	if got := run("query", "deploy", "--repo", repoB); got != queryDeployA {
 		t.Fatalf("query deploy differs:\nA:\n%s\nB:\n%s", queryDeployA, got)
+	}
+
+	// The backfilled record on B: the session is not on this
+	// machine, so its evidence resolves source-gone — never stale —
+	// and the record itself is unchanged from A's.
+	if got := run("query", "English", "--repo", repoB); !strings.Contains(got, "[source-gone]") {
+		t.Fatalf("query English on B: the session evidence is not source-gone:\n%s", got)
+	} else if strings.Contains(got, "[stale]") {
+		t.Fatalf("query English on B: the session evidence resolved stale:\n%s", got)
+	}
+	dB := openDB(t, homeB)
+	recB, err := records.Get(dB, "rule", minedKey, "global")
+	if err != nil {
+		dB.Close()
+		t.Fatalf("the backfilled rule did not survive the restore: %v", err)
+	}
+	dB.Close()
+	if recB.Text != recA.Text {
+		t.Fatalf("the backfilled rule's text differs between A and B:\nA: %q\nB: %q", recA.Text, recB.Text)
+	}
+	if recB.Evidence[0].Quote != recA.Evidence[0].Quote {
+		t.Fatalf("the backfilled rule's quote differs between A and B:\nA: %q\nB: %q",
+			recA.Evidence[0].Quote, recB.Evidence[0].Quote)
 	}
 
 	// The repo copy goes away: the exact command memorai restore

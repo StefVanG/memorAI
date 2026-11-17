@@ -126,7 +126,7 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 	rec.SourceClass = "S1"
 	rec.Evidence = []facts.Evidence{{
 		SourceClass: "S1", Kind: "session",
-		Adapter: s.Adapter, SessionFP: s.ID,
+		Adapter: s.Adapter, SessionFP: s.Fingerprint(),
 		LineStart: cand.Line, ObservedAt: cand.Time,
 		Summary: evidenceSummary(s.Adapter, cand.Time),
 		Quote:   text,

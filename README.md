@@ -6,7 +6,7 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: phase 1 of [`docs/design.md`](docs/design.md)** — the
+**Status: phase 2 of [`docs/design.md`](docs/design.md)** — the
 store is SQLite with a transactional audit, the read-only history
 adapters report on agent sessions (docs/history-formats.md), records
 — notes, decisions, lessons and rules — are written from the CLI and
@@ -16,7 +16,11 @@ stored on its own word. Recall is in too:
 `query` and `brief` answer from the store (CLI and MCP), the rules
 ride in the MCP server's `instructions`, and `summary` reports what
 changed, what was decided for you and what has been waiting. The
-memory is portable too:
+backfill mines your histories, instruction and memory files and repo
+mistake signals into reviewed candidates, every source passes the
+secret cleaner before it is stored, `coverage` reports what was read
+and what was skipped, and `doctor` checks the store against the
+secret rules. The memory is portable too:
 `backup` writes an age-encrypted bundle of the whole data home, and
 `restore` installs it on another machine, re-resolving the repos and
 the evidence against the new paths.
