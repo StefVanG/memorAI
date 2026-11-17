@@ -24,6 +24,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/backup"
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/doctor"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
@@ -106,6 +107,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runBackfill(rest, stdout, stderr, now)
 	case "coverage":
 		return runCoverage(rest, stdout, stderr)
+	case "doctor":
+		return runDoctor(rest, stdout, stderr, now)
 	case "backup":
 		return runBackup(rest, stdout, stderr)
 	case "restore":
@@ -231,6 +234,7 @@ Usage:
   memorai history survey
   memorai backfill [--max N]
   memorai coverage
+  memorai doctor
   memorai backup <file>
   memorai restore <file> [--force]
   memorai restore --check
@@ -1307,6 +1311,13 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 			}
 		}
 	}
+	// The doctor's line: when the store was last rescanned with the
+	// current secret rules (phase 2, task 7, design §8).
+	line, err := doctor.SummaryLine(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintln(stdout, line)
 	return 0
 }
 
@@ -1866,6 +1877,73 @@ func joinPairs(m map[string]int) string {
 	return strings.Join(parts, ", ")
 }
 
+// --- doctor ---
+
+// runDoctor runs the doctor (phase 2, task 7, design §8): the store
+// scan scrubs the secret spans it finds with today's rules — the
+// audit event names the table, row and column, never the value —
+// the canary self-test must drop every built-in canary through the
+// mining path, and the data folder must be 0700/0600, outside every
+// tracked repo and configured root, and not under a cloud-sync
+// folder. The exit code is 1 on any problem or canary failure;
+// scrubs alone exit 0.
+func runDoctor(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("doctor", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai doctor")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rep, err := doctor.Run(d, home, cfg, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	total := 0
+	tables := make([]string, 0, len(rep.Scrubbed))
+	for t, n := range rep.Scrubbed {
+		tables = append(tables, t)
+		total += n
+	}
+	sort.Strings(tables)
+	if total == 0 {
+		fmt.Fprintln(stdout, "scrubbed: 0 span(s)")
+	} else {
+		for _, t := range tables {
+			fmt.Fprintf(stdout, "scrubbed: %s: %d span(s)\n", t, rep.Scrubbed[t])
+		}
+	}
+	names := doctor.Canaries()
+	if len(rep.CanaryFailures) == 0 {
+		fmt.Fprintf(stdout, "canaries: %d of %d dropped\n", len(names), len(names))
+	} else {
+		for _, f := range rep.CanaryFailures {
+			fmt.Fprintf(stdout, "canary %s: not dropped\n", f)
+		}
+	}
+	for _, p := range rep.Problems {
+		fmt.Fprintf(stdout, "problem: %s\n", secrets.Redact(p))
+	}
+	if len(rep.Problems) > 0 || len(rep.CanaryFailures) > 0 {
+		fmt.Fprintf(stdout, "doctor: failed: %d problem(s), %d canary failure(s)\n",
+			len(rep.Problems), len(rep.CanaryFailures))
+		return 1
+	}
+	fmt.Fprintln(stdout, "doctor: ok")
+	return 0
+}
+
 // --- backup / restore ---
 
 // passphraseEnv is the non-interactive passphrase: tests and scripts
@@ -2005,6 +2083,19 @@ func printReport(stdout io.Writer, rep backup.Report) {
 	}
 	for _, p := range rep.ProbeProblems {
 		fmt.Fprintf(stdout, "%s\n", secrets.Redact(p))
+	}
+	for _, p := range rep.DoctorProblems {
+		fmt.Fprintf(stdout, "doctor: %s\n", secrets.Redact(p))
+	}
+	if len(rep.Scrubbed) > 0 {
+		tables := make([]string, 0, len(rep.Scrubbed))
+		for t := range rep.Scrubbed {
+			tables = append(tables, t)
+		}
+		sort.Strings(tables)
+		for _, t := range tables {
+			fmt.Fprintf(stdout, "doctor: scrubbed %d span(s) in %s\n", rep.Scrubbed[t], t)
+		}
 	}
 	if len(rep.ConfigDiffs) > 0 {
 		keys := make([]string, len(rep.ConfigDiffs))

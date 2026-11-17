@@ -161,6 +161,7 @@ memorai guard <repo>
 memorai history survey
 memorai backfill [--max N]
 memorai coverage
+memorai doctor
 memorai backup <file>
 memorai restore <file> [--force]
 memorai restore --check
@@ -389,6 +390,24 @@ memorai restore --check
   below). A sentence that follows a candidate and starts with
   `because`/`perché` is joined to it: one candidate carries the
   reason.
+- `doctor` re-checks the data home with the current rules, in
+  three parts. The store scan runs the secret rules over every
+  text column of every table (and config.json); a span found in
+  the store is scrubbed in place — removed and counted, never
+  kept — the FTS index is rebuilt, the WAL truncated and the
+  database VACUUMed, so the old bytes leave the file. A config
+  hit is a problem that names the key; the file is the user's and
+  is not edited. The scrub's audit events name the table, row and
+  column, never the value. The canary self-test runs the built-in
+  canaries — one per class of the secret rules — through the
+  mining path and requires each to come out dropped. The data
+  folder check wants the home 0700 and every file in it 0600, no
+  `.git` in the home, the home not inside a tracked repo or a
+  configured root, and not under a cloud-sync folder. Exit 1 on
+  any problem or canary failure; scrubs alone exit 0. The last
+  run's time and scrub count are stored in settings, and
+  `memorai summary` prints `doctor: last run <date>, <n> secret
+  spans removed` (or `doctor: never run`).
 - `backup <file>` writes the whole data home (store and config) to
   `<file>` as an age-encrypted archive — the one write memorAI makes
   outside the home. The file is mode `0600` and is never overwritten.
@@ -410,6 +429,13 @@ memorai restore --check
   saved by identity at their new paths, and every stored evidence is
   resolved: the report prints the repos found (new path), the repos
   the scan did not find, and the evidence that cannot be resolved.
+  Right after the install the doctor's store scan and data folder
+  checks run (the canary self-test stays with the doctor command):
+  an uncertain secret in an older backup — the kind the
+  before-install scan's certain-pattern check did not refuse — is
+  scrubbed with the current rules, and the report prints
+  `doctor: scrubbed <n> span(s) in <table>` per table and
+  `doctor: <problem>` per data folder problem.
   The restore also resets the machine facts, once: every current
   fact whose kind is in `machine_kinds` and whose status is
   `verified` goes back to `stated-unverified`, keeping

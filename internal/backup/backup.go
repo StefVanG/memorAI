@@ -35,6 +35,7 @@ import (
 	"filippo.io/age"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/doctor"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
@@ -71,6 +72,13 @@ type Report struct {
 	Recheck       []string
 	ProbeProblems []string
 	SecretHits    int
+	// The doctor runs its store scan and data folder checks (parts
+	// 1 and 3) right after the install (phase 2, task 7, design §8):
+	// an uncertain secret in an older backup — one the staged scan's
+	// certain-pattern check did not refuse — is scrubbed with today's
+	// rules, and the data folder is checked where the home landed.
+	Scrubbed       map[string]int
+	DoctorProblems []string
 }
 
 // Write writes the encrypted backup of the data home home to out
@@ -323,6 +331,18 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
+	// The doctor runs its store scan and data folder checks (parts
+	// 1 and 3) right after the install (phase 2, task 7, design §8):
+	// an uncertain secret in an older backup — one the staged
+	// scan's certain-pattern check did not refuse — is scrubbed with
+	// today's rules, and the data folder is checked where the home
+	// landed. The canary self-test stays with the doctor command.
+	drep, err := doctor.RunScan(d, home, cfg, time.Now())
+	if err != nil {
+		return rep, fmt.Errorf("memorai: doctor after restore: %w", err)
+	}
+	rep.Scrubbed = drep.Scrubbed
+	rep.DoctorProblems = drep.Problems
 	demoted, err := facts.DemoteMachineFacts(d, "restore", cfg.MachineKinds)
 	if err != nil {
 		return rep, err
@@ -345,6 +365,8 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 	out.ConfigDiffs = rep.ConfigDiffs
 	out.Recheck = rep.Recheck
 	out.ProbeProblems = rep.ProbeProblems
+	out.Scrubbed = rep.Scrubbed
+	out.DoctorProblems = rep.DoctorProblems
 	return out, nil
 }
 

@@ -108,11 +108,22 @@ var contextWords = []string{
 }
 
 // Clean returns text with each secret span replaced by [dropped], and
-// the count of spans dropped per class. Certain spans are the known
-// patterns plus whole PEM private-key blocks; uncertain spans are
-// high-entropy tokens. Overlapping spans merge into one. Values are
-// never kept in redacted form: they are dropped and counted.
+// the count of spans dropped per class. It is CleanWith with the
+// dropped marker.
 func Clean(text string) (string, Dropped) {
+	return CleanWith(text, droppedSpan)
+}
+
+// CleanWith is Clean with each secret span replaced by replacement
+// instead of the dropped marker. The class detection is shared
+// verbatim: the doctor's scrub (phase 2, task 7) judges with the
+// same rules but marks the removed span with its own marker, so a
+// scrubbed store row is told from a Cleaned one. Certain spans are
+// the known patterns plus whole PEM private-key blocks; uncertain
+// spans are high-entropy tokens. Overlapping spans merge into one.
+// Values are never kept in redacted form: they are dropped and
+// counted.
+func CleanWith(text, replacement string) (string, Dropped) {
 	var spans []span
 	for _, m := range Find(text) {
 		spans = append(spans, span{start: m.Start, end: m.End, certain: true})
@@ -146,7 +157,7 @@ func Clean(text string) (string, Dropped) {
 			d.Uncertain++
 		}
 		b.WriteString(text[last:sp.start])
-		b.WriteString(droppedSpan)
+		b.WriteString(replacement)
 		last = sp.end
 	}
 	b.WriteString(text[last:])
