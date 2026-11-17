@@ -659,7 +659,16 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 			if err := facts.Validate(it.Proposal); err != nil {
 				return nil, err
 			}
-			_, changeEvents, err = facts.SetTx(tx, decidedBy, it.Proposal, now)
+			// The one approval that verifies (phase 2, task 6): a
+			// proposal from the probe stores the observed value with
+			// status verified and last_checked the probe's time, in
+			// the same write; every other proposer stores
+			// stated-unverified, as before.
+			if it.Proposer == ProbeProposer {
+				_, changeEvents, err = facts.SetVerifiedTx(tx, decidedBy, it.Proposal, now)
+			} else {
+				_, changeEvents, err = facts.SetTx(tx, decidedBy, it.Proposal, now)
+			}
 		} else {
 			// The base-row check runs on the row as it stands inside
 			// this transaction: the proposal froze the row of the

@@ -209,6 +209,34 @@ func TestCleanKeepsLegitTokens(t *testing.T) {
 	}
 }
 
+// TestCleanKeepsGeneratedNamePaths: a generated name — a PascalCase
+// identifier with a numeric suffix, the shape of a temp test path —
+// is not a credential and survives Clean with the whole path kept;
+// a token that carries the same word structure but scatters its
+// digits like a credential is still dropped.
+func TestCleanKeepsGeneratedNamePaths(t *testing.T) {
+	path := "env PATH=/usr/bin:/bin HOME=/var/folders/1b/" +
+		"jhp61l_s1_v7l08hz3tw6t7c0000gn" +
+		"/T/TestProbeRunsOnlyConfigured143530583/002"
+	got, d := Clean(path)
+	if got != path {
+		t.Fatalf("Clean changed a generated test path:\n got %q\nwant %q", got, path)
+	}
+	if d != (Dropped{}) {
+		t.Fatalf("Dropped = %+v, want zero", d)
+	}
+	// The control: the same word structure, digits scattered through
+	// the name — a credential's shape — still dropped.
+	scattered := "Key9Value7Token5Data3Stream1"
+	out, dd := Clean("my key: " + scattered)
+	if strings.Contains(out, scattered) {
+		t.Fatalf("Clean leaked the scattered-digit token in %q", out)
+	}
+	if dd.Uncertain != 1 {
+		t.Fatalf("Dropped = %+v, want one uncertain span", dd)
+	}
+}
+
 // TestCleanIdempotent: a second clean pass over cleaned text changes
 // nothing, so Clean can be applied at every boundary.
 func TestCleanIdempotent(t *testing.T) {

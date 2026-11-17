@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -90,6 +91,35 @@ type Config struct {
 	// the qwen memories; the codex rollout summaries are not a
 	// source — the next phase (chat summaries) reads them.
 	MemoryFiles []string `json:"memory_files"`
+	// Probes is the allowlist of machine commands `memorai verify`
+	// runs (phase 2, task 6, design §4): the exact executable
+	// (absolute), fixed args, no shell, a fixed environment, a
+	// 1-30 second timeout, a capped, secret-cleaned output. Nothing
+	// but a listed probe is ever run. Default: empty — no probe,
+	// no verification.
+	Probes []Probe `json:"probes"`
+	// MachineKinds are the fact kinds the restore demotes on a new
+	// machine: every current fact of these kinds whose status is
+	// verified becomes stated-unverified (keeping last_checked)
+	// until a probe confirms it there (phase 2, task 6, design
+	// §8). Default: version, port, path.
+	MachineKinds []string `json:"machine_kinds"`
+}
+
+// Probe is one entry of the config's probes list: an allowlisted
+// command that observes the machine fact it is named for (phase 2,
+// task 6, design §4). Exec is the absolute path of the executable
+// (never a shell), Args its fixed arguments, Pattern a Go regexp
+// whose group v is the observed value, TimeoutSeconds the kill
+// deadline (1-30). The syntax is checked at config read; whether
+// Exec exists on this machine is not — verify and the restore
+// report say what is missing.
+type Probe struct {
+	Fact           string   `json:"fact"`
+	Exec           string   `json:"exec"`
+	Args           []string `json:"args"`
+	Pattern        string   `json:"pattern"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
 }
 
 // HistoryRoot is one entry of the config's history key: the adapter
@@ -123,6 +153,10 @@ func defaultConfig() Config {
 		// coverage row, never silently absent.
 		InstructionFiles: DefaultInstructionFiles,
 		MemoryFiles:      DefaultMemoryFiles,
+		// The default machine kinds (phase 2, task 6, design §8):
+		// the kinds the restore demotes on a new machine. A config
+		// that lists machine_kinds replaces the list.
+		MachineKinds: []string{"version", "port", "path"},
 	}
 }
 
@@ -170,6 +204,8 @@ var configKeys = map[string]bool{
 	"mining_queue_max":        true,
 	"instruction_files":       true,
 	"memory_files":            true,
+	"probes":                  true,
+	"machine_kinds":           true,
 }
 
 // miningMarkerKinds are the marker kinds mining_markers may carry
@@ -414,6 +450,14 @@ func LoadConfig(home string) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return cfg, fmt.Errorf("memorai: parse config.json: %w", err)
 	}
+	// machine_kinds: the decode above ran over the default, and a
+	// JSON null (a hand-written config, or one the tooling wrote
+	// with the list unset) clobbered it — restore the default when
+	// the key is absent or null: only an explicit list replaces it,
+	// and an explicit [] demotes nothing.
+	if raw, ok := keySet["machine_kinds"]; !ok || string(raw) == "null" {
+		cfg.MachineKinds = defaultConfig().MachineKinds
+	}
 	for i, p := range cfg.Roots {
 		expanded, err := expandHome(p)
 		if err != nil {
@@ -506,6 +550,37 @@ func LoadConfig(home string) (Config, error) {
 	for _, prefix := range cfg.MiningSkipPrefixes {
 		if prefix == "" {
 			return cfg, fmt.Errorf("memorai: config.json: mining_skip_prefixes carries an empty prefix")
+		}
+	}
+	// probes: the syntax of the allowlist (phase 2, task 6) is
+	// checked at config read, and every error names the fact.
+	// Whether the exec exists is not checked here: a config from
+	// another machine must still load (design §8) — verify and the
+	// restore report say what is missing on this one.
+	for i, p := range cfg.Probes {
+		if p.Fact == "" {
+			return cfg, fmt.Errorf("memorai: config.json: probes: entry %d has no fact", i)
+		}
+		if !filepath.IsAbs(p.Exec) {
+			return cfg, fmt.Errorf("memorai: config.json: probes: %s: exec must be an absolute path", p.Fact)
+		}
+		if p.TimeoutSeconds < 1 || p.TimeoutSeconds > 30 {
+			return cfg, fmt.Errorf("memorai: config.json: probes: %s: timeout_seconds must be between 1 and 30", p.Fact)
+		}
+		re, err := regexp.Compile(p.Pattern)
+		if err != nil {
+			return cfg, fmt.Errorf("memorai: config.json: probes: %s: pattern: %v", p.Fact, err)
+		}
+		// SubexpNames is indexed by capture group; entry 0 is the
+		// whole match and is always "".
+		hasV := false
+		for _, name := range re.SubexpNames()[1:] {
+			if name == "v" {
+				hasV = true
+			}
+		}
+		if !hasV {
+			return cfg, fmt.Errorf("memorai: config.json: probes: %s: pattern has no group v", p.Fact)
 		}
 	}
 	// instruction_files and memory_files: patterns under the

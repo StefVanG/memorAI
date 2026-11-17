@@ -58,14 +58,19 @@ const (
 // store — found: the repos the scan found (their new paths), the
 // tracked repos the scan did not find, the evidence that still
 // cannot be resolved, the config keys that differ between the
-// backup's config and the home's (when the home kept its own), and
-// the secret values the staged scan counted (0 on success).
+// backup's config and the home's (when the home kept its own), the
+// machine facts a restore demoted to stated-unverified (re-check: …
+// — restore --check lists none), the probe executables missing on
+// the machine, and the secret values the staged scan counted (0 on
+// success).
 type Report struct {
-	ReposFound   []string
-	ReposMissing []string
-	Unresolved   []string
-	ConfigDiffs  []string
-	SecretHits   int
+	ReposFound    []string
+	ReposMissing  []string
+	Unresolved    []string
+	ConfigDiffs   []string
+	Recheck       []string
+	ProbeProblems []string
+	SecretHits    int
 }
 
 // Write writes the encrypted backup of the data home home to out
@@ -304,13 +309,57 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 		return rep, fmt.Errorf("memorai: open %s: %w", dbPath, err)
 	}
 	defer d.Close()
+	// The demotion runs on the installed store, before the reconcile
+	// (phase 2, task 6, design §8): the restore lands on a new
+	// machine, so every current fact whose kind is in machine_kinds
+	// and whose status is verified goes back to stated-unverified,
+	// keeping last_checked — an old-machine value must never mark a
+	// copy stale. A probe re-verifies it on this machine; the report
+	// lists the demoted facts (re-check: …) and the probe
+	// executables missing here. Reconcile itself never demotes: a
+	// fact verified on the new machine stays verified through every
+	// later restore --check.
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return rep, err
+	}
+	demoted, err := facts.DemoteMachineFacts(d, "restore", cfg.MachineKinds)
+	if err != nil {
+		return rep, err
+	}
+	for _, f := range demoted {
+		rep.Recheck = append(rep.Recheck, recheckLine(f))
+	}
+	for _, p := range cfg.Probes {
+		// os.Stat follows symlinks: a linked executable is present.
+		if fi, err := os.Stat(p.Exec); err != nil || !fi.Mode().IsRegular() {
+			rep.ProbeProblems = append(rep.ProbeProblems,
+				"probe "+p.Fact+": "+p.Exec+" not found on this machine")
+		}
+	}
 	out, err := Reconcile(d, home)
 	if err != nil {
 		return rep, err
 	}
 	out.SecretHits = rep.SecretHits
 	out.ConfigDiffs = rep.ConfigDiffs
+	out.Recheck = rep.Recheck
+	out.ProbeProblems = rep.ProbeProblems
 	return out, nil
+}
+
+// recheckLine is the report line of a demoted machine fact: its key
+// and the day its value was last verified on the previous machine.
+func recheckLine(f facts.Fact) string {
+	day := "an unknown time"
+	if f.LastChecked != "" {
+		if t, err := time.Parse(time.RFC3339, f.LastChecked); err == nil {
+			day = t.Format("2006-01-02")
+		} else {
+			day = f.LastChecked
+		}
+	}
+	return "re-check: " + f.Key + " (last verified " + day + " on the previous machine)"
 }
 
 // Reconcile re-runs the post-restore reconcile on the current store

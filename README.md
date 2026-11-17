@@ -140,6 +140,7 @@ memorai fact history <id>
 memorai use add <id> <repo-path> <file> <pattern>
 memorai find <literal>
 memorai check
+memorai verify [<fact key>]
 memorai note <key> <text> [--repo <path>] [--evidence <text>]
 memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [--repo <path>] [--evidence <text>]
 memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
@@ -180,6 +181,30 @@ memorai restore --check
   `<valid_from> <status> <text>` per row.
 - `check` prints every drifted copy and every lost pattern; exit 1
   while anything needs attention.
+- `verify [<fact key>]` runs the allowlisted probes of the config's
+  `probes` list and checks the machine facts (a key limits the run
+  to that fact's probe): each probe is the exact executable and
+  args from the config — no shell — with a fixed environment
+  (`PATH` and `HOME` only), a timeout of `timeout_seconds`, and
+  stdout and stderr capped together at 64 KiB; the output is
+  secret-cleaned before the `pattern`'s group `v` is read from the
+  first match, so a secret the command printed is never stored. An
+  equal value sets the current row `verified` with
+  `last_checked` = now (an audited metadata change — no new row),
+  printed `verified: <key> = <value>`; a different value sets the
+  row `disputed` — the value is kept, so an old-machine value can
+  never mark a copy stale — and proposes the observed value as a
+  fact review item (proposer `memorai-probe`, source class S2),
+  routed like the mined items; a re-run while the proposal is open
+  prints `a proposal is already pending` and proposes nothing new.
+  Approving the probe's item is the one approval that verifies: the
+  observed value is stored with status `verified` and
+  `last_checked` the probe's time; every other approval stores
+  `stated-unverified`. A probe whose exec is missing, or that fails
+  or times out, leaves the fact as it is and is printed
+  (`probe <key>: <exec> not found on this machine`); exit 1 when
+  any probe could not run or no probe is configured for the given
+  key.
 - `pending` lists the fact and record proposals queued for a
   decision; `--mined` lists the mined candidates instead — the items
   the backfill proposed (proposer `memorai-mining`) that wait for the
@@ -385,10 +410,21 @@ memorai restore --check
   saved by identity at their new paths, and every stored evidence is
   resolved: the report prints the repos found (new path), the repos
   the scan did not find, and the evidence that cannot be resolved.
+  The restore also resets the machine facts, once: every current
+  fact whose kind is in `machine_kinds` and whose status is
+  `verified` goes back to `stated-unverified`, keeping
+  `last_checked` — the restore lands on a new machine, so a value
+  verified on the previous one is not verified here until a probe
+  confirms it (`memorai verify`); the report lists each demoted
+  fact (`re-check: <key> (last verified <date> on the previous
+  machine)`) and the probe executables missing on this machine
+  (`probe <key>: <exec> not found on this machine`).
 - `restore --check` takes no file and no passphrase: it re-runs the
   reconcile on the current store and exits 1 while a repo is missing
   or an evidence is unresolved — the state of the memory after a
-  machine change, in one command.
+  machine change, in one command. It never demotes: a fact re-verified
+  on the new machine stays verified through every later
+  `restore --check`.
 
 ## Writing memory
 
@@ -540,6 +576,8 @@ mode serialises the writers. It is never pushed.
 | `mining_queue_max` | The most mined items open at once before the backfill stops proposing and leaves the remaining sources pending (reason `queue full`), resumed by the next run (default 200; 0 keeps the default). |
 | `instruction_files` | The paths or globs of the instruction files you write (source class S2) that `backfill` reads as sources after the sessions: under your home, `~` allowed, `*` matching within one path component. A pattern matching no file is recorded `skipped` (reason `no match`), never silently absent. Default: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.qwen/QWEN.md`. |
 | `memory_files` | The paths or globs of the agents' native memory files (source class S3 — written by a model, not you), same syntax and rules as `instruction_files`. Default: `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/MEMORY.md`, `~/.codex/memories/memory_summary.md`, `~/.codex/memories/raw_memories.md`, `~/.qwen/memories/*.md`, `~/.qwen/memories/*/*.md`. The codex rollout summaries are deliberately not a source: they are per-session summaries, read by the next phase. |
+| `probes` | The allowlist of machine commands `memorai verify` may run: a list of `{ "fact", "exec", "args", "pattern", "timeout_seconds" }`. `exec` must be an absolute path (checked at config read, its existence is not — a config from another machine must still load); `pattern` is a Go regexp that must compile and carry the named group `v`; `timeout_seconds` must be 1–30. Every error names the fact. Default: empty. |
+| `machine_kinds` | The fact kinds the restore demotes on a new machine: a `verified` fact whose kind is listed goes back to `stated-unverified` (keeping `last_checked`) when a backup is restored — an old-machine value must never mark a copy stale. A list that is absent or `null` keeps the default; an explicit `[]` demotes nothing. Default: `version`, `port`, `path`. |
 | `reviewer_agent` | The MCP client name allowed to decide review items while you are away — unattended mode on, or the item open at least `review_fallback_minutes` — and, for the mined candidates, at once: a mined item waits only for this client. Empty (default) means no MCP client may decide, only you, through the CLI. In Stef's own config: `codex`. |
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |

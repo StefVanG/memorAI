@@ -293,6 +293,7 @@ type factRow struct {
 	Status      string `json:"status"`
 	ValidFrom   string `json:"valid_from"`
 	ValidTo     string `json:"valid_to,omitempty"`
+	LastChecked string `json:"last_checked,omitempty"`
 	Supersedes  int64  `json:"supersedes,omitempty"`
 }
 
@@ -300,7 +301,7 @@ func rowJSON(f Fact) string {
 	b, _ := json.Marshal(factRow{
 		Row: f.Row, Key: f.Key, Value: f.Value, Kind: f.Kind, Scope: f.Scope,
 		SourceClass: f.SourceClass, Status: f.Status, ValidFrom: f.ValidFrom,
-		ValidTo: f.ValidTo, Supersedes: f.Supersedes,
+		ValidTo: f.ValidTo, LastChecked: f.LastChecked, Supersedes: f.Supersedes,
 	})
 	return string(b)
 }
@@ -398,15 +399,46 @@ func Validate(f Fact) error {
 // it reads the current row through tx, marks it superseded with
 // valid_to = now when the value changed (design §4), and inserts the
 // new row with its supersedes link and every evidence row. The stored
-// status is always stated-unverified: phase 0 has no verifier, and
-// only a check verifies (design §4, phase 2). A Set with the same
+// status is always stated-unverified: only a check verifies (design
+// §4) — SetVerifiedTx is the one exception. A Set with the same
 // value as the current row is a no-op: zero changes, zero events.
 // The caller validates f with Validate and commits the transaction;
 // the events it returns commit the change and its audit rows
 // together (design §3). Exported so review can set the fact inside
 // its own decision write, item close and fact set in one transaction.
 func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []db.Event, err error) {
+	return setTx(tx, actor, f, "stated-unverified", nil, now)
+}
+
+// SetVerifiedTx is SetTx with the stored row verified: the approval
+// of a probe proposal is the one path that verifies a fact (phase 2,
+// task 6, design §4) — the row is stored with status verified and
+// last_checked the probe's time, taken from the proposal's
+// LastChecked when it carries one (the verify that proposed it),
+// else the decision time.
+func SetVerifiedTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []db.Event, err error) {
+	checkedAt := now
+	if f.LastChecked != "" {
+		if t, perr := time.Parse(time.RFC3339, f.LastChecked); perr == nil {
+			checkedAt = t
+		}
+	}
+	return setTx(tx, actor, f, "verified", &checkedAt, now)
+}
+
+// setTx is SetTx with the stored row's status and, when checkedAt is
+// set, its last_checked: the status the row is stored with is the
+// caller's (stated-unverified for a plain set, verified for the
+// probe's approval), everything else — the supersede, the no-op on
+// an unchanged value, the evidence rows, the audit events — is the
+// same.
+func setTx(tx *sql.Tx, actor string, f Fact, status string, checkedAt *time.Time, now time.Time) (old Fact, events []db.Event, err error) {
 	nowStr := now.UTC().Format(time.RFC3339)
+	var lastChecked *string
+	if checkedAt != nil {
+		s := checkedAt.UTC().Format(time.RFC3339)
+		lastChecked = &s
+	}
 	validFrom := f.ValidFrom
 	if validFrom == "" {
 		validFrom = nowStr
@@ -415,7 +447,6 @@ func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []
 	if scope == "" {
 		scope = "global"
 	}
-	const status = "stated-unverified"
 
 	// The current row is read inside the write transaction, not
 	// before it: Write begins IMMEDIATE, so concurrent Sets of the
@@ -453,9 +484,9 @@ func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []
 		})
 	}
 	res, err := tx.Exec(
-		`INSERT INTO facts(key, value, kind, scope, source_class, status, valid_from, supersedes) `+
-			`VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		f.Key, f.Value, f.Kind, scope, f.SourceClass, status, validFrom, superseded)
+		`INSERT INTO facts(key, value, kind, scope, source_class, status, valid_from, last_checked, supersedes) `+
+			`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.Key, f.Value, f.Kind, scope, f.SourceClass, status, validFrom, lastChecked, superseded)
 	if err != nil {
 		return old, nil, err
 	}
@@ -467,6 +498,9 @@ func SetTx(tx *sql.Tx, actor string, f Fact, now time.Time) (old Fact, events []
 		Key: f.Key, Value: f.Value, Kind: f.Kind, Scope: scope,
 		SourceClass: f.SourceClass, Status: status, ValidFrom: validFrom,
 		Row: newRow, Supersedes: supersedes,
+	}
+	if lastChecked != nil {
+		newFact.LastChecked = *lastChecked
 	}
 	events = append(events, db.Event{
 		Actor: actor, Op: "set", Table: "facts",
@@ -538,6 +572,135 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 		return ev, werr
 	})
 	return old, err
+}
+
+// MarkStatus changes the current row of key's status — and, when
+// checkedAt is non-zero, its last_checked — with no new row: the
+// verify's metadata change (phase 2, task 6, design §4: only a check
+// verifies, and a check updates the row in place, never supersede).
+// One write, one audit event (op verify or dispute). A key with no
+// current row is an error naming it; a call that would change
+// nothing writes nothing.
+func MarkStatus(d *db.DB, actor, key, status string, checkedAt time.Time) (Fact, error) {
+	if err := validateID(key); err != nil {
+		return Fact{}, err
+	}
+	if status != "verified" && status != "disputed" {
+		return Fact{}, fmt.Errorf("memorai: invalid status %q (want verified or disputed)", status)
+	}
+	var old Fact
+	nowStr := ""
+	if !checkedAt.IsZero() {
+		nowStr = checkedAt.UTC().Format(time.RFC3339)
+	}
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		cur, err := CurrentRow(tx, key)
+		if err != nil {
+			return nil, err
+		}
+		if cur.Key == "" {
+			return nil, fmt.Errorf("memorai: no fact %s", key)
+		}
+		if cur.Status == status && (nowStr == "" || cur.LastChecked == nowStr) {
+			old = cur
+			return nil, nil // nothing changes: no write, no event
+		}
+		query := `UPDATE facts SET status=? WHERE row=?`
+		args := []any{status, cur.Row}
+		if nowStr != "" {
+			query = `UPDATE facts SET status=?, last_checked=? WHERE row=?`
+			args = []any{status, nowStr, cur.Row}
+		}
+		if _, err := tx.Exec(query, args...); err != nil {
+			return nil, err
+		}
+		after := cur
+		after.Status = status
+		if nowStr != "" {
+			after.LastChecked = nowStr
+		}
+		op := "dispute"
+		if status == "verified" {
+			op = "verify"
+		}
+		old = cur
+		return []db.Event{{
+			Actor: actor, Op: op, Table: "facts",
+			RecordID: strconv.FormatInt(cur.Row, 10),
+			Before:   rowJSON(cur), After: rowJSON(after),
+		}}, nil
+	})
+	return old, err
+}
+
+// DemoteMachineFacts demotes every current fact whose kind is in
+// kinds from verified to stated-unverified, keeping last_checked
+// (phase 2, task 6, design §8: the restore lands on a new machine,
+// so a machine fact verified on the previous one is stated-unverified
+// until a probe confirms it there — an old-machine value must never
+// mark a copy stale). The demotion of every fact and its audit
+// events commit in one write, and the demoted facts are returned for
+// the report. An empty kinds list changes nothing.
+func DemoteMachineFacts(d *db.DB, actor string, kinds []string) ([]Fact, error) {
+	if len(kinds) == 0 {
+		return nil, nil
+	}
+	inKinds := make(map[string]bool, len(kinds))
+	for _, k := range kinds {
+		inKinds[k] = true
+	}
+	rows, err := d.SQL().Query(`SELECT ` + factColumns + ` FROM facts WHERE status='verified' ORDER BY key`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: list verified facts: %w", err)
+	}
+	var demoted []Fact
+	for rows.Next() {
+		f, err := scanFact(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if inKinds[f.Kind] {
+			demoted = append(demoted, f)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(demoted) == 0 {
+		return nil, nil
+	}
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var events []db.Event
+		for _, f := range demoted {
+			res, err := tx.Exec(
+				`UPDATE facts SET status='stated-unverified' WHERE row=? AND status='verified'`, f.Row)
+			if err != nil {
+				return nil, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				continue // a concurrent decision moved the row: nothing changed
+			}
+			after := f
+			after.Status = "stated-unverified"
+			events = append(events, db.Event{
+				Actor: actor, Op: "demote", Table: "facts",
+				RecordID: strconv.FormatInt(f.Row, 10),
+				Before:   rowJSON(f), After: rowJSON(after),
+			})
+		}
+		return events, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return demoted, nil
 }
 
 // agentsAccount renders a bool for the evidence.agents_account column.

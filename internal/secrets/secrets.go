@@ -185,8 +185,11 @@ func mergeSpans(in []span) []span {
 // its pieces, so rules (a) and (b) are judged on each "/"-separated
 // segment of the token; random tokens of 24 or more chars almost
 // always contain a digit, so a segment is considered only when it is
-// at least 24 chars and mixes digits and letters. When any segment
-// matches, the whole token is dropped as one span.
+// at least 24 chars and mixes digits and letters. A segment that has
+// the shape of a program identifier (a PascalCase name with a numeric
+// suffix, like a generated test path) is not a credential and is
+// never dropped. When any segment matches, the whole token is dropped
+// as one span.
 //
 // (a) a segment within 40 chars of a context word, at 3.5 bits/char
 // of entropy or more; (b) a segment out of context, at 4.3 bits/char
@@ -200,6 +203,9 @@ func uncertain(tok, before string) bool {
 	near := nearKeyword(before)
 	for _, seg := range strings.Split(tok, "/") {
 		if len(seg) < 24 || !hasDigitAndLetter(seg) {
+			continue
+		}
+		if identifierLike(seg) {
 			continue
 		}
 		h := shannon(seg)
@@ -236,6 +242,37 @@ func hasDigitAndLetter(s string) bool {
 			letter = true
 		}
 		if digit && letter {
+			return true
+		}
+	}
+	return false
+}
+
+// identifierLike reports whether s has the shape of a program
+// identifier rather than a credential: its letters carry word
+// structure — a lowercase letter followed by an uppercase one, the
+// boundary of a PascalCase name — and its digits form a single
+// contiguous run touching one end of the name, the numeric suffix a
+// tooling generates (a test name plus a counter, in a temp path).
+// Random credentials scatter their digits through the name, so their
+// digits never form one end run, and the rule only exempts that
+// named shape.
+func identifierLike(s string) bool {
+	first, last, count := -1, -1, 0
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= '0' && c <= '9' {
+			if first < 0 {
+				first = i
+			}
+			last, count = i, count+1
+		}
+	}
+	if count == 0 || count != last-first+1 || (first != 0 && last != len(s)-1) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		a, b := s[i-1], s[i]
+		if a >= 'a' && a <= 'z' && b >= 'A' && b <= 'Z' {
 			return true
 		}
 	}

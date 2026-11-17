@@ -28,6 +28,7 @@ import (
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/mining"
+	"github.com/StefVanG/memorai/internal/probe"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
@@ -75,6 +76,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runFind(rest, stdout, stderr)
 	case "check":
 		return runCheck(rest, stdout, stderr)
+	case "verify":
+		return runVerify(rest, stdout, stderr, now)
 	case "pending":
 		return runPending(rest, stdout, stderr)
 	case "show":
@@ -214,6 +217,7 @@ Usage:
   memorai use add <id> <repo-path> <file> <pattern>
   memorai find <literal>
   memorai check
+  memorai verify [<fact key>]
   memorai pending [--mined]
   memorai show <id>
   memorai approve <id>
@@ -956,6 +960,116 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\n", strings.TrimPrefix(e.Error(), "memorai: "))
 	}
 	if len(drift) > 0 || len(errs) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// --- verify ---
+
+// runVerify runs the config's allowlisted probes and checks the
+// machine facts (phase 2, task 6, design §4): the equal value sets
+// the current row to verified with last_checked = now, an audited
+// metadata change with no new row; a different value sets the row
+// to disputed — the value is kept, so an old-machine value can
+// never mark a copy stale — and proposes the observed value as a
+// fact review item for the user (proposer memorai-probe, evidence
+// kind statement, source class S2), routed like the mined items.
+// A missing exec or a failed probe leaves the fact as it is and is
+// reported; a key argument restricts the run to that fact's probe.
+func runVerify(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("verify", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) > 1 {
+		return usageErr(stderr, "usage: memorai verify [<fact key>]")
+	}
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	var probes []store.Probe
+	for _, p := range cfg.Probes {
+		if len(pos) == 0 || p.Fact == pos[0] {
+			probes = append(probes, p)
+		}
+	}
+	if len(pos) == 1 && len(probes) == 0 {
+		fmt.Fprintf(stderr, "verify: no probe configured for %s\n", pos[0])
+		return 1
+	}
+	if len(probes) == 0 {
+		fmt.Fprintln(stdout, "verify: no probes configured")
+		return 0
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	failed := false
+	for _, p := range probes {
+		// os.Stat follows symlinks: a linked executable is present.
+		if fi, err := os.Stat(p.Exec); err != nil || !fi.Mode().IsRegular() {
+			fmt.Fprintf(stderr, "probe %s: %s not found on this machine\n", p.Fact, p.Exec)
+			failed = true
+			continue
+		}
+		cur, err := facts.Get(d, p.Fact)
+		if err != nil {
+			if facts.IsNoFact(err) {
+				fmt.Fprintf(stdout, "verify: %s: no current fact\n", p.Fact)
+				if len(pos) == 1 {
+					failed = true
+				}
+				continue
+			}
+			return fail(err, stderr)
+		}
+		value, err := probe.Run(p)
+		if err != nil {
+			fmt.Fprintln(stderr, unprefixed(err))
+			failed = true
+			continue
+		}
+		if value == cur.Value {
+			if _, err := facts.MarkStatus(d, "verify", p.Fact, "verified", now); err != nil {
+				return fail(err, stderr)
+			}
+			fmt.Fprintf(stdout, "verified: %s = %s (last checked %s)\n",
+				p.Fact, secrets.Redact(value), nowStr)
+			continue
+		}
+		if _, err := facts.MarkStatus(d, "verify", p.Fact, "disputed", time.Time{}); err != nil {
+			return fail(err, stderr)
+		}
+		var open int
+		if err := d.SQL().QueryRow(
+			`SELECT COUNT(*) FROM review_items WHERE target='fact' AND fact_key=? AND state='open'`, p.Fact,
+		).Scan(&open); err != nil {
+			return fail(err, stderr)
+		}
+		if open > 0 {
+			fmt.Fprintf(stdout, "disputed: %s = %s (the probe printed %s); a proposal is already pending\n",
+				p.Fact, secrets.Redact(cur.Value), secrets.Redact(value))
+			continue
+		}
+		prop, err := review.Propose(d, review.ProbeProposer, facts.Fact{
+			Key: cur.Key, Kind: cur.Kind, Scope: cur.Scope, SourceClass: "S2",
+			Value: value, LastChecked: nowStr,
+			Evidence: []facts.Evidence{{
+				SourceClass: "S2", Kind: "statement",
+				Summary: "probe " + filepath.Base(p.Exec) + " printed " + value,
+			}},
+		}, now)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintf(stdout, "disputed: %s = %s (the probe printed %s); proposed as fact-%d for review\n",
+			p.Fact, secrets.Redact(cur.Value), secrets.Redact(value), prop.ID)
+	}
+	if failed {
 		return 1
 	}
 	return 0
@@ -1885,6 +1999,12 @@ func printReport(stdout io.Writer, rep backup.Report) {
 	}
 	for _, u := range rep.Unresolved {
 		fmt.Fprintf(stdout, "unresolved: %s\n", secrets.Redact(u))
+	}
+	for _, r := range rep.Recheck {
+		fmt.Fprintf(stdout, "%s\n", secrets.Redact(r))
+	}
+	for _, p := range rep.ProbeProblems {
+		fmt.Fprintf(stdout, "%s\n", secrets.Redact(p))
 	}
 	if len(rep.ConfigDiffs) > 0 {
 		keys := make([]string, len(rep.ConfigDiffs))
