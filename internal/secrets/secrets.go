@@ -188,8 +188,9 @@ func mergeSpans(in []span) []span {
 // at least 24 chars and mixes digits and letters. A segment that has
 // the shape of a program identifier (a PascalCase name with a numeric
 // suffix, like a generated test path) is not a credential and is
-// never dropped. When any segment matches, the whole token is dropped
-// as one span.
+// never dropped — but only out of context: when a context word is
+// near, rule (a) judges the segment as before. When any segment
+// matches, the whole token is dropped as one span.
 //
 // (a) a segment within 40 chars of a context word, at 3.5 bits/char
 // of entropy or more; (b) a segment out of context, at 4.3 bits/char
@@ -205,7 +206,7 @@ func uncertain(tok, before string) bool {
 		if len(seg) < 24 || !hasDigitAndLetter(seg) {
 			continue
 		}
-		if identifierLike(seg) {
+		if !near && identifierLike(seg) {
 			continue
 		}
 		h := shannon(seg)

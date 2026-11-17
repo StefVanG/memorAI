@@ -237,6 +237,43 @@ func TestCleanKeepsGeneratedNamePaths(t *testing.T) {
 	}
 }
 
+// TestIdentifierExemptionNotInContext: the identifier exemption
+// applies only out of context. A PascalCase word with a numeric
+// suffix right after a context word is judged by rule (a) and
+// dropped; the same word out of context, as a temp-path segment, is
+// kept.
+func TestIdentifierExemptionNotInContext(t *testing.T) {
+	// The word is built at runtime, never a literal that looks like a
+	// key: 24+ chars, PascalCase, its digits only as a suffix.
+	var word string
+	for _, p := range []string{"Test", "Identifier", "Exemption", "Word"} {
+		word += p
+	}
+	word += "12345"
+	if len(word) < 24 {
+		t.Fatalf("word %q is %d chars, want at least 24", word, len(word))
+	}
+
+	for _, prefix := range []string{"my password is ", "token "} {
+		got, d := Clean(prefix + word)
+		if strings.Contains(got, word) {
+			t.Fatalf("Clean kept the in-context word %q in %q", word, got)
+		}
+		if d.Certain != 0 || d.Uncertain != 1 {
+			t.Fatalf("Dropped = %+v, want {Certain: 0, Uncertain: 1}", d)
+		}
+	}
+
+	path := "/var/folders/" + "jhp61l_s1_v7l08hz3tw6t7c0000gn" + "/T/" + word + "/001"
+	got, d := Clean(path)
+	if got != path {
+		t.Fatalf("Clean changed the out-of-context path:\n got %q\nwant %q", got, path)
+	}
+	if d != (Dropped{}) {
+		t.Fatalf("Dropped = %+v, want zero", d)
+	}
+}
+
 // TestCleanIdempotent: a second clean pass over cleaned text changes
 // nothing, so Clean can be applied at every boundary.
 func TestCleanIdempotent(t *testing.T) {
