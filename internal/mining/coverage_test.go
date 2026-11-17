@@ -235,14 +235,14 @@ func TestBackfillCoverageStates(t *testing.T) {
 		}
 	}
 
-	// Five rows plus the three settings keys: eight audited writes,
+	// Five rows plus the five settings keys: ten audited writes,
 	// all by the job itself.
 	evs, err := d.Audit(context.Background(), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 9 {
-		t.Fatalf("audit events = %d, want 9 (5 rows + 4 settings)", len(evs))
+	if len(evs) != 10 {
+		t.Fatalf("audit events = %d, want 10 (5 rows + 5 settings)", len(evs))
 	}
 	for _, ev := range evs {
 		if ev.Actor != "memorai" || ev.Op != "backfill" || (ev.Table != "coverage" && ev.Table != "settings") {
@@ -257,6 +257,84 @@ func TestBackfillCoverageStates(t *testing.T) {
 	}
 	if got := setting(t, d, "backfill_root_errors"); got != "[]" {
 		t.Errorf("backfill_root_errors = %q, want \"[]\"", got)
+	}
+}
+
+// TestSymlinkHistoryRootIsIncomplete (Codex fix A.3): a history root
+// that is a symlink — even to a directory that parses fine — is a
+// root error, like an unreadable one: the sessions it serves are read
+// through a path the user did not configure, and a root that swaps
+// from a directory to a symlink would silently change what is
+// covered. The verdict says so; the hole closes when the root is a
+// directory again.
+func TestSymlinkHistoryRootIsIncomplete(t *testing.T) {
+	_, root, cfg, d := env(t)
+	clearRoot(t, root)
+	// The sessions live in a plain directory; the root is a symlink
+	// to it.
+	real := filepath.Join(filepath.Dir(root), "claude-real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const sid = "c8f1a2b4-3d5e-4f6a-8b7c-9d0e1f2a3b4c"
+	writeSession(t, real, "s1.jsonl", sid, []string{userLine(sid, "11111111-0000-4000-8000-000000000011",
+		"2026-01-02T09:00:00.000Z", "fix the failing test")})
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, root); err != nil {
+		t.Fatal(err)
+	}
+
+	now := testNow()
+	rep, err := Backfill(d, cfg, "", Options{}, now)
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	want := root + ": symlink root"
+	if len(rep.RootErrors) != 1 || rep.RootErrors[0] != want {
+		t.Errorf("RootErrors = %v, want [%q]", rep.RootErrors, want)
+	}
+	if rep.Sources != 0 || rep.Parsed != 0 {
+		t.Errorf("report = %+v, want nothing read through the symlink", rep)
+	}
+	if got := setting(t, d, "backfill_root_errors"); got != `["`+want+`"]` {
+		t.Errorf("backfill_root_errors = %s, want %q", got, `["`+want+`"]`)
+	}
+	sum, err := Coverage(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Complete {
+		t.Fatalf("coverage complete with a symlink root, Why = %v", sum.Why)
+	}
+	found := false
+	for _, w := range sum.Why {
+		if w == "a root failed to read in the last run: "+want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Why = %v, want the symlink root error named", sum.Why)
+	}
+
+	// The root back to a plain directory: the hole closes and the
+	// sessions are covered.
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(real, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Backfill(d, cfg, "", Options{}, now.Add(time.Hour)); err != nil {
+		t.Fatalf("Backfill run 2: %v", err)
+	}
+	sum, err = Coverage(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sum.Complete || len(sum.Why) != 0 {
+		t.Errorf("after the root is a directory again: Complete = %v, Why = %v, want complete", sum.Complete, sum.Why)
 	}
 }
 
@@ -294,8 +372,8 @@ func TestBackfillResumesAndSkipsUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs2) != len(evs1)+4 {
-		t.Errorf("run 2 audit events = %d, want %d (the 4 settings writes only)", len(evs2), len(evs1)+4)
+	if len(evs2) != len(evs1)+5 {
+		t.Errorf("run 2 audit events = %d, want %d (the 5 settings writes only)", len(evs2), len(evs1)+5)
 	}
 
 	// Grow one session: a new user line under its own session id.

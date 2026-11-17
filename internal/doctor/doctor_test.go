@@ -12,9 +12,11 @@ import (
 	"github.com/StefVanG/memorai/internal/backup"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/doctor"
+	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -666,5 +668,104 @@ func TestDoctorContextTokenScrubbed(t *testing.T) {
 	}
 	if strings.Contains(text, tok) {
 		t.Errorf("record text still carries the context token: %q", text)
+	}
+}
+
+// TestDoctorKeepsMinedKeysInJSON (Codex fix A.9): a mined key is
+// built from the user's own words, and the words can read as a
+// context token — the whole-cell scan flags them, because the JSON
+// field name "key" is a context word within 40 chars of the slug.
+// The doctor must not scrub the key out of the proposal: a cell that
+// is valid JSON is judged one string value at a time, where the
+// field name is not context, and the item stays approvable with its
+// key.
+func TestDoctorKeepsMinedKeysInJSON(t *testing.T) {
+	home := t.TempDir()
+	d := testHome(t, home)
+	defer d.Close()
+	now := time.Now()
+
+	// The mined key: a long slug plus a six-hex tail, 37 chars of
+	// the tail mixing letters and digits (entropy above the 3.5
+	// floor) — a context token to the whole-cell scan, no token at
+	// all judged alone (no context word before it, no uppercase).
+	key := "mined.always-use-tabs-in-this-project-ab12cd"
+	text := "Always use tabs in this project."
+	rec := records.Record{
+		Kind: "rule", Key: key, Scope: "global", Text: text,
+		SourceClass: "S1",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S1", Kind: "session", Adapter: "claude",
+			ObservedAt: now.UTC().Format(time.RFC3339),
+			Summary:    "claude session: the user said",
+			Quote:      text,
+		}},
+	}
+	prop, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal proposal: %v", err)
+	}
+	// Premise: the whole-cell scan flags the key — the bug this
+	// fix removes.
+	if _, dropped := secrets.CleanWith(string(prop), "[x]"); dropped.Certain+dropped.Uncertain == 0 {
+		t.Fatalf("premise: the whole-cell scan finds no span in %s", prop)
+	}
+	// The real mined proposal path: the mining proposer, the item
+	// open, the mined row planted open as the backfill leaves it.
+	it, err := review.ProposeRecord(d, review.MinerProposer, rec, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	raw := rawWrite(t, home)
+	if _, err := raw.Exec(
+		`INSERT INTO mined(hash, kind, scope, item_id, state, first_seen)
+		 VALUES (?, 'rule', 'global', ?, 'open', ?)`,
+		strings.Repeat("ab", 32), it.ID, now.UTC().Format(time.RFC3339)); err != nil {
+		raw.Close()
+		t.Fatalf("plant mined row: %v", err)
+	}
+	raw.Close()
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	rep, err := doctor.Run(d, home, cfg, now)
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+	total := 0
+	for table, n := range rep.Scrubbed {
+		total += n
+		if n > 0 {
+			t.Errorf("Scrubbed[%s] = %d, want 0 (the mined key is the user's words, not a secret)", table, n)
+		}
+	}
+	if total != 0 {
+		t.Errorf("doctor scrubbed %d spans, want 0", total)
+	}
+	if len(rep.Problems) != 0 {
+		t.Errorf("Problems = %v, want none", rep.Problems)
+	}
+
+	// The stored proposal still carries the key intact.
+	var proposal string
+	if err := d.SQL().QueryRow(`SELECT proposal FROM review_items WHERE id=?`, it.ID).Scan(&proposal); err != nil {
+		t.Fatalf("read proposal: %v", err)
+	}
+	if !strings.Contains(proposal, key) {
+		t.Errorf("stored proposal %q, want the key intact", proposal)
+	}
+
+	// The item is still approvable, and the record lands on its key.
+	if err := review.Approve(d, "user", "checked the quote", it.ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	var storedKey string
+	if err := d.SQL().QueryRow(`SELECT key FROM records WHERE kind=? AND scope=?`, "rule", "global").Scan(&storedKey); err != nil {
+		t.Fatalf("read record: %v", err)
+	}
+	if storedKey != key {
+		t.Errorf("record key = %q, want %q", storedKey, key)
 	}
 }

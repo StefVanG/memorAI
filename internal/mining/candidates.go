@@ -9,9 +9,9 @@
 //   - no-op: the candidate's hash is already stored in any state —
 //     re-runs stay idempotent and a rejection is remembered;
 //   - duplicate: the candidate's normalized text equals a current
-//     record in its scope (or its key is already open): memory holds
-//     it, so the mined row is stored as duplicate and nothing is
-//     proposed;
+//     record in its scope, or its key — even the full-digest one —
+//     is occupied: memory holds it, so the mined row is stored as
+//     duplicate and nothing is proposed;
 //   - dropped: the secret cleaning left the sentence empty or more
 //     than half of its words dropped — a secret, not a statement: it
 //     is counted and never stored.
@@ -191,17 +191,48 @@ func minedProposalTx(d *db.DB, rec records.Record, hash string, queueMax int, no
 		if dup {
 			return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
 		}
-		// 3. The key is already open (a 6-hex hash or slug collision
-		// with a different statement): store this candidate as a
-		// duplicate of the open proposal, never propose twice.
-		var openKey int
-		if err := tx.QueryRow(
-			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
-			rec.Kind, rec.Key, rec.Scope).Scan(&openKey); err != nil {
+		// 3. The key is occupied — by an open proposal (a six-hex
+		// hash or slug collision with a different statement) or by
+		// a current record of the same kind and scope (its text
+		// necessarily differs: the same text was the duplicate case
+		// above) — and a proposal on it would overwrite what memory
+		// holds there. The candidate moves to the key carrying the
+		// full digest: the collision can only ever live in the
+		// six-hex suffix, and the digest is unique per candidate.
+		// If that key is occupied too, the candidate is stored as
+		// duplicate (Codex fix A.8).
+		occupied := func(key string) (bool, error) {
+			var n int
+			if err := tx.QueryRow(
+				`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
+				rec.Kind, key, rec.Scope).Scan(&n); err != nil {
+				return false, err
+			}
+			if n > 0 {
+				return true, nil
+			}
+			if err := tx.QueryRow(
+				`SELECT COUNT(*) FROM records WHERE kind=? AND key=? AND scope=?
+				 AND status NOT IN ('superseded','retracted')`,
+				rec.Kind, key, rec.Scope).Scan(&n); err != nil {
+				return false, err
+			}
+			return n > 0, nil
+		}
+		occ, err := occupied(rec.Key)
+		if err != nil {
 			return nil, err
 		}
-		if openKey > 0 {
-			return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
+		if occ {
+			fallback := minedKeyFull(rec.Key, hash)
+			occ, err = occupied(fallback)
+			if err != nil {
+				return nil, err
+			}
+			if occ {
+				return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
+			}
+			rec.Key = fallback
 		}
 		// 4. The mined queue is at its cap: not proposed; the source
 		// stays pending and the run stops.
@@ -309,30 +340,54 @@ func minedSlug(text, fallback string) string {
 	return slug
 }
 
-// minedHash is the key's hash: the first six hex of the SHA-256 of
-// kind|scope|normalized text. The same statement, in the same scope,
-// as the same kind always mines the same key: idempotency across
-// runs and the memory of a rejection.
-func minedHash(kind, scope, text string) string {
-	sum := sha256.Sum256([]byte(kind + "|" + scope + "|" + normalizeText(text)))
-	return hex.EncodeToString(sum[:])[:6]
+// minedHashFn computes one mined identity: the full SHA-256 hex of
+// the input. The full digest is the mined row's identity (Codex fix
+// A.7): the key only shows its first six hex chars, and a short-hash
+// collision is a coincidence of the display, not of the identity.
+// The unexported variable lets the tests force a collision; no
+// migration is needed for the digest-length change because nobody
+// ran a backfill on a real store yet.
+var minedHashFn = func(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
-// minedKey is the candidate's key: mined.<slug>-<hash6>. The key is
-// built from the user's own words and is checked for secret patterns
-// at the proposal — so it must never match one: a slug that happens
-// to form one (the word "sk" followed by dash-joined words reads as
-// an openai-style key) would refuse the proposal and abort the run.
-// Such a key falls back to mined-<hash6>: the same words give the
-// same fallback (idempotency kept), and no rule matches that shape —
-// a rule needs more characters after its marker than the key
-// carries, or a character the key has not.
+// minedHash is the key's hash: the full SHA-256 of kind|scope|
+// normalized text. The same statement, in the same scope, as the
+// same kind always mines the same key: idempotency across runs and
+// the memory of a rejection.
+func minedHash(kind, scope, text string) string {
+	return minedHashFn(kind + "|" + scope + "|" + normalizeText(text))
+}
+
+// minedKey is the candidate's key: mined.<slug>-<hash6>, where
+// hash6 is the first six hex of the candidate's full digest — the
+// digest is the identity, the key shows a prefix (Codex fix A.7).
+// The key is built from the user's own words and is checked for
+// secret patterns at the proposal — so it must never match one: a
+// slug that happens to form one (the word "sk" followed by
+// dash-joined words reads as an openai-style key) would refuse the
+// proposal and abort the run. Such a key falls back to
+// mined-<hash6>: the same words give the same fallback (idempotency
+// kept), and no rule matches that shape — a rule needs more
+// characters after its marker than the key carries, or a character
+// the key has not.
 func minedKey(slug, hash string) string {
-	key := "mined." + slug + "-" + hash
+	hash6 := hash[:6]
+	key := "mined." + slug + "-" + hash6
 	if secrets.Contains(key) {
-		return "mined-" + hash
+		return "mined-" + hash6
 	}
 	return key
+}
+
+// minedKeyFull is the key of a candidate whose short-hash key is
+// occupied: the six-hex suffix of the key — the same shape in both
+// key forms, so the splice is one rule — becomes the full 64-hex
+// digest (Codex fix A.8). The collision can only ever live in the
+// six-hex suffix; the full digest is unique per candidate.
+func minedKeyFull(key, hash string) string {
+	return key[:len(key)-6] + hash
 }
 
 // normalizeText is the text the key hash and the duplicate check run

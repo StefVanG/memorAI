@@ -41,12 +41,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
@@ -286,6 +288,12 @@ func evidenceSummaryFile(class, rel string) string {
 // it returns the bytes and the file's SHA-256 digest, the skip
 // reason when the opening is refused (skipped and counted, never
 // read), or errFileGone when the file vanished after the discovery.
+// The open is the boundary (Codex fix A.6): O_NOFOLLOW, then the
+// regular-file requirement re-checked on the opened descriptor —
+// the same pattern as history.openSession — and the read is capped
+// at the size plus one byte, so a file that grows past the cap
+// between the stat and the read is refused as too large instead of
+// read whole.
 func openFileSource(fs fileSource) (data []byte, digest, skipReason string, err error) {
 	fi, err := os.Lstat(fs.abs)
 	if err != nil {
@@ -304,9 +312,27 @@ func openFileSource(fs fileSource) (data []byte, digest, skipReason string, err 
 	case fi.Size() > maxFileSize:
 		return nil, "", "too large", nil
 	}
-	data, err = os.ReadFile(fs.abs)
+	f, err := os.OpenFile(fs.abs, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", "", errFileGone
+		}
+		return nil, "", "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, "", "", err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, "", "not a file", nil
+	}
+	data, err = io.ReadAll(io.LimitReader(f, maxFileSize+1))
+	if err != nil {
+		return nil, "", "", err
+	}
+	if len(data) > maxFileSize {
+		return nil, "", "too large", nil
 	}
 	sum := sha256.Sum256(data)
 	return data, hex.EncodeToString(sum[:]), "", nil
@@ -504,9 +530,9 @@ func retractionReason(rel string) string {
 // distinct from the candidate's hash (a known candidate hash would
 // make the retraction a no-op forever) and stable across runs, so a
 // retraction is never proposed twice and a rejection is remembered.
+// The full digest, like every mined identity (Codex fix A.7).
 func retractHash(kind, scope, text string) string {
-	sum := sha256.Sum256([]byte("retract|" + kind + "|" + scope + "|" + normalizeText(text)))
-	return hex.EncodeToString(sum[:])[:6]
+	return minedHashFn("retract|" + kind + "|" + scope + "|" + normalizeText(text))
 }
 
 // oneRetraction proposes the retraction of the current record rec

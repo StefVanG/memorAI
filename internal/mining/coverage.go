@@ -18,8 +18,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
@@ -37,6 +39,19 @@ const (
 	discoveredKey = "backfill_discovered"
 	rootErrorsKey = "backfill_root_errors"
 	duplicatesKey = "backfill_duplicates"
+	// storePendingKey is the comma-separated list of the store-level
+	// lesson scans that did not finish in the last run (Codex fix
+	// A.2): a scan that stopped at the queue cap, or never ran
+	// because the queue was already full, is a hole in the coverage
+	// the verdict must name. Empty when both finished.
+	storePendingKey = "backfill_store_pending"
+)
+
+// The names of the two store-level lesson scans (phase 2, task 5),
+// in the order storePendingKey lists them.
+const (
+	scanSupersededDecisions = "superseded-decisions"
+	scanRejectedItems       = "rejected-items"
 )
 
 // covRow is one row of the coverage table (migration 4). Source is
@@ -221,6 +236,15 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 			// LoadConfig rejects unknown adapters; unreachable
 			// unless the config was bypassed.
 			return rep, fmt.Errorf("memorai: config.json: unknown history adapter %q", h.Adapter)
+		}
+		// A symlinked root is a root error, like an unreadable one
+		// (Codex fix A.3): the sessions it points at are read through
+		// a path the user did not configure, and a root that swaps
+		// from a directory to a symlink would silently change what
+		// is covered. The verdict says so.
+		if fi, err := os.Lstat(h.Path); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			rep.RootErrors = append(rep.RootErrors, h.Path+": symlink root")
+			continue
 		}
 		found, err := history.Discover(a, h.Path)
 		if err != nil {
@@ -493,14 +517,18 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 	// signals, after the sessions and the files, through the same
 	// coverage table and the same run caps. Its two store-level
 	// scans (superseded decisions, rejected review items) run once
-	// per run, unless the queue is full.
-	if n, err := repoPhase(d, cfg, stored, opt, now, &rep, &processed, &queueFull); err != nil {
+	// per run, unless the queue is full; a scan that stops at the
+	// cap, or does not run at all, comes back as pending (Codex fix
+	// A.2).
+	var storePending []string
+	if n, sp, err := repoPhase(d, cfg, stored, opt, now, &rep, &processed, &queueFull); err != nil {
 		return rep, err
 	} else {
 		discovered += n
+		storePending = sp
 	}
 
-	if err := writeRunSettings(d, discovered, rep.Duplicates, rep.RootErrors, nowStr); err != nil {
+	if err := writeRunSettings(d, discovered, rep.Duplicates, rep.RootErrors, storePending, nowStr); err != nil {
 		return rep, err
 	}
 	return rep, nil
@@ -619,9 +647,11 @@ func rowJSON(r *covRow) string {
 }
 
 // writeRunSettings stores the last run's time, the number of sources
-// it discovered, its duplicates count and its root errors in settings
-// (migration 3), one audited write for the four keys together.
-func writeRunSettings(d *db.DB, discovered, duplicates int, rootErrors []string, nowStr string) error {
+// it discovered, its duplicates count, its root errors and its
+// unfinished store-level scans (empty when both finished) in
+// settings (migration 3), one audited write for the five keys
+// together.
+func writeRunSettings(d *db.DB, discovered, duplicates int, rootErrors, storePending []string, nowStr string) error {
 	if rootErrors == nil {
 		rootErrors = []string{}
 	}
@@ -634,6 +664,7 @@ func writeRunSettings(d *db.DB, discovered, duplicates int, rootErrors []string,
 		{discoveredKey, strconv.Itoa(discovered)},
 		{duplicatesKey, strconv.Itoa(duplicates)},
 		{rootErrorsKey, string(errs)},
+		{storePendingKey, strings.Join(storePending, ",")},
 	}
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		var evs []db.Event
@@ -764,6 +795,16 @@ func Coverage(d *db.DB) (Summary, error) {
 			fmt.Sprintf("%d source(s) are pending", n),
 			fmt.Sprintf("the last run stopped early: discovered %d sources, %d recorded as done",
 				discovered, done))
+	}
+	// The store-level lesson scans that did not finish in the last
+	// run (a queue-cap stop, Codex fix A.2): they are holes the
+	// verdict names by the scan's name.
+	if v, err := settingOf(q, storePendingKey); err != nil {
+		return s, err
+	} else if v != "" {
+		for _, name := range strings.Split(v, ",") {
+			why = append(why, "pending: store scan "+name+" (queue full)")
+		}
 	}
 	s.Complete = len(why) == 0
 	s.Why = why

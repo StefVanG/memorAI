@@ -10,6 +10,8 @@ package mining
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -197,6 +199,130 @@ func TestMinedKeyWithSecretLikeSlug(t *testing.T) {
 	}
 	if !strings.HasPrefix(items[0].FactKey, "mined-") {
 		t.Errorf("key = %q, want the pattern-free mined- fallback", items[0].FactKey)
+	}
+}
+
+// TestMinedHashCollisionStillProposed (Codex fix A.7): the mined
+// identity is the full digest — the key only shows its first six hex
+// chars — so two different statements that collide on the short hash
+// are two different candidates: both are proposed, each under its
+// own key (the first keeps the short-hash key, the second moves to
+// the full-digest key), and re-runs stay no-ops.
+func TestMinedHashCollisionStillProposed(t *testing.T) {
+	// Force every mined hash to share its first six hex chars; the
+	// full digest stays distinct per statement.
+	old := minedHashFn
+	minedHashFn = func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		full := hex.EncodeToString(sum[:])
+		return "ab12cd" + full[6:]
+	}
+	t.Cleanup(func() { minedHashFn = old })
+
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	const sid = "c8f1a2b4-3d5e-4f6a-8b7c-9d0e1f2a3b4c"
+	const t1 = "Always run the tests before pushing code."
+	const t2 = "Always run the tests before pushing binaries."
+	writeSession(t, root, "s1.jsonl", sid, []string{t1, t2})
+
+	now := testNow()
+	rep, err := Backfill(d, cfg, userHome, extractOpts, now)
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 2 || rep.Proposed != 2 {
+		t.Fatalf("report = %+v, want both colliding statements proposed", rep)
+	}
+	items := openReviewItems(t, d)
+	if len(items) != 2 {
+		t.Fatalf("open items = %d, want 2", len(items))
+	}
+	prefix := "mined.always-run-the-tests-before-ab12cd"
+	var short, full string
+	for _, it := range items {
+		if !strings.HasPrefix(it.FactKey, prefix) {
+			t.Fatalf("key %q does not start with %q", it.FactKey, prefix)
+		}
+		if len(it.FactKey) == len(prefix) {
+			short = it.FactKey
+		} else if len(it.FactKey) == len(prefix)+58 {
+			full = it.FactKey
+		} else {
+			t.Fatalf("key %q has neither the short nor the full hash", it.FactKey)
+		}
+	}
+	if short == "" || full == "" {
+		t.Fatalf("keys = %q and %q, want one short-hash key and one full-digest key", short, full)
+	}
+	if n := minedCount(t, d, "open"); n != 2 {
+		t.Errorf("open mined rows = %d, want 2 (distinct full digests)", n)
+	}
+
+	// A re-run proposes nothing: both digests are stored.
+	rep2, err := Backfill(d, cfg, userHome, extractOpts, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Proposed != 0 {
+		t.Errorf("run 2 proposed %d, want 0 (both digests are remembered)", rep2.Proposed)
+	}
+}
+
+// TestMinedKeyOccupiedByCurrentRecord (Codex fix A.8): a mined
+// proposal never targets a key memory already holds: when the
+// current record of the same kind and scope sits on the candidate's
+// key (its text necessarily differs — the same text is the step-2
+// duplicate case), the candidate moves to the key carrying the full
+// 64-hex digest; a proposal on the occupied key would overwrite the
+// record's identity.
+func TestMinedKeyOccupiedByCurrentRecord(t *testing.T) {
+	old := minedHashFn
+	minedHashFn = func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		full := hex.EncodeToString(sum[:])
+		return "ab12cd" + full[6:]
+	}
+	t.Cleanup(func() { minedHashFn = old })
+
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	now := testNow()
+	const t1 = "Always run the tests before pushing code."
+	const t2 = "Always run the tests before pushing binaries."
+	// The current record holds the candidate's short-hash key,
+	// under different text.
+	h2 := minedHash("rule", "global", t2)
+	key := minedKey(minedSlug(t2, "rule"), h2)
+	if _, _, err := records.Add(d, "user", records.Record{
+		Kind: "rule", Key: key, Scope: "global", Text: t1,
+		SourceClass: "S1",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S1", Kind: "statement", Summary: "the user decided",
+		}},
+	}, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+
+	const sid = "c8f1a2b4-3d5e-4f6a-8b7c-9d0e1f2a3b4c"
+	writeSession(t, root, "s1.jsonl", sid, []string{t2})
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 {
+		t.Fatalf("report = %+v, want the candidate proposed under its own key", rep)
+	}
+	items := openReviewItems(t, d)
+	if len(items) != 1 {
+		t.Fatalf("open items = %d, want 1", len(items))
+	}
+	if items[0].FactKey == key {
+		t.Errorf("the proposal targets the key the current record holds: %q", items[0].FactKey)
+	}
+	if want := minedKeyFull(key, h2); items[0].FactKey != want {
+		t.Errorf("FactKey = %q, want the full-digest key %q", items[0].FactKey, want)
 	}
 }
 

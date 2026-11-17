@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -207,24 +208,31 @@ func evidence(e facts.Evidence, rs map[string]repos.Repo, sessions SessionIndex,
 	return Unresolved
 }
 
+// commitSHARe is a full commit sha: 40 lowercase hex chars. A
+// repo_commit fingerprint matching nothing else is stale, not a
+// candidate for git (Codex fix A.4).
+var commitSHARe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
 // commitStatus checks the commit a repo_commit evidence points at
 // (its sha, in the fingerprint field): ok while the commit is in the
 // repo's object database, stale once the repo is present but the
-// commit is gone — a rewrite or a GC. git is run read-only
-// (cat-file -e), with a 60 s timeout and the environment locked
-// down like the mining git runs (no system config, no credential
-// prompt, no index locks); a timeout or any failure is a gone
-// commit, not an error (the world is read-only: the record stays
-// usable, shown as stale, design §4). An empty fingerprint is
-// stale: there is no commit to check.
+// commit is gone — a rewrite or a GC. Only a 40-char lowercase hex
+// sha is checked at all: the store is hand-editable, and anything
+// else — a reference like "HEAD", or a flag like "--foo" — is
+// stale without being passed to git (Codex fix A.4). git runs
+// read-only (cat-file -e), with a 60 s timeout and the controlled
+// environment (repos.GitEnv), never the inherited one; a timeout or
+// any failure is a gone commit, not an error (the world is
+// read-only: the record stays usable, shown as stale, design §4).
+// An empty fingerprint is stale: there is no commit to check.
 func commitStatus(dir, sha string) Status {
-	if sha == "" {
+	if sha == "" || !commitSHARe.MatchString(sha) {
 		return Stale
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "cat-file", "-e", sha+"^{commit}")
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = repos.GitEnv()
 	if err := cmd.Run(); err != nil {
 		return Stale
 	}

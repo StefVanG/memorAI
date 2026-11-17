@@ -80,13 +80,6 @@ var errGitStop = errors.New("memorai: git walk stopped")
 // everything, and the hash dedupe keeps the re-read safe.
 var errRewrite = errors.New("memorai: stored tips no longer reachable (rewrite)")
 
-// gitEnv is the environment every git run gets on top of the
-// inherited one: no system config (the machine's config is not part
-// of a read-only, bounded run), no credential prompt (a prompt would
-// hang the 60 s bound for nothing), no index locks (read-only: the
-// run must not touch the repo's working state).
-var gitEnv = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"}
-
 // cappedReader counts the bytes it serves and fails with errGitLimit
 // once the cap is crossed.
 type cappedReader struct {
@@ -127,19 +120,20 @@ func (c *cappedBuf) String() string { return c.b.String() }
 // runGit runs git in dir and streams its stdout to fn as records
 // separated by sep, in order; a record with only whitespace is
 // skipped, and a trailing partial record (no final sep) is flushed.
-// Every run is bounded (gitTimeout, gitOutputLimit) and read-only
-// (the caller passes read-only subcommands); a repo that hits a
-// bound yields errGitLimit. fn may return errGitStop to end the
-// walk — the git process is killed at once, and the stop is not an
-// error; any other fn error stops the walk and is returned. A git
-// failure (non-zero exit) is an error carrying the subcommand and
-// the first line of stderr — never the output itself, which can
-// carry source text.
+// Every run is bounded (gitTimeout, gitOutputLimit), read-only (the
+// caller passes read-only subcommands) and runs with the controlled
+// git environment (repos.GitEnv), never the inherited one (Codex fix
+// A.4); a repo that hits a bound yields errGitLimit. fn may return
+// errGitStop to end the walk — the git process is killed at once,
+// and the stop is not an error; any other fn error stops the walk
+// and is returned. A git failure (non-zero exit) is an error
+// carrying the subcommand and the first line of stderr — never the
+// output itself, which can carry source text.
 func runGit(dir string, sep byte, fn func(string) error, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), gitEnv...)
+	cmd.Env = repos.GitEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("memorai: git stdout pipe: %w", err)
@@ -570,12 +564,15 @@ func upsertRepoCoverage(d *db.DB, r covRow, repoID, tipsJSON string) (bool, erro
 // git bound stays pending (reason git limit); a repo whose path is
 // gone is failed (reason repo not found), like an unreadable
 // session. It returns the number of tracked repos discovered, for
-// the last-run settings.
-func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options, now time.Time, rep *Report, processed *int, queueFull *bool) (int, error) {
+// the last-run settings, and the store-level scans that did not
+// finish in the run (Codex fix A.2): a scan that stops at the queue
+// cap, or never runs because the queue was already full, is
+// unfinished — its candidates are still to propose.
+func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options, now time.Time, rep *Report, processed *int, queueFull *bool) (int, []string, error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	rs, err := repos.Load(d)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	ids := make([]string, 0, len(rs))
 	for id := range rs {
@@ -614,19 +611,19 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 		src := "repo:" + id
 		if *queueFull {
 			if err := record(covRow{Source: src, State: "pending", Reason: "queue full"}, ""); err != nil {
-				return len(ids), err
+				return len(ids), nil, err
 			}
 			continue
 		}
 		if opt.MaxSources > 0 && *processed >= opt.MaxSources {
 			if err := record(covRow{Source: src, State: "pending", Reason: "max reached"}, ""); err != nil {
-				return len(ids), err
+				return len(ids), nil, err
 			}
 			continue
 		}
 		if _, err := os.Stat(re.Path); err != nil {
 			if err := record(covRow{Source: src, State: "failed", Reason: "repo not found"}, ""); err != nil {
-				return len(ids), err
+				return len(ids), nil, err
 			}
 			continue
 		}
@@ -638,7 +635,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 				err = record(covRow{Source: src, State: "failed", Reason: err.Error()}, "")
 			}
 			if err != nil {
-				return len(ids), err
+				return len(ids), nil, err
 			}
 			continue
 		}
@@ -657,7 +654,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 				err = record(covRow{Source: src, State: "failed", Reason: err.Error()}, "")
 			}
 			if err != nil {
-				return len(ids), err
+				return len(ids), nil, err
 			}
 			continue
 		}
@@ -676,7 +673,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 				err = record(covRow{Source: src, State: "failed", Reason: err.Error()}, "")
 			}
 			if err != nil {
-				return len(ids), err
+				return len(ids), nil, err
 			}
 			continue
 		}
@@ -690,7 +687,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 				droppedC += dc
 				droppedU += du
 				if err != nil {
-					return len(ids), err
+					return len(ids), nil, err
 				}
 				switch outcome {
 				case candProposed:
@@ -723,39 +720,75 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 			// re-reads from there (the dedupe keeps it safe).
 			b, err := json.Marshal(tips)
 			if err != nil {
-				return len(ids), fmt.Errorf("memorai: encode the tips of %s: %w", id, err)
+				return len(ids), nil, fmt.Errorf("memorai: encode the tips of %s: %w", id, err)
 			}
 			tipsJSON = string(b)
 		}
 		if err := record(row, tipsJSON); err != nil {
-			return len(ids), err
+			return len(ids), nil, err
 		}
 		if row.State == "parsed" || row.State == "pending" || row.State == "failed" {
 			*processed++
 		}
 	}
-	if !*queueFull {
-		if full, err := supersededDecisionLessons(d, queueMax, now, rep); err != nil {
-			return len(ids), err
-		} else if full {
-			*queueFull = true
+	// The store-level scans: a scan is pending if it stopped at
+	// the queue cap, or never ran because the queue was already
+	// full — its candidates are still to propose, so the next
+	// run must finish it (coverage shows the pending name).
+	pending := make([]string, 0, 2)
+	if *queueFull {
+		pending = append(pending, scanSupersededDecisions, scanRejectedItems)
+	} else {
+		full, err := supersededDecisionLessons(d, queueMax, now, rep)
+		if err != nil {
+			return len(ids), nil, err
 		}
-		if !*queueFull {
-			if _, err := rejectedItemLessons(d, queueMax, now, rep); err != nil {
-				return len(ids), err
+		if full {
+			*queueFull = true
+			pending = append(pending, scanSupersededDecisions)
+		}
+		if *queueFull {
+			// The scan never ran: the queue filled up on the
+			// way here, so it is unfinished too.
+			pending = append(pending, scanRejectedItems)
+		} else {
+			full, err = rejectedItemLessons(d, queueMax, now, rep)
+			if err != nil {
+				return len(ids), nil, err
+			}
+			if full {
+				pending = append(pending, scanRejectedItems)
 			}
 		}
 	}
-	return len(ids), nil
+	return len(ids), pending, nil
 }
 
 // signalLesson proposes one store-sourced lesson through the mined
-// path and returns whether the mined queue hit its cap. tried,
-// outcome and reason are already store text (cleaned at their own
-// write); the drop rule is applied to tried anyway — a candidate
-// with nothing left is dropped and counted, never stored.
+// path and returns whether the mined queue hit its cap. The store is
+// hand-editable, so every text that goes into the lesson — tried,
+// outcome, reason and every copied evidence summary and quote — is
+// re-cleaned before it is hashed and proposed (design §8); the drop
+// counts fold into the report like every other source. A tried the
+// cleaning empties, or of which more than half the words were
+// dropped, is dropped and counted, never stored.
 func signalLesson(d *db.DB, kind, scope, tried, outcome, reason string, ev []facts.Evidence, class string, queueMax int, now time.Time, rep *Report) (bool, error) {
-	if tried == "" {
+	tried, td := secrets.Clean(tried)
+	outcome, od := secrets.Clean(outcome)
+	reason, rd := secrets.Clean(reason)
+	certain := td.Certain + od.Certain + rd.Certain
+	uncertain := td.Uncertain + od.Uncertain + rd.Uncertain
+	for i := range ev {
+		s, sd := secrets.Clean(ev[i].Summary)
+		q, qd := secrets.Clean(ev[i].Quote)
+		ev[i].Summary = s
+		ev[i].Quote = q
+		certain += sd.Certain + qd.Certain
+		uncertain += sd.Uncertain + qd.Uncertain
+	}
+	rep.DroppedCertain += certain
+	rep.DroppedUncertain += uncertain
+	if tried == "" || (td.Certain+td.Uncertain)*2 > wordCount(tried) {
 		rep.DroppedCandidates++
 		return false, nil
 	}

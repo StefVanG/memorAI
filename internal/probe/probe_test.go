@@ -8,7 +8,9 @@ package probe
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,6 +99,38 @@ func TestProbeTimeoutAndCap(t *testing.T) {
 		Pattern: `fixture (?P<v>[\d.]+)`, TimeoutSeconds: 10})
 	if err == nil || !strings.Contains(err.Error(), "no match") {
 		t.Fatalf("Run of a value past the 64 KiB cap = %v; want a no-match error (the cap keeps the first 64 KiB and drops the rest)", err)
+	}
+}
+
+// TestProbeDetachedChildDoesNotHang (Codex fix A.5): a probe script
+// that starts a child in its own process group (set -m) must not
+// hold the wait past the deadline: the deadline's group-kill misses
+// the detached child, which keeps the output pipes open — without a
+// bounded pipe wait (WaitDelay) Run would block until the child
+// dies. The run returns at its deadline plus the bound, with the
+// timeout error.
+func TestProbeDetachedChildDoesNotHang(t *testing.T) {
+	dir := t.TempDir()
+	pidfile := filepath.Join(dir, "child.pid")
+	script := fixtureScript(t, dir, "detach.sh",
+		"set -m\nsleep 30 &\necho $! > "+pidfile+"\necho \"fixture 9.9.9\"\n")
+	// The detached child outlives the run; kill it on the way out.
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidfile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	start := time.Now()
+	got, err := Run(store.Probe{Fact: "fixture.detach", Exec: script,
+		Pattern: `fixture (?P<v>[\d.]+)`, TimeoutSeconds: 1})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("Run = %q, %v; want a timeout error", got, err)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("Run took %s; a detached child must not hold the wait past the deadline + the bound", elapsed)
 	}
 }
 

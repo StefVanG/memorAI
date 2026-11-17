@@ -167,7 +167,7 @@ func scrubStore(d *db.DB, rep *Report) error {
 }
 
 // findCells collects every hit of table: every TEXT column, every
-// non-NULL value, judged by Clean with the scrub marker.
+// non-NULL value, judged by judgeCell.
 func findCells(q *sql.DB, table string) ([]cell, error) {
 	cols, err := textColumns(q, table)
 	if err != nil {
@@ -189,8 +189,7 @@ func findCells(q *sql.DB, table string) ([]cell, error) {
 			if v == nil {
 				continue
 			}
-			scrubbed, dropped := secrets.CleanWith(asText(v), scrubMarker)
-			n := dropped.Certain + dropped.Uncertain
+			scrubbed, n := judgeCell(v)
 			if n > 0 {
 				cells = append(cells, cell{rowid: rowid, col: col, scrubbed: scrubbed, spans: n})
 			}
@@ -202,6 +201,74 @@ func findCells(q *sql.DB, table string) ([]cell, error) {
 		}
 	}
 	return cells, nil
+}
+
+// judgeCell judges one stored value with Clean (the scrub marker)
+// and returns the scrubbed text and the span count. A value that is
+// a JSON object or array is judged one string value at a time
+// (cleanJSONValue): the JSON syntax and field names are not context
+// for the rules — a mined key, built from the user's words, stored
+// under the field "key" reads as a context token to the whole-cell
+// scan and was scrubbed out of the proposal, refusing its approval
+// (Codex fix A.9) — while every string value inside the JSON is
+// still scrubbed, and the cell is re-encoded only when a string
+// changed.
+func judgeCell(v any) (string, int) {
+	if s, ok := v.(string); ok && (strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[")) {
+		var parsed any
+		if json.Unmarshal([]byte(s), &parsed) == nil {
+			return cleanJSONValue(parsed, s)
+		}
+	}
+	scrubbed, dropped := secrets.CleanWith(asText(v), scrubMarker)
+	return scrubbed, dropped.Certain + dropped.Uncertain
+}
+
+// cleanJSONValue walks the parsed JSON and judges every string value
+// with Clean (the scrub marker): the JSON syntax and field names
+// never give context, so a mined key under the field "key"
+// survives, and a secret in any string value is dropped and
+// counted. It returns the re-encoded value and the total span
+// count; a value without a changed string comes back exactly as
+// stored, and a re-encode that fails returns the original text with
+// no spans — a scrub must never break a cell (Codex fix A.9).
+func cleanJSONValue(parsed any, original string) (string, int) {
+	spans := 0
+	changed := false
+	var walk func(any) any
+	walk = func(v any) any {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, x := range t {
+				t[k] = walk(x)
+			}
+			return t
+		case []any:
+			for i, x := range t {
+				t[i] = walk(x)
+			}
+			return t
+		case string:
+			scrubbed, dropped := secrets.CleanWith(t, scrubMarker)
+			if n := dropped.Certain + dropped.Uncertain; n > 0 {
+				spans += n
+				changed = true
+				return scrubbed
+			}
+			return t
+		default:
+			return v
+		}
+	}
+	walk(parsed)
+	if !changed {
+		return original, 0
+	}
+	b, err := json.Marshal(parsed)
+	if err != nil {
+		return original, 0
+	}
+	return string(b), spans
 }
 
 // scrubTable writes the table's hits in one db.Write (design §8:

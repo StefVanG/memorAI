@@ -440,6 +440,26 @@ func cleanRemote(raw string) string {
 	return raw
 }
 
+// GitEnv is the environment every git run the tool starts gets: a
+// fixed PATH over the system tool locations, the current HOME, and
+// the read-only guarantees — no system config (the machine's config
+// is not part of a read-only, bounded run), no credential prompt (a
+// prompt would hang the bound for nothing), no index locks (the
+// read-only runs must not touch the repo's working state). The
+// inherited environment is never part of it (Codex fix A.4): a
+// GIT_TRACE in the parent environment would make the run write into
+// a path the tool does not control, and nothing a read-only git run
+// needs is worth inheriting.
+func GitEnv() []string {
+	return []string{
+		"PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+		"HOME=" + os.Getenv("HOME"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_OPTIONAL_LOCKS=0",
+	}
+}
+
 // gitOutput runs a read-only git command in dir with the system config
 // disabled and returns its trimmed output. The error carries only the
 // first line of git's output: a scan reports one line per problem,

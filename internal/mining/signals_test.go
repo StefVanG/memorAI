@@ -357,6 +357,36 @@ func TestRevertOnOtherBranch(t *testing.T) {
 	}
 }
 
+// TestGitEnvIgnoresTrace (Codex fix A.4): the mining git runs with a
+// controlled environment, never the inherited one — a GIT_TRACE set
+// in the parent environment must not make a run write a trace file:
+// the inherited environment is not part of a read-only, bounded
+// run.
+func TestGitEnvIgnoresTrace(t *testing.T) {
+	setTestIdentity(t)
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	repoDir := t.TempDir()
+	newRepo(t, repoDir)
+	shaB := gitAddCommit(t, repoDir, "feature.txt", "the feature\n", "add the feature")
+	gitRevert(t, repoDir, shaB)
+	trackRepo(t, d, repoDir)
+
+	trace := filepath.Join(t.TempDir(), "trace.log")
+	t.Setenv("GIT_TRACE", trace)
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, testNow())
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 {
+		t.Fatalf("report = %+v, want the revert proposed (the git scan ran)", rep)
+	}
+	if _, err := os.Stat(trace); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the git run wrote a trace file at %s: the environment is inherited, not controlled", trace)
+	}
+}
+
 // TestSupersededDecisionBecomesLesson: a decision superseded by a
 // replacement that carries a why_changed becomes a lesson — tried is
 // the old choice, outcome names the replacement, the reason is the
@@ -419,6 +449,158 @@ func TestSupersededDecisionBecomesLesson(t *testing.T) {
 	}
 	if rep2.Proposed != 0 {
 		t.Errorf("run 2 proposed %d, want 0 (deduped)", rep2.Proposed)
+	}
+}
+
+// TestStoreLessonsAreCleaned (Codex fix A.1): every store-derived
+// lesson text is re-cleaned before it is hashed and proposed — the
+// store is hand-editable, and a rejected item's reason is not
+// cleaned at its own write — and the drop counts fold into the
+// report like every other source.
+func TestStoreLessonsAreCleaned(t *testing.T) {
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	now := testNow()
+	// The canary is built at runtime (the repo goes public): 32
+	// distinct chars mixing upper, lower and digits (H = log2(32) =
+	// 5.0, above the 4.3 floor), out of context — the uncertain
+	// class the task 1 tests use.
+	tok := "ABCDEFGH" + "abcdefghijkl" + "mnop" + "23456789"
+	if len(tok) != 32 {
+		t.Fatalf("canary is %d chars, want 32", len(tok))
+	}
+	it, err := review.ProposeRecord(d, "mcp-client", records.Record{
+		Kind: "rule", Key: "style.imports", Scope: "global",
+		Text:        "Group imports by vendor",
+		SourceClass: "S1",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S1", Kind: "statement",
+			Summary: "the client proposed it", Quote: "Group imports by vendor",
+		}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if err := review.Reject(d, "user", "the checksum was "+tok, it.ID, now.Add(time.Hour)); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 {
+		t.Fatalf("report = %+v, want 1 candidate, 1 proposed", rep)
+	}
+	if rep.DroppedUncertain != 1 {
+		t.Errorf("DroppedUncertain = %d, want 1 (the token in the reject reason)", rep.DroppedUncertain)
+	}
+	items := openReviewItems(t, d)
+	if len(items) != 1 {
+		t.Fatalf("open items = %d, want 1", len(items))
+	}
+	li := items[0]
+	if li.Target != "lesson" {
+		t.Fatalf("item = target %s, want a lesson", li.Target)
+	}
+	if strings.Contains(li.Record.Reason, tok) {
+		t.Errorf("lesson reason still carries the token: %q", li.Record.Reason)
+	}
+	if !strings.Contains(li.Record.Reason, "[dropped]") {
+		t.Errorf("lesson reason = %q, want the dropped span marked", li.Record.Reason)
+	}
+}
+
+// TestStoreLessonScanQueueFullIsPending (Codex fix A.2): a store-level
+// lesson scan that stops at the queue cap leaves the coverage
+// incomplete — the unfinished scans are stored in settings
+// (backfill_store_pending), and the verdict names each of them; a
+// later run that completes both scans leaves the setting empty and
+// the coverage complete.
+func TestStoreLessonScanQueueFullIsPending(t *testing.T) {
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	cfg.MiningQueueMax = 1
+	now := testNow()
+	// Two superseded decisions, each with a why_changed on the
+	// replacement: two lesson candidates for one queue slot.
+	for i, pair := range []struct{ old, new, why string }{
+		{"use Postgres", "use SQLite", "the load test failed on Postgres"},
+		{"use Redis", "use SQLite", "the vendor closed"},
+	} {
+		key := "db.engine"
+		if i == 1 {
+			key = "app.cache"
+		}
+		if _, _, err := records.Add(d, "user", records.Record{
+			Kind: "decision", Key: key, Scope: "global",
+			Text: pair.old, Question: "which engine",
+			SourceClass: "S1",
+			Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "the user decided"}},
+		}, now.Add(time.Duration(i)*time.Hour)); err != nil {
+			t.Fatalf("records.Add (old %s): %v", key, err)
+		}
+		if _, _, err := records.Add(d, "user", records.Record{
+			Kind: "decision", Key: key, Scope: "global",
+			Text: pair.new, Question: "which engine",
+			WhyChanged:  pair.why,
+			SourceClass: "S1",
+			Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "the user decided again"}},
+		}, now.Add(time.Duration(i+1)*time.Hour)); err != nil {
+			t.Fatalf("records.Add (new %s): %v", key, err)
+		}
+	}
+
+	rep1, err := Backfill(d, cfg, userHome, extractOpts, now.Add(4*time.Hour))
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep1.Candidates != 2 || rep1.Proposed != 1 {
+		t.Fatalf("run 1 report = %+v, want 2 candidates, 1 proposed (the queue cap is 1)", rep1)
+	}
+	if got := setting(t, d, "backfill_store_pending"); got != "superseded-decisions,rejected-items" {
+		t.Errorf("backfill_store_pending = %q, want both scans named (the first stopped at the cap, the second never ran)", got)
+	}
+	s, err := Coverage(d)
+	if err != nil {
+		t.Fatalf("Coverage: %v", err)
+	}
+	if s.Complete {
+		t.Fatal("Complete = true, want false (a store scan stopped at the queue cap)")
+	}
+	if len(s.Why) != 2 || s.Why[0] != "pending: store scan superseded-decisions (queue full)" ||
+		s.Why[1] != "pending: store scan rejected-items (queue full)" {
+		t.Errorf("Why = %v, want the two unfinished store scans named", s.Why)
+	}
+
+	// Free a slot: the open mined item is decided...
+	items := openReviewItems(t, d)
+	if len(items) != 1 {
+		t.Fatalf("open items = %d, want 1", len(items))
+	}
+	if err := review.Reject(d, "codex", "not needed", items[0].ID, now.Add(5*time.Hour)); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+
+	// ...and the second run completes both scans: it proposes the
+	// second decision, clears the setting and the coverage is
+	// complete.
+	rep2, err := Backfill(d, cfg, userHome, extractOpts, now.Add(6*time.Hour))
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Proposed != 1 {
+		t.Fatalf("run 2 report = %+v, want the second decision proposed", rep2)
+	}
+	if got := setting(t, d, "backfill_store_pending"); got != "" {
+		t.Errorf("backfill_store_pending = %q, want empty (both scans finished)", got)
+	}
+	s2, err := Coverage(d)
+	if err != nil {
+		t.Fatalf("Coverage (run 2): %v", err)
+	}
+	if !s2.Complete || len(s2.Why) != 0 {
+		t.Errorf("coverage after run 2: Complete = %v, Why = %v, want complete", s2.Complete, s2.Why)
 	}
 }
 

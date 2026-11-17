@@ -267,6 +267,50 @@ func TestRepoCommitEvidenceResolves(t *testing.T) {
 	}
 }
 
+// TestCommitStatusRejectsNonHex (Codex fix A.4): the commit check
+// accepts only a 40-char lowercase hex sha and runs git for nothing
+// else: a fingerprint like "HEAD" or "--foo" would otherwise be
+// passed to git as-is (a reference, or a flag, in the read-only
+// run). The real sha still resolves, and "HEAD" proves the git call
+// is gone for non-hex input (before the fix it resolved to ok).
+func TestCommitStatusRejectsNonHex(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+	repoDir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	mustWriteFile(t, filepath.Join(repoDir, "f.txt"), []byte("x\n"))
+	git("add", "-A")
+	git("commit", "-m", "the commit")
+	sha := git("rev-parse", "HEAD")
+
+	if st := commitStatus(repoDir, sha); st != OK {
+		t.Fatalf("commitStatus(real sha) = %q, want ok", st)
+	}
+	for _, want := range []string{
+		"--foo",              // a flag, not a sha
+		"HEAD",               // a rev, not a sha
+		strings.ToUpper(sha), // not lowercase
+		sha[:39],             // too short
+		sha + "0",            // too long
+	} {
+		if st := commitStatus(repoDir, want); st != Stale {
+			t.Errorf("commitStatus(%q) = %q, want stale (git must not run with it)", want, st)
+		}
+	}
+}
+
 // TestIndexSessions: the index holds, per adapter, every session id
 // a configured root's file names carry — claude sessions and their
 // subagents, codex rollouts (the first UUID of a two-UUID name),

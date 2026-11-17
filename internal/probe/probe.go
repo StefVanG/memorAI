@@ -66,8 +66,12 @@ func Run(p store.Probe) (string, error) {
 	// kill them with it: the script runs in its own process group,
 	// and the deadline kills the whole group. A child that outlived
 	// the script would hold the output pipes and make the wait run
-	// far past the deadline.
+	// far past the deadline — a child in its own process group
+	// (set -m) even beats the group-kill — so the pipe wait is
+	// bounded: WaitDelay caps how long the wait can outlive the
+	// process, whatever the children do (Codex fix A.5).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("memorai: probe %s: %v", p.Fact, err)
 	}
