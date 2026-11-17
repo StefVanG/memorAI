@@ -447,3 +447,99 @@ func TestOpenDoesNotWaitForWriter(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 }
+
+func TestMigration6KeepsEvidence(t *testing.T) {
+	// A version-5 database with evidence rows, opened by the current
+	// code: the rebuild of the evidence table (the new repo_commit
+	// kind) must keep every row with its id, and the rebuilt CHECK
+	// must admit the new kind.
+	path := filepath.Join(t.TempDir(), "m5.db")
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := sqlDB.Exec(migrations[i]); err != nil {
+			sqlDB.Close()
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := sqlDB.Exec("PRAGMA user_version=5"); err != nil {
+		sqlDB.Close()
+		t.Fatalf("set user_version: %v", err)
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO records(row, kind, key, scope, text, source_class, status, valid_from)
+		 VALUES (1, 'note', 'keep-me', 'global', 'a note', 'S1', 'verified', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		sqlDB.Close()
+		t.Fatalf("insert record: %v", err)
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO evidence(record_tbl, record_row, source_class, kind, fingerprint, observed_at, summary)
+		 VALUES
+		 ('records', 1, 'S1', 'session', 'claude-code:1', '2026-01-01T00:00:00Z', 'from a session'),
+		 ('records', 1, 'S2', 'home_file', 'abcdef', '2026-01-01T00:00:00Z', 'from a file')`,
+	); err != nil {
+		sqlDB.Close()
+		t.Fatalf("insert evidence: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	var version int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrations))
+	}
+
+	rows, err := d.SQL().Query(
+		`SELECT id, record_tbl, record_row, source_class, kind, fingerprint, summary FROM evidence ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query evidence: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		var id int
+		var tbl, row, sc, kind, fp, summary string
+		if err := rows.Scan(&id, &tbl, &row, &sc, &kind, &fp, &summary); err != nil {
+			rows.Close()
+			t.Fatalf("scan evidence: %v", err)
+		}
+		got = append(got, fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s", id, tbl, row, sc, kind, fp, summary))
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close evidence rows: %v", err)
+	}
+	want := []string{
+		"1|records|1|S1|session|claude-code:1|from a session",
+		"2|records|1|S2|home_file|abcdef|from a file",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("evidence rows = %v, want %v (rows and ids intact)", got, want)
+	}
+
+	// The rebuilt table admits the new kind.
+	ctx := context.Background()
+	err = d.Write(ctx, func(tx *sql.Tx) ([]Event, error) {
+		if _, err := tx.Exec(
+			`INSERT INTO evidence(record_tbl, record_row, source_class, kind, fingerprint, observed_at, summary)
+			 VALUES ('records', 1, 'S2', 'repo_commit', '0123456789abcdef0123456789abcdef01234567', '2026-01-02T00:00:00Z', 'a commit')`,
+		); err != nil {
+			return nil, err
+		}
+		return []Event{{Actor: "test", Op: "insert", Table: "evidence", RecordID: "1"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("Write a repo_commit evidence: %v", err)
+	}
+}

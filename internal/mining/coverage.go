@@ -1,13 +1,15 @@
 // Package mining is pass 1 over the world's sources (design §7):
 // this file covers the agent session history; from task 4 on the
-// instruction and memory files are sources too (files.go); the
-// repos' mistake signals arrive in a later task. It is
-// read-only over the world: sources are only read, and everything it
-// writes — the coverage state, and from task 3 on the mined review
-// proposals — goes to the data home through db.Write. When the
-// extractors land, every text from a source passes secrets.Clean
-// before it is stored or queued: certain and uncertain secret spans
-// are dropped and counted, never kept (design §8).
+// instruction and memory files are sources too (files.go); from task
+// 5 on the tracked repos' mistake signals are mined as well
+// (signals.go): reverts, superseded decisions with a reason, and
+// rejected review items with a reason. It is read-only over the
+// world: sources are only read, and everything it writes — the
+// coverage state, and from task 3 on the mined review proposals —
+// goes to the data home through db.Write. When the extractors land,
+// every text from a source passes secrets.Clean before it is stored
+// or queued: certain and uncertain secret spans are dropped and
+// counted, never kept (design §8).
 package mining
 
 import (
@@ -169,6 +171,20 @@ type Summary struct {
 // a file changes or is removed, the current records backed only by
 // it whose quoted line is gone are sent back to review as
 // retractions through the mined path (see files.go).
+//
+// The repo phase (phase 2, task 5) runs after the sessions and the
+// files (see signals.go): each tracked repo is a source in the same
+// coverage table (kind repo, adapter git), its digest the SHA-256
+// of its sorted branch tips, and its reverts — the commits whose
+// body carries git's pointer line — are mined as lesson candidates
+// on the same mined path and under the same queue cap. The history
+// is read incrementally (the previous tips as --not), in full again
+// when a previous tip is no longer reachable (a rewrite), and
+// bounded (60 s, 32 MiB): a repo that hits a bound stays pending
+// (reason git limit). After every repo, once per run and only while
+// the queue is not full, the superseded decisions whose replacement
+// carries a why_changed and the rejected, non-mined review items
+// with a reason become lessons through the same path.
 //
 // Every row and the last-run settings (time, discovered count,
 // duplicates count, root errors) are audited. The function never
@@ -471,6 +487,17 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 		} else {
 			discovered += n
 		}
+	}
+
+	// The repo phase (phase 2, task 5): the tracked repos' mistake
+	// signals, after the sessions and the files, through the same
+	// coverage table and the same run caps. Its two store-level
+	// scans (superseded decisions, rejected review items) run once
+	// per run, unless the queue is full.
+	if n, err := repoPhase(d, cfg, stored, opt, now, &rep, &processed, &queueFull); err != nil {
+		return rep, err
+	} else {
+		discovered += n
 	}
 
 	if err := writeRunSettings(d, discovered, rep.Duplicates, rep.RootErrors, nowStr); err != nil {

@@ -15,7 +15,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/StefVanG/memorai/internal/db"
@@ -194,6 +196,74 @@ func TestEvidenceUnknownKind(t *testing.T) {
 	st := Evidence(facts.Evidence{Kind: "no-such-kind", Summary: "s"}, nil, SessionIndex{})
 	if st != Unresolved {
 		t.Errorf("unknown evidence kind = %q, want unresolved", st)
+	}
+}
+
+// TestRepoCommitEvidenceResolves (phase 2, task 5): a repo_commit
+// evidence points at a commit — its sha in the fingerprint field:
+// ok while the commit is in the repo's object database, stale once
+// the repo is present but the commit is gone (a rewrite or a GC),
+// unresolved while the repo (or its recorded path) is missing.
+func TestRepoCommitEvidenceResolves(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+	repoDir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	mustWriteFile(t, filepath.Join(repoDir, "f.txt"), []byte("x\n"))
+	git("add", "-A")
+	git("commit", "-m", "the commit")
+	sha := git("rev-parse", "HEAD")
+
+	tracked := map[string]repos.Repo{
+		"repo-present": {ID: "repo-present", Path: repoDir},
+	}
+	// A tracked repo whose recorded path is gone (it moved and no
+	// scan has run): unresolved, like a repo that is not tracked.
+	moved := map[string]repos.Repo{
+		"repo-moved": {ID: "repo-moved", Path: filepath.Join(t.TempDir(), "moved-away")},
+	}
+	bogus := "0123456789abcdef0123456789abcdef01234567" // 40 hex, not in the repo
+
+	ev := func(mut func(*facts.Evidence)) facts.Evidence {
+		e := facts.Evidence{Kind: "repo_commit", RepoID: "repo-present", Fingerprint: sha, Summary: "a commit"}
+		mut(&e)
+		return e
+	}
+	cases := []struct {
+		name  string
+		ev    facts.Evidence
+		repos map[string]repos.Repo
+		want  Status
+	}{
+		{"the commit is in the repo, ok",
+			ev(func(*facts.Evidence) {}), tracked, OK},
+		{"a commit that is gone is stale",
+			ev(func(e *facts.Evidence) { e.Fingerprint = bogus }), tracked, Stale},
+		{"no fingerprint is stale",
+			ev(func(e *facts.Evidence) { e.Fingerprint = "" }), tracked, Stale},
+		{"an untracked repo is unresolved",
+			ev(func(e *facts.Evidence) { e.RepoID = "repo-none" }), tracked, Unresolved},
+		{"a tracked repo with a missing path is unresolved",
+			ev(func(e *facts.Evidence) { e.RepoID = "repo-moved" }), moved, Unresolved},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if st := Evidence(tc.ev, tc.repos, SessionIndex{}); st != tc.want {
+				t.Errorf("evidence status = %q, want %q", st, tc.want)
+			}
+		})
 	}
 }
 

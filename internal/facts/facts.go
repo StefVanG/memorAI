@@ -60,10 +60,11 @@ type Evidence struct {
 
 // evidenceKinds are the evidence kinds the schema accepts.
 var evidenceKinds = map[string]bool{
-	"statement": true,
-	"repo_file": true,
-	"home_file": true,
-	"session":   true,
+	"statement":   true,
+	"repo_file":   true,
+	"home_file":   true,
+	"session":     true,
+	"repo_commit": true,
 }
 
 // Fact is one versioned value. SourceClass records how memorAI

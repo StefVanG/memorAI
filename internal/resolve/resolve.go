@@ -15,14 +15,17 @@
 package resolve
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
@@ -186,11 +189,46 @@ func evidence(e facts.Evidence, rs map[string]repos.Repo, sessions SessionIndex,
 			return OK
 		}
 		return SourceGone
+	case "repo_commit":
+		// A commit, like a file: unresolved while the repo (or its
+		// recorded path) is missing — nothing in it can be checked.
+		re, ok := rs[e.RepoID]
+		if !ok {
+			return Unresolved
+		}
+		if _, err := os.Stat(re.Path); err != nil {
+			return Unresolved
+		}
+		return commitStatus(re.Path, e.Fingerprint)
 	}
 	// The store is hand-editable: an evidence kind the schema does
 	// not know fails visibly — not silently ok, and not stale,
 	// which would claim the source changed.
 	return Unresolved
+}
+
+// commitStatus checks the commit a repo_commit evidence points at
+// (its sha, in the fingerprint field): ok while the commit is in the
+// repo's object database, stale once the repo is present but the
+// commit is gone — a rewrite or a GC. git is run read-only
+// (cat-file -e), with a 60 s timeout and the environment locked
+// down like the mining git runs (no system config, no credential
+// prompt, no index locks); a timeout or any failure is a gone
+// commit, not an error (the world is read-only: the record stays
+// usable, shown as stale, design §4). An empty fingerprint is
+// stale: there is no commit to check.
+func commitStatus(dir, sha string) Status {
+	if sha == "" {
+		return Stale
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "cat-file", "-e", sha+"^{commit}")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	if err := cmd.Run(); err != nil {
+		return Stale
+	}
+	return OK
 }
 
 // fileStatus is the shared check for repo_file and home_file

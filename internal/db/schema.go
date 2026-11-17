@@ -159,6 +159,37 @@ CREATE TABLE mined(
 );
 CREATE INDEX mined_open ON mined(state) WHERE state='open';
 `,
+	// Migration 6: the repo_commit evidence kind (phase 2, task 5).
+	// SQLite cannot add a kind to a CHECK constraint in place, so the
+	// table is rebuilt: the rows are copied with their ids, and no
+	// index on evidence exists to recreate.
+	`
+CREATE TABLE evidence_new(
+	id INTEGER PRIMARY KEY,
+	record_tbl TEXT NOT NULL,
+	record_row INTEGER NOT NULL,
+	source_class TEXT NOT NULL,
+	kind TEXT NOT NULL CHECK(kind IN ('statement','repo_file','home_file','session','repo_commit')),
+	repo_id TEXT,
+	rel_path TEXT,
+	adapter TEXT,
+	session_fp TEXT,
+	line_start INTEGER,
+	line_end INTEGER,
+	fingerprint TEXT,
+	observed_at TEXT NOT NULL,
+	summary TEXT NOT NULL,
+	quote TEXT NOT NULL DEFAULT '',
+	agents_account INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO evidence_new(id, record_tbl, record_row, source_class, kind, repo_id, rel_path,
+	adapter, session_fp, line_start, line_end, fingerprint, observed_at, summary, quote, agents_account)
+	SELECT id, record_tbl, record_row, source_class, kind, repo_id, rel_path,
+	adapter, session_fp, line_start, line_end, fingerprint, observed_at, summary, quote, agents_account
+	FROM evidence;
+DROP TABLE evidence;
+ALTER TABLE evidence_new RENAME TO evidence;
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other
