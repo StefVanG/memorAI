@@ -318,29 +318,39 @@ memorai restore --check
   native memory files (source class S3 — written by a model, not
   you), listed in `instruction_files` and `memory_files` (the config
   table, below). Each file is one coverage row under
-  `file:<path relative to your home>` with the file's SHA-256
-  digest; a pattern that matches no file gets its own row
-  `skipped` (reason `no match`) — a missing file is visible, never
-  silently absent — and a file that appears later supersedes its
-  pattern's no-match row. Opening is the ingest boundary: a symlink
-  is skipped and counted, never read, credential paths (`.env*`,
-  `*.pem`, `*.key`, …) are never opened, and a file over 1 MiB is
-  skipped (`too large`). After the secret cleaning, an instruction
-  file yields a unit per list item and per non-heading paragraph
-  line of at least 20 chars, a memory file list items only; fenced
-  code blocks and memorAI's own startup snippet are skipped and
-  counted. A rule or decision marker on a unit gives that kind, any
-  other unit a rule (instruction file) or a note (memory file); each
-  unit goes through the mined path with its own `home_file`
-  evidence — the relative path, the file's fingerprint, the line and
-  the cleaned line as quote — so the same caps and the same
-  idempotency apply: an unchanged file is not re-read, a unit already
-  stored is never proposed again, and at `mining_queue_max` the
-  remaining files stay `pending` (reason `queue full`).
+  `file:<path relative to your home>` with the file's SHA-256 digest
+  under the units version (the `u2:` prefix — when the unit
+  extraction changes, the version changes and every file is re-read
+  once); a pattern that matches no file gets its own row `skipped`
+  (reason `no match`) — a missing file is visible, never silently
+  absent — and a file that appears later supersedes its pattern's
+  no-match row. Opening is the ingest boundary: a symlink is skipped
+  and counted, never read, credential paths (`.env*`, `*.pem`,
+  `*.key`, …) are never opened, and a file over 1 MiB is skipped
+  (`too large`). After the secret cleaning, an instruction file
+  yields a unit per list item and per paragraph — the consecutive
+  non-blank lines that are not a heading, a list item, a fence line
+  or the snippet, joined with single spaces, at least 20 chars
+  joined — and a list item carries its continuation lines, the
+  following non-blank lines indented deeper than the marker, in
+  every file; a memory file yields list items only. Fenced code
+  blocks and memorAI's own startup snippet are skipped and counted.
+  A unit's line is its first line, its evidence's `line_end` its
+  last, its quote the joined text. A rule or decision marker on a
+  unit gives that kind, any other unit a rule (instruction file) or
+  a note (memory file); each unit goes through the mined path with
+  its own `home_file` evidence — the relative path, the file's
+  fingerprint, the unit's lines and the joined text as quote — so
+  the same caps and the same idempotency apply: an unchanged file is
+  not re-read, a unit already stored is never proposed again, and at
+  `mining_queue_max` the remaining files stay `pending` (reason
+  `queue full`).
 
   When a file changes or is removed, the current records backed only
   by it — every piece of evidence a `home_file` of that file — whose
-  quoted line is gone are sent back to review as retractions
+  quoted unit is gone (neither a line of the file as it stands now
+  nor a current unit's joined quote) are sent back to review as
+  retractions
   (proposer `memorai-mining`, deduplicated like every mined item, so
   a rejection is remembered): the proposal carries the record with
   the retracted status and the reason naming the file. Approving it

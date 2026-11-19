@@ -13,15 +13,23 @@
 // files only, credential paths never opened, at most 1 MiB.
 //
 // After secrets.Clean, an instruction file yields a unit per list
-// item and per non-heading paragraph line of at least 20 chars; a
-// memory file yields list items only. Fenced code blocks and
-// memorAI's own startup snippet (the recall preamble) are skipped
-// and counted. A rule or decision marker on a unit gives that kind;
-// any other unit is a rule (instruction file) or a note (memory
-// file). Each unit goes through the mined path: a stable
-// mined.<slug>-<hash6> key, deduplicated by hash, queue-capped, and
-// one home_file evidence per unit (the file's relative path and
-// SHA-256 fingerprint, the line, the cleaned line as quote).
+// item and per paragraph: a paragraph is the consecutive non-blank
+// lines that are not a heading, a list item, a fence line or the
+// startup snippet, joined with single spaces, at least 20 chars
+// joined; a list item carries its continuation lines — the following
+// non-blank lines indented deeper than the marker — the same way, in
+// every file. A memory file yields list items only. Fenced code
+// blocks and memorAI's own startup snippet (the recall preamble) are
+// skipped and counted. A unit's line is its first line, the
+// evidence's line_end its last, the quote the joined text. A rule or
+// decision marker on a unit gives that kind; any other unit is a
+// rule (instruction file) or a note (memory file). Each unit goes
+// through the mined path: a stable mined.<slug>-<hash6> key,
+// deduplicated by hash, queue-capped, and one home_file evidence per
+// unit (the file's relative path and SHA-256 fingerprint, the lines,
+// the joined text as quote). The file's coverage digest carries the
+// units version (u2: + the file's SHA-256), so a changed unit
+// extraction re-reads every file once.
 //
 // When a file changes or is removed, the current records backed only
 // by it — every evidence a home_file of the file — whose quoted line
@@ -65,9 +73,22 @@ import (
 // is probably a dump, not an instruction.
 const maxFileSize = 1 << 20
 
-// minUnitChars is the shortest non-heading paragraph line of an
-// instruction file that is a unit: shorter lines are filler.
+// minUnitChars is the shortest joined paragraph of an instruction
+// file that is a unit: shorter paragraphs are filler.
 const minUnitChars = 20
+
+// fileDigestVersion prefixes the file's coverage digest (phase 2,
+// fixes D2): when the unit extraction changes, the version changes,
+// every stored digest stops matching and every file is re-read once.
+// The evidence's fingerprint keeps the raw SHA-256: resolve compares
+// it against the raw file digest.
+const fileDigestVersion = "u2"
+
+// fileDigest is the file's coverage digest: the file's SHA-256 with
+// the units version prefix (see fileDigestVersion).
+func fileDigest(sha string) string {
+	return fileDigestVersion + ":" + sha
+}
 
 // listItemRe is a markdown list item: "- ", "* " or "1. " with any
 // leading whitespace.
@@ -88,13 +109,16 @@ type fileSource struct {
 	memory  bool
 }
 
-// fileUnit is one statement of a file: its text (the marker-stripped
-// line), its quote (the line as it stands in the file, cleaned) and
-// its 1-based line.
+// fileUnit is one statement of a file: its text (the unit's lines
+// joined with single spaces, the list item's marker stripped from the
+// first line), its quote (the unit's lines as they stand in the file,
+// cleaned, joined with single spaces — the line itself for a
+// single-line unit) and its 1-based first and last lines.
 type fileUnit struct {
-	text  string
-	quote string
-	line  int
+	text    string
+	quote   string
+	line    int
+	lineEnd int
 }
 
 // errFileGone marks a file that vanished between the discovery and
@@ -203,55 +227,132 @@ func discoverFileSources(cfg store.Config, userHome string) (srcs []fileSource, 
 }
 
 // fileUnits turns the cleaned file text into its units and the skip
-// counts: a fenced code block (the fence lines included) and
-// memorAI's own startup snippet are quoted material, not statements;
-// a list item is a unit in every file; a non-heading paragraph line
-// is a unit in an instruction file only, and only at 20 chars.
+// counts (phase 2, fixes D2: whole paragraphs and wrapped list
+// items, not wrapped lines). A fenced code block (the fence lines
+// included) and memorAI's own startup snippet are quoted material,
+// not statements. A list item is one unit in every file: its first
+// line plus its continuation lines, which themselves are not list
+// items. A paragraph — the consecutive non-blank lines that are not
+// a heading, a list item, a fence line or the snippet — is one unit
+// in an instruction file only, at least minUnitChars joined. A unit
+// sits on its first line, its lineEnd on its last, its quote is the
+// joined text.
 func fileUnits(cleaned string, memory bool) ([]fileUnit, Skips) {
 	skips := Skips{}
 	var units []fileUnit
+	lines := strings.Split(cleaned, "\n")
 	inFence := false
-	for i, line := range strings.Split(cleaned, "\n") {
+	for i := 0; i < len(lines); {
+		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(trimmed, "```"):
 			inFence = !inFence
 			skips["fenced_code"]++
+			i++
 		case inFence:
 			skips["fenced_code"]++
+			i++
 		case trimmed == "":
 			// a blank line is structure, not material
+			i++
 		case strings.Contains(trimmed, recall.Preamble):
 			// memorAI's own startup snippet, pasted into the
 			// agent's instruction file: not the user's statement.
 			skips["snippet"]++
+			i++
+		case strings.HasPrefix(trimmed, "#"):
+			// a heading is structure, not material
+			i++
 		case listItemRe.MatchString(line):
-			item := strings.TrimSpace(listItemRe.ReplaceAllString(line, ""))
-			if memory && isIndexPointer(item) {
+			markerCol := leadingSpaces(line)
+			last := i
+			for last+1 < len(lines) && isContinuation(lines[last+1], markerCol) {
+				last++
+			}
+			first := strings.TrimSpace(listItemRe.ReplaceAllString(line, ""))
+			if memory && isIndexPointer(first) {
 				// An index pointer (a MEMORY.md line like
 				// "- [Title](file.md) — hook") names a file
 				// that is read on its own anyway: the index's
-				// structure, not a statement.
+				// structure, not a statement. The check stays
+				// on the first line's text.
 				skips["pointer"]++
+				i = last + 1
 				continue
 			}
+			parts := append([]string{first}, trimmedLines(lines, i+1, last)...)
 			units = append(units, fileUnit{
-				text:  item,
-				quote: trimmed,
-				line:  i + 1,
+				text:    strings.Join(parts, " "),
+				quote:   strings.Join(trimmedLines(lines, i, last), " "),
+				line:    i + 1,
+				lineEnd: last + 1,
 			})
+			i = last + 1
 		case memory:
 			// a memory file carries list items only: its
 			// paragraph lines are the model's prose, not
 			// statements.
+			i++
 		default:
-			if strings.HasPrefix(trimmed, "#") || len([]rune(trimmed)) < minUnitChars {
-				continue
+			last := i
+			for last+1 < len(lines) && isParagraphLine(lines[last+1]) {
+				last++
 			}
-			units = append(units, fileUnit{text: trimmed, quote: trimmed, line: i + 1})
+			joined := strings.Join(trimmedLines(lines, i, last), " ")
+			if len([]rune(joined)) >= minUnitChars {
+				units = append(units, fileUnit{
+					text:    joined,
+					quote:   joined,
+					line:    i + 1,
+					lineEnd: last + 1,
+				})
+			}
+			i = last + 1
 		}
 	}
 	return units, skips
+}
+
+// leadingSpaces is the number of leading spaces and tabs of a line.
+func leadingSpaces(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
+}
+
+// isContinuation reports whether a line is a continuation of the
+// list item whose marker sits at markerCol: it is non-blank, indented
+// deeper than the marker, and not itself a list item, a heading, a
+// fence line or the startup snippet.
+func isContinuation(line string, markerCol int) bool {
+	trimmed := strings.TrimSpace(line)
+	return trimmed != "" &&
+		leadingSpaces(line) > markerCol &&
+		!listItemRe.MatchString(line) &&
+		!strings.HasPrefix(trimmed, "#") &&
+		!strings.HasPrefix(trimmed, "```") &&
+		!strings.Contains(trimmed, recall.Preamble)
+}
+
+// isParagraphLine reports whether a line belongs to the instruction
+// file paragraph being joined: non-blank, and not a heading, a list
+// item, a fence line or the startup snippet.
+func isParagraphLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return trimmed != "" &&
+		!strings.HasPrefix(trimmed, "#") &&
+		!listItemRe.MatchString(line) &&
+		!strings.HasPrefix(trimmed, "```") &&
+		!strings.Contains(trimmed, recall.Preamble)
+}
+
+// trimmedLines is the trimmed lines i..last (inclusive, 0-based); a
+// degenerate range (last < i) is empty.
+func trimmedLines(lines []string, i, last int) []string {
+	parts := make([]string, 0, last-i+1)
+	for k := i; k <= last; k++ {
+		parts = append(parts, strings.TrimSpace(lines[k]))
+	}
+	return parts
 }
 
 // isIndexPointer reports whether a memory file's list item is an
@@ -371,7 +472,7 @@ func openFileSource(fs fileSource) (data []byte, digest, skipReason string, err 
 // units (fenced code and the startup snippet skipped and counted),
 // each unit goes through the mined path (same key, deduplication and
 // queue cap as the session sentences), and the records backed only
-// by this file whose quoted line is gone are sent back to review as
+// by this file whose quoted unit is gone are sent back to review as
 // retractions. It returns the coverage row the caller records (parsed
 // with its units, or pending reason queue full when the mined queue
 // hit its cap) and whether the cap was reached (the caller then
@@ -412,9 +513,10 @@ func mineFile(d *db.DB, cfg store.Config, fs fileSource, data []byte, digest str
 		rec.Evidence = []facts.Evidence{{
 			SourceClass: class, Kind: "home_file",
 			RelPath: fs.rel, Fingerprint: digest,
-			LineStart: u.line, ObservedAt: nowStr,
-			Summary: evidenceSummaryFile(class, fs.rel),
-			Quote:   u.quote,
+			LineStart: u.line, LineEnd: u.lineEnd,
+			ObservedAt: nowStr,
+			Summary:    evidenceSummaryFile(class, fs.rel),
+			Quote:      u.quote,
 		}}
 		outcome, err := minedProposalTx(d, rec, hash, queueMax, now)
 		if err != nil {
@@ -430,20 +532,31 @@ func mineFile(d *db.DB, cfg store.Config, fs fileSource, data []byte, digest str
 			break
 		}
 	}
+	// The coverage digest carries the units version (phase 2,
+	// fixes D2): a changed unit extraction stops matching every
+	// stored digest and re-reads every file once. The evidence's
+	// fingerprint above keeps the raw digest.
 	row := covRow{
-		Source: src, Kind: "file", Digest: digest, State: "parsed",
+		Source: src, Kind: "file", Digest: fileDigest(digest), State: "parsed",
 		Units: len(units), Candidates: len(units),
 		DroppedCertain: dropped.Certain, DroppedUncertain: dropped.Uncertain,
 		ScannedAt: nowStr,
 	}
 	if !full {
+		// The retraction check (phase 2, fixes D2): the quoted
+		// unit is gone when it is neither a current line nor a
+		// current unit's joined quote.
 		currentLines := map[string]bool{}
 		for _, l := range strings.Split(text, "\n") {
 			if l = strings.TrimSpace(l); l != "" {
 				currentLines[l] = true
 			}
 		}
-		if rfull, err := retractFileRecords(d, fs.rel, currentLines, queueMax, now, rep); err != nil {
+		currentQuotes := map[string]bool{}
+		for _, u := range units {
+			currentQuotes[u.quote] = true
+		}
+		if rfull, err := retractFileRecords(d, fs.rel, currentLines, currentQuotes, queueMax, now, rep); err != nil {
 			return covRow{}, false, err
 		} else if rfull {
 			full = true
@@ -468,7 +581,7 @@ func processRemovedFile(d *db.DB, rel string, queueMax int, now time.Time, rep *
 		Source: "file:" + rel, Kind: "file",
 		State: "skipped", Reason: "removed", ScannedAt: nowStr,
 	}
-	full, err := retractFileRecords(d, rel, nil, queueMax, now, rep)
+	full, err := retractFileRecords(d, rel, nil, nil, queueMax, now, rep)
 	if err != nil {
 		return covRow{}, false, err
 	}
@@ -481,11 +594,12 @@ func processRemovedFile(d *db.DB, rel string, queueMax int, now time.Time, rep *
 
 // retractFileRecords sends the current records of rel back to review
 // as retractions: every current record whose every evidence is a
-// home_file of this file and whose quoted line is gone from
-// currentLines (empty for a removed file) gets a retraction
-// proposal on the mined path. It returns whether the mined queue
-// hit its cap.
-func retractFileRecords(d *db.DB, rel string, currentLines map[string]bool, queueMax int, now time.Time, rep *Report) (bool, error) {
+// home_file of this file and whose quoted unit is gone — neither a
+// line of the file as it stands now (currentLines) nor a current
+// unit's joined quote (currentQuotes, phase 2, fixes D2; both empty
+// for a removed file) — gets a retraction proposal on the mined
+// path. It returns whether the mined queue hit its cap.
+func retractFileRecords(d *db.DB, rel string, currentLines, currentQuotes map[string]bool, queueMax int, now time.Time, rep *Report) (bool, error) {
 	rows, err := d.SQL().Query(
 		`SELECT DISTINCT e.record_row FROM evidence e
 		 JOIN records r ON r.row = e.record_row
@@ -530,7 +644,7 @@ func retractFileRecords(d *db.DB, rel string, currentLines map[string]bool, queu
 		}
 		gone := false
 		for _, ev := range rec.Evidence {
-			if ev.Quote != "" && !currentLines[ev.Quote] {
+			if ev.Quote != "" && !currentLines[ev.Quote] && !currentQuotes[ev.Quote] {
 				gone = true
 				break
 			}
@@ -727,7 +841,11 @@ func filePhase(d *db.DB, cfg store.Config, userHome string, stored map[string]co
 				foldSkips(rep, Skips{skipReason: 1})
 				row = covRow{Source: src, Kind: "file", State: "skipped", Reason: skipReason, ScannedAt: nowStr}
 			default:
-				if old, ok := stored[src]; ok && old.State == "parsed" && old.Digest == digest {
+				// The unchanged check compares the units-versioned
+				// digest (phase 2, fixes D2): a row stored before
+				// the version — the unprefixed digest — stops
+				// matching, so every file is re-read once.
+				if old, ok := stored[src]; ok && old.State == "parsed" && old.Digest == fileDigest(digest) {
 					// Unchanged since the last run: no write,
 					// nothing counted, nothing re-proposed.
 					continue
@@ -739,7 +857,7 @@ func filePhase(d *db.DB, cfg store.Config, userHome string, stored map[string]co
 					units, skips := fileUnits(text, job.fs.memory)
 					foldSkips(rep, skips)
 					row = covRow{
-						Source: src, Kind: "file", Digest: digest,
+						Source: src, Kind: "file", Digest: fileDigest(digest),
 						State: "parsed", Units: len(units), ScannedAt: nowStr,
 					}
 				}

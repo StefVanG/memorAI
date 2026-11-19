@@ -11,7 +11,9 @@
 package mining
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -68,12 +70,13 @@ func itemByText(t *testing.T, d *db.DB, text string) review.Item {
 }
 
 // TestInstructionFilesCandidates: an instruction file becomes a file
-// source — one coverage row under file:<rel> with the file's SHA-256,
-// units per list item and non-heading paragraph line of at least 20
-// chars, a candidate per unit (a rule or decision marker gives that
-// kind, any other instruction-file unit a rule), the evidence kind
-// home_file with the relative path, the file's fingerprint, the line
-// and the cleaned line as quote, source class S2, scope global.
+// source — one coverage row under file:<rel> with the file's
+// SHA-256 under the units version (u2:), units per list item and per
+// paragraph of at least 20 chars joined, a candidate per unit (a
+// rule or decision marker gives that kind, any other
+// instruction-file unit a rule), the evidence kind home_file with
+// the relative path, the file's raw fingerprint, the unit's lines
+// and the joined text as quote, source class S2, scope global.
 func TestInstructionFilesCandidates(t *testing.T) {
 	content := "# Rules\n\n" +
 		"- Always use tabs in this project.\n" +
@@ -103,8 +106,8 @@ func TestInstructionFilesCandidates(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(content))
 	if row.Kind != "file" || row.State != "parsed" || row.Units != 4 ||
-		row.Candidates != 4 || row.Digest != hex.EncodeToString(sum[:]) || row.Reason != "" {
-		t.Errorf("row = %+v, want a parsed file row with 4 units, 4 candidates and the file's SHA-256", row)
+		row.Candidates != 4 || row.Digest != fileDigest(hex.EncodeToString(sum[:])) || row.Reason != "" {
+		t.Errorf("row = %+v, want a parsed file row with 4 units, 4 candidates and the units-versioned digest", row)
 	}
 
 	if items := openReviewItems(t, d); len(items) != 4 {
@@ -589,5 +592,116 @@ func TestMemoryIndexPointersSkipped(t *testing.T) {
 	rows := coverageRows(t, d)
 	if row := rows["file:.qwen/memories/MEMORY.md"]; row.State != "parsed" || row.Units != 1 {
 		t.Errorf("row = %+v, want parsed with 1 unit (the pointers are skipped, not units)", row)
+	}
+}
+
+// TestInstructionParagraphIsOneUnit (phase 2, fixes D2): a wrapped
+// paragraph — the consecutive non-blank lines that are not a heading,
+// a list item, a fence line or the startup snippet — is one unit:
+// the lines joined with single spaces, the unit on the first line,
+// the evidence's line_end on the last.
+func TestInstructionParagraphIsOneUnit(t *testing.T) {
+	want := "Always use tabs in this project, in every language we support, from the shell to the build scripts, no matter what the editor says by default."
+	content := "# Rules\n\n" +
+		"Always use tabs in this project, in every language we support,\n" +
+		"from the shell to the build scripts, no matter what the\n" +
+		"editor says by default.\n"
+	userHome, cfg, d := fileEnv(t, []string{"~/.claude/CLAUDE.md"}, nil, map[string]string{
+		".claude/CLAUDE.md": content,
+	})
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, testNow())
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 {
+		t.Fatalf("report = %+v, want 1 candidate, 1 proposed (the paragraph is one unit)", rep)
+	}
+	item := itemByText(t, d, want)
+	if ev := item.Record.Evidence; len(ev) != 1 || ev[0].LineStart != 3 ||
+		ev[0].LineEnd != 5 || ev[0].Quote != want {
+		t.Errorf("evidence = %+v, want one unit from line 3 to line 5 with the joined quote", ev)
+	}
+}
+
+// TestListItemContinuation (phase 2, fixes D2): a list item's
+// continuation lines — the following non-blank lines indented deeper
+// than the marker, not themselves a list item, a heading, a fence
+// line or the startup snippet — join the item into one unit; the
+// next list item is a separate unit.
+func TestListItemContinuation(t *testing.T) {
+	want := "Always run the full test suite before merging, with the race detector enabled on every platform we ship to, including the integration suite."
+	content := "- Always run the full test suite before merging, with the race\n" +
+		"  detector enabled on every platform we ship to, including the\n" +
+		"  integration suite.\n" +
+		"- Never cache the token.\n"
+	userHome, cfg, d := fileEnv(t, []string{"~/.claude/CLAUDE.md"}, nil, map[string]string{
+		".claude/CLAUDE.md": content,
+	})
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, testNow())
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 2 || rep.Proposed != 2 {
+		t.Fatalf("report = %+v, want 2 candidates, 2 proposed (the wrapped item is one unit)", rep)
+	}
+	item := itemByText(t, d, want)
+	if ev := item.Record.Evidence; len(ev) != 1 || ev[0].LineStart != 1 ||
+		ev[0].LineEnd != 3 || ev[0].Quote != "- "+want {
+		t.Errorf("evidence = %+v, want one unit from line 1 to line 3, the item as it stands in the file", ev)
+	}
+	next := itemByText(t, d, "Never cache the token.")
+	if ev := next.Record.Evidence; len(ev) != 1 || ev[0].LineStart != 4 {
+		t.Errorf("next item evidence = %+v, want its own unit on line 4", ev)
+	}
+}
+
+// TestUnitsVersionRereadsFiles (phase 2, fixes D2): the file coverage
+// digest carries the units version (u2: + the file's SHA-256): a row
+// stored before the version — the unprefixed digest — does not
+// match, so every file is re-read once, and the new prefixed digest
+// then matches and the file is unchanged again. The old one-line
+// hashes stay known: the re-read proposes nothing new.
+func TestUnitsVersionRereadsFiles(t *testing.T) {
+	path := ".claude/CLAUDE.md"
+	content := "- Always use tabs in this project.\n"
+	userHome, cfg, d := fileEnv(t, []string{"~/.claude/CLAUDE.md"}, nil, map[string]string{
+		path: content,
+	})
+	now := testNow()
+	rep1, err := Backfill(d, cfg, userHome, extractOpts, now)
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep1.Proposed != 1 {
+		t.Fatalf("run 1 report = %+v, want 1 proposed", rep1)
+	}
+	// The store still carries the digest the extractor stored before
+	// the units version: the unprefixed SHA-256.
+	sum := sha256.Sum256([]byte(content))
+	if err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(`UPDATE coverage SET digest=? WHERE source=?`,
+			hex.EncodeToString(sum[:]), "file:"+path); err != nil {
+			return nil, err
+		}
+		return []db.Event{{Actor: "test", Op: "test", Table: "coverage",
+			RecordID: "file:" + path}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := Backfill(d, cfg, userHome, extractOpts, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Parsed != 1 || rep2.Candidates != 1 || rep2.Proposed != 0 {
+		t.Fatalf("run 2 report = %+v, want the file re-read once, nothing new proposed", rep2)
+	}
+	rep3, err := Backfill(d, cfg, userHome, extractOpts, now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	if rep3.Parsed != 0 || rep3.Candidates != 0 || rep3.Proposed != 0 {
+		t.Fatalf("run 3 report = %+v, want the file unchanged under the new digest", rep3)
 	}
 }
