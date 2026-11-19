@@ -190,6 +190,28 @@ INSERT INTO evidence_new(id, record_tbl, record_row, source_class, kind, repo_id
 DROP TABLE evidence;
 ALTER TABLE evidence_new RENAME TO evidence;
 `,
+	// Migration 7: the pass-2 coverage table (phase 3, task 3). One
+	// row per mined session fingerprint: its state, the locators and
+	// counts (windows, requests, candidates, the items the parser
+	// dropped, the secret spans the cleaning dropped), and the batch
+	// the run that wrote it belongs to (batch quality, task 5).
+	// Locators, not transcripts: no raw turn text.
+	`
+CREATE TABLE pass2(
+	source TEXT PRIMARY KEY,
+	digest TEXT NOT NULL,
+	state TEXT NOT NULL CHECK(state IN ('summarized','failed','skipped')),
+	reason TEXT NOT NULL DEFAULT '',
+	windows INTEGER NOT NULL DEFAULT 0,
+	requests INTEGER NOT NULL DEFAULT 0,
+	candidates INTEGER NOT NULL DEFAULT 0,
+	invalid INTEGER NOT NULL DEFAULT 0,
+	dropped_certain INTEGER NOT NULL DEFAULT 0,
+	dropped_uncertain INTEGER NOT NULL DEFAULT 0,
+	batch INTEGER NOT NULL DEFAULT 0,
+	scanned_at TEXT NOT NULL
+);
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

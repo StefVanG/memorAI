@@ -11,6 +11,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,6 +30,7 @@ import (
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/mining"
+	"github.com/StefVanG/memorai/internal/model"
 	"github.com/StefVanG/memorai/internal/probe"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
@@ -109,6 +111,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runBackfill(rest, stdout, stderr, now)
 	case "coverage":
 		return runCoverage(rest, stdout, stderr)
+	case "mine":
+		return runMine(rest, stdout, stderr)
 	case "doctor":
 		return runDoctor(rest, stdout, stderr, now)
 	case "backup":
@@ -237,6 +241,9 @@ Usage:
   memorai history survey
   memorai backfill [--max N]
   memorai coverage
+  memorai mine [--max N] [--until HH:MM]
+  memorai mine pause
+  memorai mine resume
   memorai doctor
   memorai backup <file>
   memorai restore <file> [--force]
@@ -1936,10 +1943,132 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  duplicates: %d file(s) share a session id with a longer file (the longest is used)\n", s.Duplicates)
 	}
 	fmt.Fprintf(stdout, "  dropped: certain %d, uncertain %d\n", s.DroppedCertain, s.DroppedUncertain)
+	if s.Pass2 != nil {
+		p2 := s.Pass2
+		fmt.Fprintf(stdout, "  pass 2: summarized %d, failed %d, skipped %d\n", p2.Summarized, p2.Failed, p2.Skipped)
+		if len(p2.Reasons) > 0 {
+			fmt.Fprintf(stdout, "    pass 2 reasons: %s\n", joinPairs(p2.Reasons))
+		}
+		if p2.NotDone > 0 {
+			fmt.Fprintf(stdout, "    pass 2: eligible, not yet done: %d\n", p2.NotDone)
+		}
+		if p2.Paused {
+			fmt.Fprintln(stdout, "    pass 2: paused")
+		}
+	}
 	if s.Complete {
 		fmt.Fprintln(stdout, "coverage: complete")
 	} else {
 		fmt.Fprintf(stdout, "coverage: cannot prove complete: %s\n", strings.Join(s.Why, "; "))
+	}
+	return 0
+}
+
+// runMine runs one bounded, pausable pass of pass 2 over the
+// pass-1-parsed sessions (design §7) and prints one line per counter
+// — batch, sessions, summarized, failed, skipped, requests,
+// candidates, the items the parser dropped, the dropped secret spans
+// — then the stop reason when the run stopped early. It never prints
+// chat text: counters and reasons only. Off by default: a disabled or
+// incomplete model block prints the exact hint and exits 1, without
+// sending anything. The subcommands act on the pause.
+func runMine(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) > 0 && (rest[0] == "pause" || rest[0] == "resume") {
+		return runMinePause(rest, stdout, stderr)
+	}
+	fs := newFlagSet("mine", stderr)
+	max := fs.Int("max", 0, "the most sessions to process in this run (0: the built-in default, 20)")
+	until := fs.String("until", "", "stop sending requests after this time of day, HH:MM (today)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 || *max < 0 {
+		return usageErr(stderr, "usage: memorai mine [--max N] [--until HH:MM] | memorai mine pause | memorai mine resume")
+	}
+	var untilT time.Time
+	if *until != "" {
+		hm, err := time.Parse("15:04", *until)
+		if err != nil {
+			return usageErr(stderr, "usage: --until takes HH:MM, got %q", *until)
+		}
+		n := time.Now()
+		untilT = time.Date(n.Year(), n.Month(), n.Day(), hm.Hour(), hm.Minute(), 0, 0, n.Location())
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	// Off by default: no enabled model block, no request. The hint is
+	// the exact words the config needs, printed on stdout, exit 1.
+	c, err := model.New(cfg.Model, nil)
+	if errors.Is(err, model.ErrDisabled) {
+		fmt.Fprintln(stdout, mining.ErrMiningOff)
+		return 1
+	}
+	if err != nil {
+		return fail(err, stderr)
+	}
+	// The user's home folder: the proposal step (task 4) scopes a
+	// record to the session's directory through it.
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return fail(fmt.Errorf("memorai: the user home: %w", err), stderr)
+	}
+	rep, err := mining.Mine(context.Background(), d, cfg, c, userHome,
+		mining.MineOptions{MaxSessions: *max, Until: untilT}, time.Now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "mine: batch %d\n", rep.Batch)
+	fmt.Fprintf(stdout, "mine: sessions %d\n", rep.Sessions)
+	fmt.Fprintf(stdout, "mine: summarized %d\n", rep.Summarized)
+	fmt.Fprintf(stdout, "mine: failed %d\n", rep.Failed)
+	fmt.Fprintf(stdout, "mine: skipped %d\n", rep.Skipped)
+	fmt.Fprintf(stdout, "mine: requests %d\n", rep.Requests)
+	fmt.Fprintf(stdout, "mine: candidates %d\n", rep.Candidates)
+	if rep.Invalid > 0 {
+		fmt.Fprintf(stdout, "mine: invalid items %d\n", rep.Invalid)
+	}
+	fmt.Fprintf(stdout, "mine: dropped certain %d\n", rep.DroppedCertain)
+	fmt.Fprintf(stdout, "mine: dropped uncertain %d\n", rep.DroppedUncertain)
+	if rep.Stopped != "" {
+		fmt.Fprintf(stdout, "stopped: %s\n", rep.Stopped)
+	}
+	return 0
+}
+
+// runMinePause sets (pause) or clears (resume) the mine pause in one
+// audited write and prints the new state. The running job reads the
+// key from the database before every request, so the change lands at
+// once, from any shell.
+func runMinePause(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) != 1 {
+		return usageErr(stderr, "usage: memorai mine pause | memorai mine resume")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	paused := rest[0] == "pause"
+	if err := mining.SetPaused(d, paused); err != nil {
+		return fail(err, stderr)
+	}
+	if paused {
+		fmt.Fprintln(stdout, "mine: paused")
+	} else {
+		fmt.Fprintln(stdout, "mine: resumed")
 	}
 	return 0
 }

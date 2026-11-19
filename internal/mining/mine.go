@@ -1,0 +1,723 @@
+// The mine job (phase 3, task 3, design §7 pass 2): the pass-1-parsed
+// interactive sessions become bounded, secret-cleaned windows for the
+// configured local model — one request at a time, pausable between
+// requests, one run at a time across processes, one transaction per
+// session, so a stop mid-session leaves nothing behind and the
+// session is re-done. It is off by default: a nil client (a disabled
+// or incomplete model block) makes no request. The model's output is
+// a candidate, never a fact: it is parsed back against the window's
+// own lines, every model string passes secrets.Clean before it is
+// stored or proposed, and the result is handed to the proposal step
+// (task 4). The pass-2 table stores locators, not transcripts:
+// fingerprints, digests, counts and the batch — never raw turn text.
+package mining
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/history"
+	"github.com/StefVanG/memorai/internal/model"
+	"github.com/StefVanG/memorai/internal/secrets"
+	"github.com/StefVanG/memorai/internal/store"
+)
+
+// mineLockName is the file one whole run holds flocked: one mine run
+// at a time across processes. The OS releases the lock if the process
+// dies; the file stays in the data home.
+const mineLockName = "mine.lock"
+
+// pausedKey is the settings key mine pause / mine resume set. The job
+// reads it from the database before every request, so pausing from
+// another shell stops new requests at once.
+const pausedKey = "mine_paused"
+
+// defaultMaxSessions bounds a run with no --max: the most sessions
+// the run processes (writes a pass2 row for). A session stopped at
+// the cap is left un-mined and is re-done by a later run.
+const defaultMaxSessions = 20
+
+// consecutiveFailureStop is the number of failed sessions in a row
+// that stops the run: the server is probably down, and sending the
+// rest of the queue at it only wastes the wait.
+const consecutiveFailureStop = 3
+
+// ErrMiningOff is what Mine reports when the model block is disabled
+// or incomplete: no client was built, so no request was made, by
+// design. The CLI prints it verbatim and exits 1.
+var ErrMiningOff = errors.New("mining is off: set model.enabled, model.base_url and model.model in config.json")
+
+// ErrMineBusy is what a second run gets while the first holds the
+// lock: it exits at once and sends nothing.
+var ErrMineBusy = errors.New("memorai: another mine run is active")
+
+// MineOptions bounds one Mine run.
+type MineOptions struct {
+	// MaxSessions is the most sessions the run processes; 0 keeps the
+	// built-in default (20).
+	MaxSessions int
+	// Until is the run's deadline: when now passes it, no more
+	// request is sent. Zero: no deadline.
+	Until time.Time
+}
+
+// MineReport is what one Mine run did. The counters count the rows
+// the run wrote and the requests it sent; a session that is
+// unchanged since the last run (its digest stored, its state
+// summarized or skipped) is left alone and counts under nothing.
+// Batch is the batch the run's rows belong to: 1 + the highest batch
+// stored, for a run that sent at least one request (fixed at the
+// first request; rows written before it carry 0), 0 for a run that
+// sent none. Stopped names the early stop, when there is one:
+// interrupted, until reached, paused, max sessions reached, or
+// model keeps failing: <the last reason>.
+type MineReport struct {
+	Batch            int
+	Sessions         int // outcomes the run wrote: summarized + failed + skipped
+	Summarized       int
+	Failed           int
+	Skipped          int
+	Requests         int
+	Candidates       int
+	Invalid          int
+	DroppedCertain   int
+	DroppedUncertain int
+	Stopped          string
+}
+
+// proposeFn hands one session's parsed result to the proposal step:
+// its review items, the mined dedupe rows and their audit events,
+// inside the run's per-session transaction, returning how many were
+// proposed. Until task 4 lands it is a no-op that returns 0; task 4
+// replaces this one line with ProposeTx, and this task's tests swap
+// in their own counter.
+var proposeFn = func(tx *sql.Tx, cfg store.Config, s history.Session, scope string, res Result, batch int, now time.Time) (int, []db.Event, error) {
+	return 0, nil, nil
+}
+
+// pass2Row is one row of the pass-2 table (migration 7): the
+// locators and counts for one mined session fingerprint, never raw
+// turn text.
+type pass2Row struct {
+	Source           string `json:"source"`
+	Digest           string `json:"digest"`
+	State            string `json:"state"`
+	Reason           string `json:"reason"`
+	Windows          int    `json:"windows"`
+	Requests         int    `json:"requests"`
+	Candidates       int    `json:"candidates"`
+	Invalid          int    `json:"invalid"`
+	DroppedCertain   int    `json:"dropped_certain"`
+	DroppedUncertain int    `json:"dropped_uncertain"`
+	Batch            int    `json:"batch"`
+	ScannedAt        string `json:"scanned_at"`
+}
+
+// Mine runs one bounded, pausable pass-2 over the pass-1-parsed
+// sessions (design §7 pass 2).
+//
+//   - Eligible: a coverage row of kind session in state parsed,
+//     oldest scanned_at first. The job re-discovers the sessions
+//     through the shared discovery helper (the same roots and the
+//     same one-winner-per-fingerprint rule as the backfill), re-reads
+//     each candidate and compares the current parsed digest with the
+//     pass2 row: an equal digest with state summarized or skipped
+//     means no request. A session whose current digest differs from
+//     its coverage digest is still mined (the turns are re-read
+//     now); its coverage row is not touched — that is the
+//     backfill's job. A session whose file is gone becomes skipped
+//     with reason source-gone.
+//   - Per session: BuildWindows (no windows is skipped with reason
+//     no user turns; more windows than max_windows is skipped with
+//     reason too long, counted and shown, never cut silently), one
+//     Complete per window, one merge Complete when there is more
+//     than one window, ParseResult / ParseMerge, then secrets.Clean
+//     on every model string (added to the dropped counts), and the
+//     result handed to the proposal step (task 4).
+//   - Commit per session: the pass2 row is written in the same
+//     db.Write as the session's proposals, so a stop mid-session
+//     leaves nothing behind and the session is re-done.
+//   - Failures: an error from Complete or the parser makes the
+//     session failed with that reason and the job goes on; three
+//     failed sessions in a row stop it with
+//     model keeps failing: <the last reason>.
+//   - Stops: before each request, the job checks the context,
+//     opt.Until and the settings key mine_paused (read from the
+//     database each time); it stops after MaxSessions sessions
+//     (default 20).
+//   - One run at a time across processes: a non-blocking exclusive
+//     flock on $MEMORAI_HOME/mine.lock for the whole run; a second
+//     run exits at once with ErrMineBusy and sends nothing.
+//
+// The model's output is a candidate, never a fact: nothing here
+// stores it except through the proposal step and the pass2 row's
+// locators and counts. The job never reads or prints chat text:
+// counters and reasons only.
+func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, userHome string, opt MineOptions, now func() time.Time) (rep MineReport, err error) {
+	if c == nil {
+		// Off by default: a disabled or incomplete model block builds
+		// no client, and no client makes no request.
+		return MineReport{}, ErrMiningOff
+	}
+	reqStart := c.Requests()
+	if opt.MaxSessions <= 0 {
+		opt.MaxSessions = defaultMaxSessions
+	}
+	lock, err := lockMine()
+	if err != nil {
+		return MineReport{}, err
+	}
+	defer lock.Close()
+
+	nowStr := now().UTC().Format(time.RFC3339)
+
+	eligible, err := eligibleSessions(d)
+	if err != nil {
+		return rep, err
+	}
+	stored, err := readPass2(d)
+	if err != nil {
+		return rep, err
+	}
+	_, winners, _, err := discoverSessions(cfg)
+	if err != nil {
+		return rep, err
+	}
+	maxBatch, err := maxPass2Batch(d)
+	if err != nil {
+		return rep, err
+	}
+
+	// The batch this run's rows belong to: 1 + the highest batch
+	// stored, fixed at the first request the run sends. A run that
+	// sends none stores batch 0 on its rows (the batch quality,
+	// task 5, measures runs that sent work to the model).
+	batch := 0
+	batchFixed := false
+	fixBatch := func() {
+		if !batchFixed {
+			batch = maxBatch + 1
+			batchFixed = true
+		}
+	}
+	// The request and batch counters are set on every exit path,
+	// early stops included: the report describes the run as it was
+	// actually sent.
+	defer func() {
+		rep.Requests = c.Requests() - reqStart
+		rep.Batch = batch
+	}()
+
+	failedInARow := 0
+
+	for _, cov := range eligible {
+		if rep.Sessions >= opt.MaxSessions {
+			rep.Stopped = "max sessions reached"
+			break
+		}
+		if stop, reason := stopped(ctx, opt.Until, d, now); stop {
+			rep.Stopped = reason
+			break
+		}
+
+		// A session the run skips without a request: one pass2 row,
+		// counted, nothing sent.
+		skip := func(digest, reason string) error {
+			row := pass2Row{
+				Source: cov.Source, Digest: digest, State: "skipped", Reason: reason,
+				ScannedAt: nowStr, Batch: batch,
+			}
+			if err := writePass2(ctx, d, row); err != nil {
+				return err
+			}
+			stored[cov.Source] = row
+			rep.Skipped++
+			rep.Sessions++
+			failedInARow = 0
+			return nil
+		}
+
+		meta, found := winners[cov.Source]
+		if !found {
+			// The file is gone (or a root could not be read): the
+			// session is skipped and counted, never cut silently.
+			if err := skip(lastDigest(stored, cov), "source-gone"); err != nil {
+				return rep, err
+			}
+			continue
+		}
+		if meta.err != nil {
+			// The file is there but does not parse now: the
+			// adapter's safe error (the offending entry), skipped
+			// once — a later digest change re-mines it.
+			if err := skip(lastDigest(stored, cov), meta.err.Error()); err != nil {
+				return rep, err
+			}
+			continue
+		}
+		if old, ok := stored[cov.Source]; ok && old.Digest == meta.digest &&
+			(old.State == "summarized" || old.State == "skipped") {
+			// Unchanged and already in a terminal state: no
+			// request, no write, nothing counted.
+			continue
+		}
+		s, err := meta.adapter.Parse(meta.path)
+		if err != nil {
+			// The discovery parsed this file a moment ago; a
+			// re-parse failure means it changed under the run.
+			// Skipped once, like an unparseable file.
+			if err := skip(lastDigest(stored, cov), err.Error()); err != nil {
+				return rep, err
+			}
+			continue
+		}
+
+		ws, dropW := BuildWindows(s, cfg.Pass2AgentMarkers, cfg.Model.WindowChars)
+		row := pass2Row{
+			Source: s.Fingerprint(), Digest: s.Digest, Windows: len(ws),
+			ScannedAt: nowStr, Batch: batch,
+			DroppedCertain: dropW.Certain, DroppedUncertain: dropW.Uncertain,
+		}
+		switch {
+		case len(ws) == 0:
+			if err := skip(s.Digest, "no user turns"); err != nil {
+				return rep, err
+			}
+			continue
+		case cfg.Model.MaxWindows > 0 && len(ws) > cfg.Model.MaxWindows:
+			// Too long: the whole session would not fit in the
+			// allowed windows. Skipped with its window count, not
+			// cut.
+			row.State = "skipped"
+			row.Reason = fmt.Sprintf("too long (%d windows)", len(ws))
+			if err := writePass2(ctx, d, row); err != nil {
+				return rep, err
+			}
+			stored[cov.Source] = row
+			rep.Skipped++
+			rep.Sessions++
+			rep.DroppedCertain += row.DroppedCertain
+			rep.DroppedUncertain += row.DroppedUncertain
+			failedInARow = 0
+			continue
+		}
+
+		// The windows, one request each, then the merge when there
+		// is more than one window. The stop checks run before every
+		// request. A failure commits the session failed and goes on,
+		// until three in a row.
+		var (
+			windowResults []Result
+			sessInv       = Invalid{}
+			sessReqs      int
+		)
+		fail := func(reason string) (bool, error) {
+			row.State, row.Reason = "failed", reason
+			row.Invalid = sumInvalid(sessInv)
+			row.Batch = batch
+			if err := writePass2(ctx, d, row); err != nil {
+				return false, err
+			}
+			stored[row.Source] = row
+			rep.Failed++
+			rep.Sessions++
+			rep.Invalid += row.Invalid
+			rep.DroppedCertain += row.DroppedCertain
+			rep.DroppedUncertain += row.DroppedUncertain
+			failedInARow++
+			if failedInARow >= consecutiveFailureStop {
+				rep.Stopped = "model keeps failing: " + reason
+				return true, nil
+			}
+			return false, nil
+		}
+
+		windowFailed := false
+		for _, w := range ws {
+			if stop, reason := stopped(ctx, opt.Until, d, now); stop {
+				rep.Stopped = reason
+				return rep, nil
+			}
+			raw, err := c.Complete(ctx, SystemPrompt, w.Text)
+			sessReqs++
+			row.Requests = sessReqs
+			// The request was sent: the run belongs to a batch from
+			// here on, whatever the answer.
+			fixBatch()
+			if err != nil {
+				stop, werr := fail(err.Error())
+				if werr != nil || stop {
+					return rep, werr
+				}
+				windowFailed = true
+				break
+			}
+			res, inv, err := ParseResult(raw, w)
+			if err != nil {
+				stop, werr := fail(err.Error())
+				if werr != nil || stop {
+					return rep, werr
+				}
+				windowFailed = true
+				break
+			}
+			// Every model string passes the secret cleaning before
+			// it is stored or proposed (design §8): the model may
+			// echo a span.
+			resSummary, dt := secrets.Clean(res.Summary)
+			res.Summary = resSummary
+			row.DroppedCertain += dt.Certain
+			row.DroppedUncertain += dt.Uncertain
+			for j := range res.Items {
+				it := &res.Items[j]
+				t, dt := secrets.Clean(it.Text)
+				r, dt2 := secrets.Clean(it.Reason)
+				o, dt3 := secrets.Clean(it.Outcome)
+				it.Text, it.Reason, it.Outcome = t, r, o
+				row.DroppedCertain += dt.Certain + dt2.Certain + dt3.Certain
+				row.DroppedUncertain += dt.Uncertain + dt2.Uncertain + dt3.Uncertain
+			}
+			for k, n := range inv {
+				sessInv[k] += n
+			}
+			windowResults = append(windowResults, res)
+		}
+		if windowFailed {
+			continue
+		}
+
+		var (
+			finalSummary string
+			finalLines   []int
+		)
+		if len(windowResults) == 1 {
+			finalSummary = windowResults[0].Summary
+			finalLines = windowResults[0].SummaryLines
+		} else {
+			// The consecutive windows' summaries are merged into
+			// one: each window's summary followed by its lines, so
+			// the merged summary's lines can be checked against the
+			// windows' lines (ParseMerge gets the union).
+			if stop, reason := stopped(ctx, opt.Until, d, now); stop {
+				rep.Stopped = reason
+				return rep, nil
+			}
+			raw, err := c.Complete(ctx, MergePrompt, mergeInput(windowResults, ws))
+			sessReqs++
+			row.Requests = sessReqs
+			fixBatch()
+			if err != nil {
+				stop, werr := fail(err.Error())
+				if werr != nil || stop {
+					return rep, werr
+				}
+				continue
+			}
+			var (
+				allLines []int
+				seen     = map[int]bool{}
+			)
+			for _, w := range ws {
+				for _, n := range w.Lines {
+					if !seen[n] {
+						seen[n] = true
+						allLines = append(allLines, n)
+					}
+				}
+			}
+			finalSummary, finalLines, err = ParseMerge(raw, allLines)
+			if err != nil {
+				stop, werr := fail(err.Error())
+				if werr != nil || stop {
+					return rep, werr
+				}
+				continue
+			}
+			cleaned, dt := secrets.Clean(finalSummary)
+			finalSummary = cleaned
+			row.DroppedCertain += dt.Certain
+			row.DroppedUncertain += dt.Uncertain
+		}
+
+		res := Result{Summary: finalSummary, SummaryLines: finalLines}
+		for _, r := range windowResults {
+			res.Items = append(res.Items, r.Items...)
+		}
+		scope, err := sessionScope(d, s.CWD)
+		if err != nil {
+			return rep, err
+		}
+		row.State = "summarized"
+		row.Invalid = sumInvalid(sessInv)
+		row.Batch = batch
+		var proposed int
+		err = d.Write(ctx, func(tx *sql.Tx) ([]db.Event, error) {
+			p, evs, err := proposeFn(tx, cfg, s, scope, res, batch, now())
+			if err != nil {
+				return nil, err
+			}
+			row.Candidates = p
+			evs2, err := upsertPass2Tx(tx, row)
+			if err != nil {
+				return nil, err
+			}
+			return append(evs, evs2...), nil
+		})
+		if err != nil {
+			return rep, err
+		}
+		stored[row.Source] = row
+		rep.Summarized++
+		rep.Sessions++
+		rep.Candidates += proposed
+		rep.Invalid += row.Invalid
+		rep.DroppedCertain += row.DroppedCertain
+		rep.DroppedUncertain += row.DroppedUncertain
+		failedInARow = 0
+	}
+	return rep, nil
+}
+
+// lockMine takes the run's exclusive, non-blocking flock on
+// $MEMORAI_HOME/mine.lock: one mine run at a time across processes,
+// refused at once with ErrMineBusy when another holds it. The OS
+// releases the lock if the process dies.
+func lockMine() (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(store.Home(), mineLockName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: %s: %w", mineLockName, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, ErrMineBusy
+	}
+	return f, nil
+}
+
+// SetPaused sets or clears the pause (mine pause / mine resume) in
+// one audited write. The job reads the key from the database before
+// every request, so the change stops — or resumes — new requests at
+// once, from any shell.
+func SetPaused(d *db.DB, paused bool) error {
+	value := ""
+	if paused {
+		value = "1"
+	}
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var old string
+		if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, pausedKey).Scan(&old); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("memorai: read setting %s: %w", pausedKey, err)
+			}
+		}
+		if old == value {
+			return nil, nil
+		}
+		if value == "" {
+			if _, err := tx.Exec(`DELETE FROM settings WHERE key=?`, pausedKey); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.Exec(
+				`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+				pausedKey, value); err != nil {
+				return nil, err
+			}
+		}
+		return []db.Event{{
+			Actor: auditActor, Op: "mine", Table: "settings",
+			RecordID: pausedKey, Before: old, After: value,
+		}}, nil
+	})
+}
+
+// stopped reports the reason the run must stop before its next
+// request, when there is one: the context (the run was cancelled),
+// the deadline (opt.Until passed), or the pause (the settings key,
+// read from the database each time, so memorai mine pause from
+// another shell stops new requests at once).
+func stopped(ctx context.Context, until time.Time, d *db.DB, now func() time.Time) (bool, string) {
+	if ctx.Err() != nil {
+		return true, "interrupted"
+	}
+	if !until.IsZero() && !now().Before(until) {
+		return true, "until reached"
+	}
+	if v, err := settingOf(d.SQL(), pausedKey); err == nil && v != "" {
+		return true, "paused"
+	}
+	return false, ""
+}
+
+// mergeInput renders the merge request's user message: each window's
+// summary followed by the [L<n>] lines the window carries, the
+// windows in order, so the merged summary's lines can be checked
+// against the windows' lines.
+func mergeInput(results []Result, ws []Window) string {
+	var b strings.Builder
+	for i := range results {
+		if i > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(results[i].Summary)
+		b.WriteString("\n")
+		tags := make([]string, 0, len(ws[i].Lines))
+		for _, n := range ws[i].Lines {
+			tags = append(tags, tag(n))
+		}
+		b.WriteString(strings.Join(tags, " "))
+	}
+	return b.String()
+}
+
+// lastDigest is the digest a skip row stores for a session the run
+// could not re-read: the stored pass2 digest when there is one,
+// else the coverage digest (the last one the backfill parsed).
+func lastDigest(stored map[string]pass2Row, cov covRow) string {
+	if r, ok := stored[cov.Source]; ok {
+		return r.Digest
+	}
+	return cov.Digest
+}
+
+// sumInvalid is the total of the parser's drop counts.
+func sumInvalid(inv Invalid) int {
+	n := 0
+	for _, c := range inv {
+		n += c
+	}
+	return n
+}
+
+// eligibleSessions returns the pass-2-eligible sessions: the coverage
+// rows of kind session in state parsed, oldest scanned_at first (the
+// source as the deterministic tie-break). A session the backfill
+// recorded parsed is interactive and fully read: the only sessions
+// the model may see.
+func eligibleSessions(d *db.DB) ([]covRow, error) {
+	rows, err := d.SQL().Query(`SELECT source, kind, adapter, digest, state, reason, units,
+		candidates, dropped_certain, dropped_uncertain, scanned_at FROM coverage
+		WHERE kind = 'session' AND state = 'parsed'
+		ORDER BY scanned_at, source`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: read eligible sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []covRow
+	for rows.Next() {
+		var r covRow
+		if err := rows.Scan(&r.Source, &r.Kind, &r.Adapter, &r.Digest, &r.State, &r.Reason,
+			&r.Units, &r.Candidates, &r.DroppedCertain, &r.DroppedUncertain, &r.ScannedAt); err != nil {
+			return nil, fmt.Errorf("memorai: read eligible sessions: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("memorai: read eligible sessions: %w", err)
+	}
+	return out, nil
+}
+
+// readPass2 reads the whole pass-2 table, keyed by source.
+func readPass2(d *db.DB) (map[string]pass2Row, error) {
+	rows, err := d.SQL().Query(`SELECT source, digest, state, reason, windows, requests, candidates,
+		invalid, dropped_certain, dropped_uncertain, batch, scanned_at FROM pass2`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: read pass2: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]pass2Row{}
+	for rows.Next() {
+		var r pass2Row
+		if err := rows.Scan(&r.Source, &r.Digest, &r.State, &r.Reason, &r.Windows, &r.Requests,
+			&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt); err != nil {
+			return nil, fmt.Errorf("memorai: read pass2: %w", err)
+		}
+		out[r.Source] = r
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("memorai: read pass2: %w", err)
+	}
+	return out, nil
+}
+
+// maxPass2Batch is the highest batch stored in the pass-2 table, 0
+// for an empty one.
+func maxPass2Batch(d *db.DB) (int, error) {
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COALESCE(MAX(batch), 0) FROM pass2`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("memorai: read pass2 batches: %w", err)
+	}
+	return n, nil
+}
+
+// writePass2 writes r in its own db.Write, with one audit event
+// carrying the row before and after.
+func writePass2(ctx context.Context, d *db.DB, r pass2Row) error {
+	return d.Write(ctx, func(tx *sql.Tx) ([]db.Event, error) {
+		return upsertPass2Tx(tx, r)
+	})
+}
+
+// upsertPass2Tx writes r inside an existing transaction — the
+// per-session commit, where the session's proposals (task 4) land in
+// the same db.Write — and returns the audit event with the row before
+// and after.
+func upsertPass2Tx(tx *sql.Tx, r pass2Row) ([]db.Event, error) {
+	old, err := pass2In(tx, r.Source)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO pass2(source, digest, state, reason, windows, requests, candidates,
+			invalid, dropped_certain, dropped_uncertain, batch, scanned_at)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(source) DO UPDATE SET
+			digest=excluded.digest, state=excluded.state, reason=excluded.reason,
+			windows=excluded.windows, requests=excluded.requests, candidates=excluded.candidates,
+			invalid=excluded.invalid, dropped_certain=excluded.dropped_certain,
+			dropped_uncertain=excluded.dropped_uncertain, batch=excluded.batch,
+			scanned_at=excluded.scanned_at`,
+		r.Source, r.Digest, r.State, r.Reason, r.Windows, r.Requests, r.Candidates,
+		r.Invalid, r.DroppedCertain, r.DroppedUncertain, r.Batch, r.ScannedAt); err != nil {
+		return nil, err
+	}
+	return []db.Event{{
+		Actor: auditActor, Op: "mine", Table: "pass2",
+		RecordID: r.Source, Before: pass2JSON(old), After: pass2JSON(&r),
+	}}, nil
+}
+
+// pass2In reads the pass2 row for source from tx, or nil when absent.
+func pass2In(tx *sql.Tx, source string) (*pass2Row, error) {
+	row := tx.QueryRow(`SELECT source, digest, state, reason, windows, requests, candidates,
+		invalid, dropped_certain, dropped_uncertain, batch, scanned_at FROM pass2 WHERE source=?`, source)
+	var r pass2Row
+	if err := row.Scan(&r.Source, &r.Digest, &r.State, &r.Reason, &r.Windows, &r.Requests,
+		&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("memorai: read pass2 row %s: %w", source, err)
+	}
+	return &r, nil
+}
+
+// pass2JSON renders a row for the audit event's before/after, empty
+// for a missing row.
+func pass2JSON(r *pass2Row) string {
+	if r == nil {
+		return ""
+	}
+	b, _ := json.Marshal(r)
+	return string(b)
+}

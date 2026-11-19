@@ -11,11 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1998,6 +2001,8 @@ backfill: dropped uncertain 0
   reasons: delegated 1, no match 9, subagent 1, unknown block type "hologram" at line 1 1, unknown entry type "brand-new-type" at line 2 2, unknown entry type "response_item/brand-new-item" at line 3 1, unknown part at line 2 1, unknown role "oracle" at line 2 1
   duplicates: 1 file(s) share a session id with a longer file (the longest is used)
   dropped: certain 0, uncertain 0
+  pass 2: summarized 0, failed 0, skipped 0
+    pass 2: eligible, not yet done: 5
 coverage: cannot prove complete: 6 source(s) failed to read
 `
 	if out.String() != want {
@@ -2018,5 +2023,139 @@ coverage: cannot prove complete: 6 source(s) failed to read
 		if rc := cli.Run(args, &out, &errOut, now); rc != 2 {
 			t.Errorf("Run(%q) exited %d, want 2 (usage): %s%s", args, rc, out.String(), errOut.String())
 		}
+	}
+}
+
+// TestMineCLI (design §7 pass 2, phase 3 task 3): with the model
+// block disabled (the default) `mine` prints the exact hint on stdout
+// and exits 1, sending nothing; `mine pause` / `mine resume` set and
+// clear the pause, each printing one line with the new state; usage
+// errors exit 2.
+func TestMineCLI(t *testing.T) {
+	home, _ := historySurveyHome(t)
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+	writeConfigFile(t, home, cfg)
+	var out, errOut bytes.Buffer
+
+	// Off by default: the exact hint, on stdout, exit 1, nothing sent.
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 1 {
+		t.Fatalf("mine exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	want := "mining is off: set model.enabled, model.base_url and model.model in config.json\n"
+	if out.String() != want {
+		t.Errorf("mine off output = %q, want %q", out.String(), want)
+	}
+	if errOut.String() != "" {
+		t.Errorf("mine printed to stderr: %s", errOut.String())
+	}
+
+	// Pause and resume: one line each with the new state.
+	for _, tc := range []struct{ sub, want string }{
+		{"pause", "mine: paused\n"},
+		{"resume", "mine: resumed\n"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"mine", tc.sub}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine %s exited %d: %s", tc.sub, rc, errOut.String())
+		}
+		if out.String() != tc.want {
+			t.Errorf("mine %s output = %q, want %q", tc.sub, out.String(), tc.want)
+		}
+		if errOut.String() != "" {
+			t.Errorf("mine %s printed to stderr: %s", tc.sub, errOut.String())
+		}
+	}
+
+	// Usage errors exit 2.
+	for _, args := range [][]string{
+		{"mine", "extra"},
+		{"mine", "--max", "-1"},
+		{"mine", "--until", "25:00"},
+		{"mine", "pause", "extra"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run(args, &out, &errOut, time.Now()); rc != 2 {
+			t.Errorf("Run(%q) exited %d, want 2 (usage): %s%s", args, rc, out.String(), errOut.String())
+		}
+	}
+}
+
+// TestMineCLIRun (design §7 pass 2, phase 3 task 3): with an enabled
+// model block pointing at a fake local server, `mine` over the
+// backfilled fixture sends every interactive session's windows,
+// prints one line per counter — never chat text — and the server's
+// own count matches the report.
+func TestMineCLIRun(t *testing.T) {
+	home, now := historySurveyHome(t)
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	// The fake local model: one valid answer to every request, a
+	// window summary citing line 1 (present in every window) and no
+	// items. The same body parses as a merge answer.
+	const body = `{"choices":[{"message":{"content":"{\"summary\":\"They wanted a fix and chose sqlite\",\"summary_lines\":[1],\"items\":[]}"}}]}`
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+	cfg.Model = store.ModelConfig{
+		Enabled: true, BaseURL: srv.URL, Model: "test",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	writeConfigFile(t, home, cfg)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("backfill exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	// Every line is a counter line or a stop reason: never chat text.
+	for _, l := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
+		if !strings.HasPrefix(l, "mine: ") && !strings.HasPrefix(l, "stopped: ") {
+			t.Errorf("mine output line is not a counter line: %q", l)
+		}
+	}
+	counter := func(name string) int {
+		for _, l := range strings.Split(out.String(), "\n") {
+			if v, ok := strings.CutPrefix(l, "mine: "+name+" "); ok {
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					t.Fatalf("mine %q line does not carry a number: %q", name, l)
+				}
+				return n
+			}
+		}
+		t.Fatalf("mine output lacks the %q counter:\n%s", name, out.String())
+		return 0
+	}
+	if b := counter("batch"); b != 1 {
+		t.Errorf("batch = %d, want 1 (the first run that sent requests)", b)
+	}
+	reqs := counter("requests")
+	if reqs == 0 {
+		t.Errorf("mine sent no requests:\n%s", out.String())
+	}
+	if got := atomic.LoadInt32(&requests); int(got) != reqs {
+		t.Errorf("server saw %d requests, the report says %d", got, reqs)
+	}
+	if s := counter("summarized"); s == 0 {
+		t.Errorf("nothing was summarized:\n%s", out.String())
+	}
+	if errOut.String() != "" {
+		t.Errorf("mine printed to stderr: %s", errOut.String())
 	}
 }

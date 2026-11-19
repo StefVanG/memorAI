@@ -166,6 +166,9 @@ memorai guard <repo>
 memorai history survey
 memorai backfill [--max N]
 memorai coverage
+memorai mine [--max N] [--until HH:MM]
+memorai mine pause
+memorai mine resume
 memorai doctor
 memorai backup <file>
 memorai restore <file> [--force]
@@ -369,7 +372,37 @@ memorai restore --check
   the queue down with `memorai pending --mined` and run again). Run
   `backfill` again (perhaps
   without `--max`) and check again; the verdict is a proof, not a
-  guess.
+  guess. While there is anything to show about pass 2 — a `mine`
+  row, an eligible session it has not reached, or the pause — the
+  summary also carries a `pass 2:` block: the rows by state
+  (summarized, failed, skipped), their reasons, how many eligible
+  sessions are not yet done, and `paused` while the pause is set.
+- `mine` runs one pass of the chat-summary mining (pass 2) over the
+  sessions `backfill` parsed (the **Model (optional)** section is
+  the endpoint's rules): it is **off by default** — a disabled or
+  incomplete `model` block prints
+  `mining is off: set model.enabled, model.base_url and model.model in config.json`
+  and exits 1, sending nothing. When enabled, it re-reads each
+  eligible session, bounds its user turns into windows, sends each
+  window — and one merge for a multi-window session — to the model
+  (one request at a time, every model answer secret-cleaned and
+  parsed back against the window's own lines), and hands the
+  result to the candidate proposal. A session whose content has
+  not changed since its last summarized or skipped row is not
+  re-sent; a session that grew is re-mined even without a new
+  backfill (the coverage row stays the backfill's); a session with
+  no user turns, or more windows than `max_windows`, is skipped
+  with its reason, never cut. One run at a time across processes
+  (a second run exits at once with `another mine run is active`),
+  bounded by `--max N` (default 20 sessions), stoppable by
+  `--until HH:MM` and by `memorai mine pause` from any shell — the
+  pause is read from the database before every request. A window
+  the model answers wrong fails that session only (reason
+  recorded); three failed sessions in a row stop the run. The
+  output is one line per counter and the stop reason — never chat
+  text; `memorai coverage`'s `pass 2:` block shows the standing
+  state. Schedule it when no executor uses the model: at night,
+  the way `backfill` runs by day.
 - Scheduling: `backfill` is a standing job, and it is idempotent and
   resumable, so a missed day or an overlapping run loses nothing —
   schedule it the way you keep the machine: cron
@@ -597,15 +630,20 @@ run agents with shell access, tell them not to approve.
 
 All state lives in `$MEMORAI_HOME` (default `~/.memorai`). The
 directory has mode `0700`, every file `0600`, and holds exactly two
-files — after a forced restore, the `replaced-<UTC timestamp>/`
-directory keeping the previous store is the only addition:
+files — `mine.lock`, created by the first `mine` run, joins the two
+while a mine run is active, and after a forced restore the
+`replaced-<UTC timestamp>/` directory keeping the previous store is
+the only other addition:
 
 - `config.json` — the configuration below;
 - `memorai.db` — the SQLite database (plus its `-wal`/`-shm`
   sidecars), holding every fact, copy, repo record and audit event.
 
-The data home is not a git repo and has no lock file: SQLite's WAL
-mode serialises the writers. It is never pushed.
+The data home is not a git repo and has no database lock file:
+SQLite's WAL mode serialises the writers. `mine.lock` is not one —
+it only keeps one `mine` run active at a time (the OS releases it
+when the process dies); the database writes themselves are
+serialised as always. It is never pushed.
 
 `config.json` keys (an unknown key is an error — the phase-1 keys
 `quiet_minutes`, `global_rule_files` and `repo_rule_files` are gone):
@@ -681,6 +719,17 @@ variable:
   }
 }
 ```
+
+`mine` is the only command that uses this block, and it is built for
+the gap the executor leaves: schedule it for the night, and when an
+executor takes the endpoint mid-run, `memorai mine pause` stops the
+new requests from any shell (the job reads the pause from the
+database before every request) — `memorai mine resume` continues.
+One run at a time: the job holds `mine.lock` in the data home for
+the whole run, and a concurrent `mine` exits at once with
+`another mine run is active`. Every run's rows carry a batch number
+(1 + the highest stored, for a run that sent at least one request),
+so each batch's output can be traced in the pass-2 table.
 
 ## Secrets
 

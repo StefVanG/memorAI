@@ -1,0 +1,671 @@
+// The mine job (phase 3, task 3): the pass-1-parsed sessions become
+// bounded, secret-cleaned windows for the local model — off by
+// default, one request at a time, pausable between requests, one run
+// at a time across processes, a per-session transaction so a stop
+// mid-session leaves nothing behind. The model is a fake httptest
+// server that answers valid JSON, counts its requests and records the
+// maximum number in flight; nothing here talks to a real model.
+package mining
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/model"
+	"github.com/StefVanG/memorai/internal/store"
+)
+
+// mineNow is the fixed "now" the mine test runs are recorded with.
+var mineNow = time.Date(2026, 11, 19, 22, 0, 0, 0, time.UTC)
+
+// mineEnv creates a temp data home (MEMORAI_HOME, the mine.lock
+// lives there), a claude history root under it, a config pointing at
+// the root with an enabled model block, and a fresh database inside
+// the home, as in production.
+func mineEnv(t *testing.T) (home, root string, cfg store.Config, d *db.DB) {
+	t.Helper()
+	home = t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	root = filepath.Join(home, "claude")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg = store.Config{
+		History:           []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude", Path: root}},
+		Pass2AgentMarkers: []string{"decided", "failed"},
+		Model: store.ModelConfig{
+			Enabled: true, BaseURL: "http://127.0.0.1:0/v1", Model: "test",
+			TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+		},
+	}
+	d, err := db.Open(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return
+}
+
+// seedSessions writes one session file per name under root, each
+// carrying one user turn whose text marks the session (marker-<name>).
+// The session ids derive from the name, so the fingerprints sort the
+// way the names sort and the scan order is deterministic.
+func seedSessions(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		sid := make([]byte, 32)
+		for i := range sid {
+			sid[i] = name[0]
+		}
+		writeSession(t, root, name+".jsonl", string(sid),
+			[]string{"marker-" + name + " fix the parser please"})
+	}
+}
+
+// backfillSeed runs one coverage-only backfill over the root so the
+// sessions have pass-1 parsed rows to mine from.
+func backfillSeed(t *testing.T, d *db.DB, cfg store.Config) {
+	t.Helper()
+	if _, err := Backfill(d, cfg, "", Options{}, mineNow); err != nil {
+		t.Fatalf("backfill seed: %v", err)
+	}
+}
+
+// seedAndMine seeds n single-window sessions, backfills them and runs
+// one Mine against m, returning the report and the client.
+func seedAndMine(t *testing.T, d *db.DB, cfg store.Config, m *fakeModel, names ...string) (MineReport, *model.Client) {
+	t.Helper()
+	seedSessions(t, cfg.History[0].Path, names...)
+	backfillSeed(t, d, cfg)
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	return rep, c
+}
+
+// validResult is a window answer the parser accepts: a summary
+// citing line 1, no items.
+const validResult = `{"summary":"They wanted a parser fix and chose sqlite","summary_lines":[1],"items":[]}`
+
+// validMerge is a merge answer the parser accepts.
+const validMerge = `{"summary":"Merged: tried the cache, it failed, chose sqlite","summary_lines":[1]}`
+
+// fakeModel is an httptest OpenAI-compatible model endpoint: it
+// counts its requests and the maximum number in flight, and hands
+// each request's system and user message to respond (whose return is
+// the model's content). The window requests' user messages are kept
+// in order so a test can say which session a run sent.
+type fakeModel struct {
+	srv         *httptest.Server
+	requests    int32
+	inFlight    int32
+	maxInFlight int32
+	mu          sync.Mutex
+	users       []string
+	merges      int
+	respond     func(system, user string) string
+}
+
+func newFakeModel(t *testing.T, respond func(system, user string) string) *fakeModel {
+	t.Helper()
+	m := &fakeModel{respond: respond}
+	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&m.requests, 1)
+		cur := atomic.AddInt32(&m.inFlight, 1)
+		defer atomic.AddInt32(&m.inFlight, -1)
+		for {
+			old := atomic.LoadInt32(&m.maxInFlight)
+			if cur <= old || atomic.CompareAndSwapInt32(&m.maxInFlight, old, cur) {
+				break
+			}
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		system, user := "", ""
+		if len(req.Messages) >= 2 {
+			system, user = req.Messages[0].Content, req.Messages[1].Content
+		}
+		m.mu.Lock()
+		if system == MergePrompt {
+			m.merges++
+		} else {
+			m.users = append(m.users, user)
+		}
+		m.mu.Unlock()
+		quoted, err := json.Marshal(m.respond(system, user))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%s}}]}`, quoted)
+	}))
+	t.Cleanup(m.srv.Close)
+	return m
+}
+
+// TestMineOffMakesNoRequest (design test 6): a disabled model block
+// builds no client (ErrDisabled), Mine with no client answers the
+// exact off message and the fake server sees nothing.
+func TestMineOffMakesNoRequest(t *testing.T) {
+	_, _, cfg, d := mineEnv(t)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	_ = m
+
+	cfg.Model = store.ModelConfig{} // disabled: no base_url, no model
+	if _, err := model.New(cfg.Model, nil); err != model.ErrDisabled {
+		t.Fatalf("model.New(disabled) err = %v, want ErrDisabled", err)
+	}
+	_, err := Mine(context.Background(), d, cfg, nil, "", MineOptions{}, func() time.Time { return mineNow })
+	if err == nil || err.Error() != "mining is off: set model.enabled, model.base_url and model.model in config.json" {
+		t.Fatalf("Mine err = %v, want the exact off message", err)
+	}
+	if got := atomic.LoadInt32(&m.requests); got != 0 {
+		t.Errorf("requests = %d, want 0 (off by default)", got)
+	}
+	if rows := pass2Rows(t, d); len(rows) != 0 {
+		t.Errorf("pass2 rows = %d, want 0", len(rows))
+	}
+}
+
+// TestMineOneAtATime: five sessions are mined sequentially — the
+// fake server never sees more than one request in flight.
+func TestMineOneAtATime(t *testing.T) {
+	_, _, cfg, d := mineEnv(t)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	rep, c := seedAndMine(t, d, cfg, m, "a", "b", "c", "d", "e")
+
+	if rep.Requests != 5 || c.Requests() != 5 {
+		t.Fatalf("requests = %d (client %d), want 5", rep.Requests, c.Requests())
+	}
+	if got := atomic.LoadInt32(&m.maxInFlight); got != 1 {
+		t.Errorf("max in flight = %d, want 1", got)
+	}
+	if rep.Summarized != 5 || rep.Failed != 0 || rep.Skipped != 0 || rep.Sessions != 5 {
+		t.Errorf("report = %+v, want 5 summarized, nothing else", rep)
+	}
+	rows := pass2Rows(t, d)
+	if len(rows) != 5 {
+		t.Fatalf("pass2 rows = %d, want 5", len(rows))
+	}
+	for src, r := range rows {
+		if r.State != "summarized" || r.Requests != 1 || r.Windows != 1 || r.Batch != 1 {
+			t.Errorf("row %s = %+v, want summarized, 1 request, 1 window, batch 1", src, r)
+		}
+	}
+}
+
+// TestMinePauseStopsNewRequests: the fake server sets mine_paused
+// (through the store, like memorai mine pause in another shell)
+// during request 1; the run checks the key before every request and
+// stops — the server sees exactly one request, and the first
+// session is committed while the second is left for a later run.
+func TestMinePauseStopsNewRequests(t *testing.T) {
+	_, _, cfg, d := mineEnv(t)
+	var first bool
+	m := newFakeModel(t, func(system, user string) string {
+		if system == SystemPrompt && !first {
+			first = true
+			if err := SetPaused(d, true); err != nil {
+				t.Errorf("SetPaused: %v", err)
+			}
+		}
+		return validResult
+	})
+	seedSessions(t, cfg.History[0].Path, "a", "b")
+	backfillSeed(t, d, cfg)
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if got := atomic.LoadInt32(&m.requests); got != 1 {
+		t.Fatalf("requests = %d, want exactly 1 (paused during request 1)", got)
+	}
+	if rep.Stopped != "paused" {
+		t.Errorf("Stopped = %q, want paused", rep.Stopped)
+	}
+	if rep.Summarized != 1 || rep.Requests != 1 {
+		t.Errorf("report = %+v, want 1 summarized, 1 request", rep)
+	}
+	rows := pass2Rows(t, d)
+	if len(rows) != 1 {
+		t.Fatalf("pass2 rows = %d, want 1 (the second session is left un-mined)", len(rows))
+	}
+	for src, r := range rows {
+		if r.State != "summarized" || !strings.Contains(src, strings.Repeat("a", 8)) {
+			t.Errorf("row %s = %+v, want the first (a) session summarized", src, r)
+		}
+	}
+}
+
+// TestMineSkipsUnchangedAndRedoesGrown: a second run sends no
+// requests and writes no rows; appending a turn to one session and
+// backfilling re-mines exactly that one, with a new batch.
+func TestMineSkipsUnchangedAndRedoesGrown(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+
+	seedSessions(t, root, "a", "b")
+	backfillSeed(t, d, cfg)
+	cfg.Model.BaseURL = m.srv.URL
+	run := func() MineReport {
+		c, err := model.New(cfg.Model, nil)
+		if err != nil {
+			t.Fatalf("model.New: %v", err)
+		}
+		rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+		if err != nil {
+			t.Fatalf("Mine: %v", err)
+		}
+		return rep
+	}
+
+	rep1 := run()
+	if rep1.Requests != 2 || rep1.Summarized != 2 || rep1.Batch != 1 {
+		t.Fatalf("run 1 = %+v, want 2 requests, 2 summarized, batch 1", rep1)
+	}
+	rows1 := pass2Rows(t, d)
+
+	rep2 := run()
+	if rep2.Requests != 0 || rep2.Sessions != 0 || rep2.Summarized+rep2.Failed+rep2.Skipped != 0 {
+		t.Errorf("run 2 = %+v, want 0 requests and nothing counted", rep2)
+	}
+	if got := atomic.LoadInt32(&m.requests); got != 2 {
+		t.Errorf("server requests = %d, want 2 (run 2 sent none)", got)
+	}
+	rows2 := pass2Rows(t, d)
+	if !rowsEqual(rows1, rows2) {
+		t.Errorf("run 2 changed the pass2 table")
+	}
+
+	// Grow session a: a new user turn, then the backfill updates its
+	// coverage row.
+	appendSessionLine(t, root, "a.jsonl", strings.Repeat("a", 32),
+		"11111111-0000-4000-8000-0000000000aa", "2026-01-02T09:05:00.000Z",
+		"marker-a one more turn to the session")
+	backfillSeed(t, d, cfg)
+
+	rep3 := run()
+	if rep3.Requests != 1 || rep3.Summarized != 1 || rep3.Batch != 2 {
+		t.Fatalf("run 3 = %+v, want exactly the grown session re-mined, batch 2", rep3)
+	}
+	users := m.windowUsers()
+	if len(users) != 3 {
+		t.Fatalf("window requests = %d, want 3 (2 + 1 re-mine)", len(users))
+	}
+	if !strings.Contains(users[2], "one more turn to the session") {
+		t.Errorf("re-mined window = %q, want the grown session with its new turn", users[2])
+	}
+	rows3 := pass2Rows(t, d)
+	grown := rows3["claude-code:"+strings.Repeat("a", 32)]
+	if grown.State != "summarized" || grown.Requests != 1 || grown.Batch != 2 ||
+		grown.Digest == rows1["claude-code:"+strings.Repeat("a", 32)].Digest {
+		t.Errorf("grown row = %+v, want summarized, batch 2, the new digest", grown)
+	}
+	if b := rows3["claude-code:"+strings.Repeat("b", 32)]; b != rows1["claude-code:"+strings.Repeat("b", 32)] {
+		t.Errorf("untouched row changed: %+v", b)
+	}
+}
+
+// rowsEqual reports whether two pass2 row maps are identical in
+// every field, scan time included.
+func rowsEqual(a, b map[string]pass2Row) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		if bv, ok := b[k]; !ok || bv != av {
+			return false
+		}
+	}
+	return true
+}
+
+// TestMineFailureIsolated: one session the server answers with
+// non-JSON is failed with the parser's reason and the job goes on —
+// the others are summarized. Three failures in a row stop the job
+// with the last reason and the sessions after it are left alone.
+func TestMineFailureIsolated(t *testing.T) {
+	t.Run("one failure", func(t *testing.T) {
+		_, _, cfg, d := mineEnv(t)
+		m := newFakeModel(t, func(system, user string) string {
+			if strings.Contains(user, "marker-b") {
+				return "no json here at all"
+			}
+			return validResult
+		})
+		rep, _ := seedAndMine(t, d, cfg, m, "a", "b", "c")
+		if rep.Summarized != 2 || rep.Failed != 1 || rep.Requests != 3 {
+			t.Fatalf("report = %+v, want 2 summarized, 1 failed, 3 requests", rep)
+		}
+		if rep.Stopped != "" {
+			t.Errorf("Stopped = %q, want empty (one failure is isolated)", rep.Stopped)
+		}
+		rows := pass2Rows(t, d)
+		if r := rows["claude-code:"+strings.Repeat("b", 32)]; r.State != "failed" ||
+			r.Reason != "unparseable model output" {
+			t.Errorf("failed row = %+v, want failed with the parser's reason", r)
+		}
+		for name, want := range map[string]string{"a": "summarized", "c": "summarized"} {
+			if r := rows["claude-code:"+strings.Repeat(name, 32)]; r.State != want {
+				t.Errorf("row %s = %+v, want %s", name, r, want)
+			}
+		}
+	})
+
+	t.Run("three in a row stop the job", func(t *testing.T) {
+		_, _, cfg, d := mineEnv(t)
+		m := newFakeModel(t, func(string, string) string { return "no json here at all" })
+		rep, _ := seedAndMine(t, d, cfg, m, "a", "b", "c", "d")
+		if rep.Failed != 3 || rep.Requests != 3 {
+			t.Fatalf("report = %+v, want 3 failed, 3 requests (one per session)", rep)
+		}
+		want := "model keeps failing: unparseable model output"
+		if rep.Stopped != want {
+			t.Errorf("Stopped = %q, want %q", rep.Stopped, want)
+		}
+		rows := pass2Rows(t, d)
+		if len(rows) != 3 {
+			t.Fatalf("pass2 rows = %d, want 3 (the fourth session is left un-mined)", len(rows))
+		}
+		if _, ok := rows["claude-code:"+strings.Repeat("d", 32)]; ok {
+			t.Errorf("the fourth session was mined after three failures in a row")
+		}
+	})
+}
+
+// TestMineMultiWindowMerges: a session that needs four windows sends
+// four window requests and one merge request, and the merge's summary
+// is what the session is summarized with.
+func TestMineMultiWindowMerges(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	cfg.Model.WindowChars = 400
+	// Four user turns, each just under the window cap: one turn per
+	// window, four windows.
+	turn := "marker-a " + strings.Repeat("word ", 50)
+	writeSession(t, root, "a.jsonl", strings.Repeat("a", 32),
+		[]string{turn, turn, turn, turn})
+	backfillSeed(t, d, cfg)
+	m := newFakeModel(t, func(system, string string) string {
+		if system == MergePrompt {
+			return validMerge
+		}
+		return validResult
+	})
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if rep.Requests != 5 || c.Requests() != 5 {
+		t.Fatalf("requests = %d, want 5 (4 windows + 1 merge)", rep.Requests)
+	}
+	if m.merges != 1 {
+		t.Errorf("merge requests = %d, want 1", m.merges)
+	}
+	if rep.Summarized != 1 {
+		t.Errorf("report = %+v, want 1 summarized", rep)
+	}
+	rows := pass2Rows(t, d)
+	if r := rows["claude-code:"+strings.Repeat("a", 32)]; r.State != "summarized" ||
+		r.Windows != 4 || r.Requests != 5 {
+		t.Errorf("row = %+v, want summarized, 4 windows, 5 requests", r)
+	}
+}
+
+// TestMineUntil: an Until in the past means no request is sent and
+// the run says it stopped.
+func TestMineUntil(t *testing.T) {
+	_, _, cfg, d := mineEnv(t)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	seedSessions(t, cfg.History[0].Path, "a", "b")
+	backfillSeed(t, d, cfg)
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "",
+		MineOptions{Until: mineNow.Add(-time.Hour)}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if got := atomic.LoadInt32(&m.requests); got != 0 {
+		t.Errorf("requests = %d, want 0 (until in the past)", got)
+	}
+	if rep.Requests != 0 || rep.Sessions != 0 || rep.Stopped == "" {
+		t.Errorf("report = %+v, want nothing done and a stop reason", rep)
+	}
+	if rows := pass2Rows(t, d); len(rows) != 0 {
+		t.Errorf("pass2 rows = %d, want 0", len(rows))
+	}
+}
+
+// TestMineSecondRunRefused: while one run holds the lock (its first
+// request is blocked on the fake server), a second run returns
+// "another mine run is active" at once and sends nothing.
+func TestMineSecondRunRefused(t *testing.T) {
+	_, _, cfg, d := mineEnv(t)
+	gate := make(chan struct{})
+	var blocked bool
+	m := newFakeModel(t, func(system, string string) string {
+		if system == SystemPrompt && !blocked {
+			blocked = true
+			<-gate
+		}
+		return validResult
+	})
+	seedSessions(t, cfg.History[0].Path, "a")
+	backfillSeed(t, d, cfg)
+	cfg.Model.BaseURL = m.srv.URL
+
+	type result struct {
+		rep MineReport
+		err error
+	}
+	resCh := make(chan result, 1)
+	first, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	go func() {
+		rep, err := Mine(context.Background(), d, cfg, first, "", MineOptions{}, func() time.Time { return mineNow })
+		resCh <- result{rep, err}
+	}()
+
+	// Wait until the first run is inside request 1.
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&m.requests) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first run never reached its first request")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	second, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New (second): %v", err)
+	}
+	// The first run holds the lock inside request 1: the second run
+	// is refused at once, before sending anything.
+	_, err2 := Mine(context.Background(), d, cfg, second, "", MineOptions{}, func() time.Time { return mineNow })
+	if err2 == nil || !strings.Contains(err2.Error(), "another mine run is active") {
+		t.Fatalf("second run err = %v, want another mine run is active", err2)
+	}
+	if second.Requests() != 0 {
+		t.Errorf("second run sent %d requests, want 0", second.Requests())
+	}
+	if got := atomic.LoadInt32(&m.maxInFlight); got != 1 {
+		t.Errorf("max in flight = %d, want 1", got)
+	}
+
+	// Release the first run's request and wait for it to finish.
+	close(gate)
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("first run: %v", res.err)
+	}
+	if res.rep.Requests != 1 || res.rep.Summarized != 1 {
+		t.Errorf("first run report = %+v, want 1 request, 1 summarized", res.rep)
+	}
+}
+
+// TestMineTooLongSkipped: a session whose windows pass max_windows is
+// skipped with the reason, counted, and sends no request — the
+// shorter session after it is still mined.
+func TestMineTooLongSkipped(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	cfg.Model.WindowChars = 400
+	cfg.Model.MaxWindows = 2
+	turn := "marker-a " + strings.Repeat("word ", 50)
+	writeSession(t, root, "a.jsonl", strings.Repeat("a", 32),
+		[]string{turn, turn, turn, turn})
+	writeSession(t, root, "b.jsonl", strings.Repeat("b", 32),
+		[]string{"marker-b fix the parser please"})
+	backfillSeed(t, d, cfg)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if rep.Skipped != 1 || rep.Summarized != 1 || rep.Requests != 1 {
+		t.Fatalf("report = %+v, want 1 skipped, 1 summarized, 1 request", rep)
+	}
+	rows := pass2Rows(t, d)
+	want := "claude-code:" + strings.Repeat("a", 32)
+	if r := rows[want]; r.State != "skipped" || r.Reason != "too long (4 windows)" || r.Windows != 4 {
+		t.Errorf("long row = %+v, want skipped, too long (4 windows), 4 windows", r)
+	}
+	if r := rows["claude-code:"+strings.Repeat("b", 32)]; r.State != "summarized" {
+		t.Errorf("short row = %+v, want summarized", r)
+	}
+}
+
+// TestMineGrownWithoutBackfill: a session that grew after the last
+// backfill is re-mined by mine alone — the job re-reads the file and
+// compares the current digest against its own pass2 row; the coverage
+// row is left for the backfill.
+func TestMineGrownWithoutBackfill(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	rep1, _ := seedAndMine(t, d, cfg, m, "a", "b")
+	if rep1.Requests != 2 {
+		t.Fatalf("run 1 = %+v, want 2 requests", rep1)
+	}
+	covBefore := coverageRows(t, d)
+	cfg.Model.BaseURL = m.srv.URL
+
+	appendSessionLine(t, root, "a.jsonl", strings.Repeat("a", 32),
+		"11111111-0000-4000-8000-0000000000bb", "2026-01-02T09:06:00.000Z",
+		"marker-a a turn added without the backfill")
+
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep2, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Requests != 1 || rep2.Summarized != 1 {
+		t.Fatalf("run 2 = %+v, want only the grown session re-mined", rep2)
+	}
+	users := m.windowUsers()
+	if len(users) != 3 || !strings.Contains(users[2], "a turn added without the backfill") {
+		t.Errorf("run 2 windows = %d, want the grown session re-read with its new turn", len(users))
+	}
+	// The coverage rows are the backfill's: mine did not touch them.
+	if after := coverageRows(t, d); !reflectEqualMaps(covBefore, after) {
+		t.Errorf("run 2 changed the coverage table (that is the backfill's job)")
+	}
+}
+
+// windowUsers returns the window requests' user messages in order.
+func (m *fakeModel) windowUsers() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.users...)
+}
+
+// reflectEqualMaps is rowsEqual over coverage rows: identical in
+// every field, scan time included.
+func reflectEqualMaps(a, b map[string]covRow) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		if bv, ok := b[k]; !ok || bv != av {
+			return false
+		}
+	}
+	return true
+}
+
+// pass2Rows reads the whole pass-2 table, keyed by source.
+func pass2Rows(t *testing.T, d *db.DB) map[string]pass2Row {
+	t.Helper()
+	rows, err := d.SQL().Query(`SELECT source, digest, state, reason, windows, requests, candidates,
+		invalid, dropped_certain, dropped_uncertain, batch, scanned_at FROM pass2 ORDER BY source`)
+	if err != nil {
+		t.Fatalf("query pass2: %v", err)
+	}
+	defer rows.Close()
+	out := map[string]pass2Row{}
+	for rows.Next() {
+		var r pass2Row
+		if err := rows.Scan(&r.Source, &r.Digest, &r.State, &r.Reason, &r.Windows, &r.Requests,
+			&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt); err != nil {
+			t.Fatalf("scan pass2: %v", err)
+		}
+		out[r.Source] = r
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate pass2: %v", err)
+	}
+	return out
+}

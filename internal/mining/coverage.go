@@ -77,6 +77,119 @@ type covRow struct {
 	ScannedAt        string `json:"scanned_at"`
 }
 
+// sessionMeta is one discovered session's light metadata: the
+// fingerprint and parsed digest (empty when the parse failed), the
+// origin and turn counts — no turn text, so a run over many sessions
+// holds at most one full Session in memory at a time.
+type sessionMeta struct {
+	adapter   history.Adapter
+	path      string
+	fp        string // fingerprint; empty when the parse failed
+	digest    string
+	origin    history.Origin
+	userTurns int
+	turns     int
+	err       error // parse error; nil on success
+}
+
+// discoverSessions walks the configured history roots once (phase 3,
+// task 3): every session file is parsed for its light metadata, the
+// same file found under two roots is one source (first root wins), and
+// per session fingerprint the winner is selected — the source with
+// the most turns, the path that sorts last on a tie. It returns every
+// discovered meta in discovery order, the winners keyed by
+// fingerprint, and the roots that failed to read (a missing root is
+// conclusively empty and not an error: the agent may not be
+// installed). Pass 1 (Backfill) and pass 2 (Mine) must agree on what
+// a session is, so both discover through this one helper — a second
+// discovery would be a second chance to diverge.
+func discoverSessions(cfg store.Config) ([]sessionMeta, map[string]sessionMeta, []string, error) {
+	var (
+		metas      []sessionMeta
+		seenPath   = map[string]bool{}
+		rootErrors []string
+	)
+	for _, h := range cfg.History {
+		a, ok := history.ByName(h.Adapter)
+		if !ok {
+			// LoadConfig rejects unknown adapters; unreachable
+			// unless the config was bypassed.
+			return nil, nil, nil, fmt.Errorf("memorai: config.json: unknown history adapter %q", h.Adapter)
+		}
+		// A symlinked root is a root error, like an unreadable one
+		// (Codex fix A.3): the sessions it points at are read through
+		// a path the user did not configure, and a root that swaps
+		// from a directory to a symlink would silently change what
+		// is covered. The verdict says so.
+		if fi, err := os.Lstat(h.Path); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			rootErrors = append(rootErrors, h.Path+": symlink root")
+			continue
+		}
+		found, err := history.Discover(a, h.Path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// A missing root is conclusively empty: the
+				// agent may not be installed.
+				continue
+			}
+			// An unreadable root is a hole in the coverage: the
+			// run continues, but the verdict says so.
+			rootErrors = append(rootErrors, err.Error())
+			continue
+		}
+		for _, p := range found.Sessions {
+			if seenPath[p] {
+				// The same file under two roots (a root nested
+				// in another): one source, first root wins.
+				continue
+			}
+			seenPath[p] = true
+			m := sessionMeta{adapter: a, path: p}
+			if s, perr := a.Parse(p); perr != nil {
+				// A failed parse carries no id: it is not part of
+				// a fingerprint collision and is processed under
+				// its path (pass 1) or left to the file's next
+				// shape (pass 2).
+				m.err = perr
+			} else {
+				m.fp = s.Fingerprint()
+				m.digest = s.Digest
+				m.origin = s.Origin
+				m.turns = len(s.Turns)
+				for _, tr := range s.Turns {
+					if tr.Kind == history.User {
+						m.userTurns++
+					}
+				}
+			}
+			metas = append(metas, m)
+		}
+	}
+	// One winner per fingerprint: the source with the most turns,
+	// the path that sorts last on a tie. The winner carries the
+	// other sources' content, so a resumed session (two files, one
+	// id) does not flap its row between the two digests on every
+	// run.
+	winners := map[string]sessionMeta{}
+	byFP := map[string][]int{}
+	for i, m := range metas {
+		if m.err == nil {
+			byFP[m.fp] = append(byFP[m.fp], i)
+		}
+	}
+	for _, idxs := range byFP {
+		best := idxs[0]
+		for _, i := range idxs[1:] {
+			if metas[i].turns > metas[best].turns ||
+				(metas[i].turns == metas[best].turns && metas[i].path > metas[best].path) {
+				best = i
+			}
+		}
+		winners[metas[best].fp] = metas[best]
+	}
+	return metas, winners, rootErrors, nil
+}
+
 // Options bounds one Backfill run.
 type Options struct {
 	// MaxSources is the most sources this run processes — writes a
@@ -122,6 +235,20 @@ type Report struct {
 	RootErrors        []string       // roots that failed to read
 }
 
+// Pass2Summary is the pass-2 (mine) state for the coverage report
+// (phase 3, task 3): the rows' states, their reasons, how many
+// pass-1-parsed sessions the job has not reached a terminal state
+// for (no row yet, or failed and due a retry), and whether the job
+// is paused.
+type Pass2Summary struct {
+	Summarized int
+	Failed     int
+	Skipped    int
+	Reasons    map[string]int
+	NotDone    int
+	Paused     bool
+}
+
 // Summary is the coverage table's state plus the completeness
 // verdict (design §7): an explicit "cannot prove complete" state,
 // with the reasons. Duplicates is the last run's count of sources
@@ -137,6 +264,9 @@ type Summary struct {
 	Duplicates       int
 	Complete         bool
 	Why              []string
+	// Pass2 is the pass-2 (mine) state; nil when the pass-2 table
+	// is empty and nothing is eligible for it.
+	Pass2 *Pass2Summary
 }
 
 // Backfill runs one bounded, resumable pass over the configured
@@ -213,103 +343,23 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	// Phase A: discover and parse every source once, keeping only
-	// the light metadata that winner selection and the unchanged
-	// check need — no turn text, so a run over many sessions holds
-	// at most one full Session in memory at a time.
-	type meta struct {
-		adapter   history.Adapter
-		path      string
-		fp        string // fingerprint; empty when the parse failed
-		digest    string
-		origin    history.Origin
-		userTurns int
-		turns     int
-		err       error // parse error; nil on success
-	}
-	var metas []meta
-	seenPath := map[string]bool{}
+	// Phase A: discover and parse every source once through the
+	// shared discovery helper — pass 2 (mine) discovers through the
+	// same one, so the two passes agree on what a session is.
 	var rep Report
-	for _, h := range cfg.History {
-		a, ok := history.ByName(h.Adapter)
-		if !ok {
-			// LoadConfig rejects unknown adapters; unreachable
-			// unless the config was bypassed.
-			return rep, fmt.Errorf("memorai: config.json: unknown history adapter %q", h.Adapter)
-		}
-		// A symlinked root is a root error, like an unreadable one
-		// (Codex fix A.3): the sessions it points at are read through
-		// a path the user did not configure, and a root that swaps
-		// from a directory to a symlink would silently change what
-		// is covered. The verdict says so.
-		if fi, err := os.Lstat(h.Path); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-			rep.RootErrors = append(rep.RootErrors, h.Path+": symlink root")
-			continue
-		}
-		found, err := history.Discover(a, h.Path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				// A missing root is conclusively empty: the
-				// agent may not be installed.
-				continue
-			}
-			// An unreadable root is a hole in the coverage: the
-			// run continues, but the verdict says so.
-			rep.RootErrors = append(rep.RootErrors, err.Error())
-			continue
-		}
-		for _, p := range found.Sessions {
-			if seenPath[p] {
-				// The same file under two roots (a root nested
-				// in another): one source, first root wins.
-				continue
-			}
-			seenPath[p] = true
-			m := meta{adapter: a, path: p}
-			if s, perr := a.Parse(p); perr != nil {
-				// A failed parse carries no id: it is not part of
-				// a fingerprint collision and is processed in
-				// Phase B under its path.
-				m.err = perr
-			} else {
-				m.fp = s.Fingerprint()
-				m.digest = s.Digest
-				m.origin = s.Origin
-				m.turns = len(s.Turns)
-				for _, tr := range s.Turns {
-					if tr.Kind == history.User {
-						m.userTurns++
-					}
-				}
-			}
-			metas = append(metas, m)
-		}
+	metas, winners, rootErrors, err := discoverSessions(cfg)
+	if err != nil {
+		return rep, err
 	}
 	rep.Sources = len(metas)
+	rep.RootErrors = rootErrors
 
-	// One winner per fingerprint: the source with the most turns,
-	// the path that sorts last on a tie. The other sources of the
-	// same fingerprint are duplicates: counted, not processed, not
-	// written — the winner carries their content.
-	byFP := map[string][]int{}
-	for i, m := range metas {
-		if m.err == nil {
-			byFP[m.fp] = append(byFP[m.fp], i)
-		}
-	}
+	// The other sources of a fingerprint are duplicates: counted,
+	// not processed, not written — the winner carries their content.
 	isDup := map[int]bool{}
-	for _, idxs := range byFP {
-		best := idxs[0]
-		for _, i := range idxs[1:] {
-			if metas[i].turns > metas[best].turns ||
-				(metas[i].turns == metas[best].turns && metas[i].path > metas[best].path) {
-				best = i
-			}
-		}
-		for _, i := range idxs {
-			if i != best {
-				isDup[i] = true
-			}
+	for i, m := range metas {
+		if m.err == nil && winners[m.fp].path != m.path {
+			isDup[i] = true
 		}
 	}
 	rep.Duplicates = len(isDup)
@@ -746,6 +796,43 @@ func Coverage(d *db.DB) (Summary, error) {
 	if err := q.QueryRow(`SELECT COALESCE(SUM(dropped_certain), 0), COALESCE(SUM(dropped_uncertain), 0)
 		FROM coverage`).Scan(&s.DroppedCertain, &s.DroppedUncertain); err != nil {
 		return s, fmt.Errorf("memorai: coverage dropped spans: %w", err)
+	}
+	// The pass-2 (mine) state (phase 3, task 3): the rows' states
+	// and reasons, the pass-1-parsed sessions the job has not
+	// reached a terminal state for, and the pause. Shown only when
+	// there is anything to show (a row, an eligible session, or the
+	// pause), so a home that never mined stays quiet about it.
+	{
+		p2 := &Pass2Summary{Reasons: map[string]int{}}
+		states, err := counts(`SELECT state, COUNT(*) FROM pass2 GROUP BY state`)
+		if err != nil {
+			return s, fmt.Errorf("memorai: pass2 by state: %w", err)
+		}
+		p2.Summarized = states["summarized"]
+		p2.Failed = states["failed"]
+		p2.Skipped = states["skipped"]
+		if reasons, err := counts(`SELECT reason, COUNT(*) FROM pass2 WHERE reason != '' GROUP BY reason`); err != nil {
+			return s, fmt.Errorf("memorai: pass2 reasons: %w", err)
+		} else {
+			p2.Reasons = reasons
+		}
+		// Not done: a parsed session with no pass2 row yet, or a
+		// failed one that is due a retry. A summarized or skipped
+		// row is a terminal state for its digest.
+		if err := q.QueryRow(`SELECT COUNT(*) FROM coverage c
+			LEFT JOIN pass2 p ON p.source = c.source
+			WHERE c.kind = 'session' AND c.state = 'parsed'
+			  AND (p.source IS NULL OR p.state = 'failed')`).Scan(&p2.NotDone); err != nil {
+			return s, fmt.Errorf("memorai: pass2 not done: %w", err)
+		}
+		if v, err := settingOf(q, pausedKey); err != nil {
+			return s, err
+		} else {
+			p2.Paused = v != ""
+		}
+		if p2.Summarized+p2.Failed+p2.Skipped > 0 || p2.NotDone > 0 || p2.Paused {
+			s.Pass2 = p2
+		}
 	}
 
 	lastRun := ""
