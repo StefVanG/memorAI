@@ -78,6 +78,16 @@ type Config struct {
 	// a decision frees a slot (phase 2, task 3). Zero keeps the
 	// built-in default (200).
 	MiningQueueMax int `json:"mining_queue_max"`
+	// Pass2AgentMarkers are the lowercase phrases an agent turn must
+	// carry to be sent to the model alongside the user turns (phase 3,
+	// task 2, design §7 pass 2): the pass-2 pre-filter includes every
+	// user turn and only the agent turns that carry one of them. A
+	// config without the key (or a null one) keeps the built-in list;
+	// an explicit list replaces it (an empty one sends no agent
+	// turn). An empty or non-lowercase phrase is a config error: the
+	// matching is case-insensitive, so an uppercase phrase would never
+	// match.
+	Pass2AgentMarkers []string `json:"pass2_agent_markers"`
 	// InstructionFiles are the paths or globs of the instruction
 	// files the user writes (source class S2), under the user's
 	// home: ~ allowed, * matching within one path component
@@ -169,6 +179,18 @@ type ModelConfig struct {
 	MaxWindows     int    `json:"max_windows"`
 }
 
+// defaultPass2AgentMarkers are the built-in pass-2 agent-turn markers
+// (phase 3, task 2): the lowercase phrases the agent's turn must
+// carry to be sent to the model as context for the user turns around
+// it — the decision, correction and failure markers design §7 pass 2
+// names.
+var defaultPass2AgentMarkers = []string{
+	"decided", "decision", "instead", "because", "the reason",
+	"failed", "fails", "doesn't work", "does not work", "didn't work",
+	"reverted", "revert", "wrong", "mistake", "root cause", "fixed by",
+	"abbiamo deciso", "perché", "non funziona", "sbagliato",
+}
+
 // defaultConfig returns the config a fresh data home carries.
 func defaultConfig() Config {
 	return Config{
@@ -193,6 +215,13 @@ func defaultConfig() Config {
 		// the kinds the restore demotes on a new machine. A config
 		// that lists machine_kinds replaces the list.
 		MachineKinds: []string{"version", "port", "path"},
+		// The default pass-2 agent-turn markers (phase 3, task 2):
+		// a config that lists pass2_agent_markers replaces the list
+		// (LoadConfig restores it for an absent or null key). A copy:
+		// the strict decode runs over this value, and a shorter JSON
+		// list reuses the slice's backing array in place — the shared
+		// var would be clobbered.
+		Pass2AgentMarkers: append([]string(nil), defaultPass2AgentMarkers...),
 	}
 }
 
@@ -238,6 +267,7 @@ var configKeys = map[string]bool{
 	"mining_max_turn_chars":   true,
 	"mining_skip_prefixes":    true,
 	"mining_queue_max":        true,
+	"pass2_agent_markers":     true,
 	"instruction_files":       true,
 	"memory_files":            true,
 	"probes":                  true,
@@ -495,6 +525,13 @@ func LoadConfig(home string) (Config, error) {
 	if raw, ok := keySet["machine_kinds"]; !ok || string(raw) == "null" {
 		cfg.MachineKinds = defaultConfig().MachineKinds
 	}
+	// pass2_agent_markers: the same null-clobber as machine_kinds —
+	// the decode ran over the default, and a JSON null (a hand-written
+	// config, or one the tooling wrote with the list unset) would
+	// wipe the built-in list. Only an explicit list replaces it.
+	if raw, ok := keySet["pass2_agent_markers"]; !ok || string(raw) == "null" {
+		cfg.Pass2AgentMarkers = defaultConfig().Pass2AgentMarkers
+	}
 	for i, p := range cfg.Roots {
 		expanded, err := expandHome(p)
 		if err != nil {
@@ -587,6 +624,17 @@ func LoadConfig(home string) (Config, error) {
 	for _, prefix := range cfg.MiningSkipPrefixes {
 		if prefix == "" {
 			return cfg, fmt.Errorf("memorai: config.json: mining_skip_prefixes carries an empty prefix")
+		}
+	}
+	// pass2_agent_markers (phase 3, task 2): the matching is
+	// case-insensitive, so an uppercase phrase would never match: an
+	// empty or a non-lowercase phrase is a config error naming it.
+	for _, m := range cfg.Pass2AgentMarkers {
+		if m == "" {
+			return cfg, fmt.Errorf("memorai: config.json: pass2_agent_markers carries an empty phrase")
+		}
+		if m != strings.ToLower(m) {
+			return cfg, fmt.Errorf("memorai: config.json: pass2_agent_markers phrase %q must be lowercase (the matching is case-insensitive)", m)
 		}
 	}
 	// The model block (phase 3, task 1): validated and defaulted only
