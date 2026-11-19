@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1259,11 +1260,13 @@ const decidedCap = 20
 // reviewer agent:", the items the reviewer agent decided in the
 // window, with the way to reverse one (the section caps at 20
 // lines; --all lifts the cap), and the mined decisions reduced to
-// one count line per decider, and, under "Needs your eye:", every
-// open review item older than review_max_age_days: the queue must
-// not pile up silently, and a decision made while the user was away
-// must be seen (design §6). Quiet when there is nothing to report,
-// like check when everything is in sync.
+// one count line per decider, and, under "Needs your eye:", one line
+// per flagged mine batch (design §7: a falling confirmation rate
+// stops promotion from the batch until the user reviews it) and
+// every open review item older than review_max_age_days: the queue
+// must not pile up silently, and a decision made while the user was
+// away must be seen (design §6). Quiet when there is nothing to
+// report, like check when everything is in sync.
 func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("summary", stderr)
 	days := fs.Int("days", 7, "the window in days (default 7)")
@@ -1343,14 +1346,30 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		}
 		fmt.Fprintln(stdout, "To reverse one, record the previous version again (memorai record history shows it); memorai undo comes in a later phase.")
 	}
+	// The flagged mine batches (phase 3, task 5, design §7): one
+	// line per flagged, not-cleared batch at the top of the section —
+	// a falling confirmation rate stops promotion from the batch
+	// until the user has reviewed it.
+	batches, err := mining.BatchQuality(d, cfg)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	var flaggedLines []string
+	for i := range batches {
+		if batches[i].Flagged && !batches[i].Cleared {
+			flaggedLines = append(flaggedLines,
+				fmt.Sprintf("batch %d flagged (%d%% rejected): review it, then memorai mine clear %d",
+					batches[i].ID, batches[i].RejectPct(), batches[i].ID))
+		}
+	}
 	// Open review items older than the configured age. A count of 0
 	// disables the aging: the user keeps the queue as a pure log.
+	var old []review.Item
 	if cfg.ReviewMaxAgeDays > 0 {
 		items, err := review.Open(d)
 		if err != nil {
 			return fail(err, stderr)
 		}
-		var old []review.Item
 		for i := range items {
 			created, err := time.Parse(time.RFC3339, items[i].CreatedAt)
 			if err != nil {
@@ -1360,11 +1379,14 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 				old = append(old, items[i])
 			}
 		}
-		if len(old) > 0 {
-			fmt.Fprintln(stdout, "Needs your eye:")
-			for i := range old {
-				fmt.Fprintln(stdout, review.Line(old[i]))
-			}
+	}
+	if len(old) > 0 || len(flaggedLines) > 0 {
+		fmt.Fprintln(stdout, "Needs your eye:")
+		for _, l := range flaggedLines {
+			fmt.Fprintln(stdout, l)
+		}
+		for i := range old {
+			fmt.Fprintln(stdout, review.Line(old[i]))
 		}
 	}
 	// The doctor's line: when the store was last rescanned with the
@@ -1971,17 +1993,26 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 // — then the stop reason when the run stopped early. It never prints
 // chat text: counters and reasons only. Off by default: a disabled or
 // incomplete model block prints the exact hint and exits 1, without
-// sending anything. The subcommands act on the pause.
+// sending anything. The subcommands act on the pause and on the
+// batch quality: report reads it, clear lifts a flagged batch's hold
+// (task 5, design §7).
 func runMine(rest []string, stdout, stderr io.Writer) int {
 	if len(rest) > 0 && (rest[0] == "pause" || rest[0] == "resume") {
 		return runMinePause(rest, stdout, stderr)
+	}
+	if len(rest) > 0 && rest[0] == "report" {
+		return runMineReport(rest, stdout, stderr)
+	}
+	if len(rest) > 0 && rest[0] == "clear" {
+		return runMineClear(rest, stdout, stderr)
 	}
 	fs := newFlagSet("mine", stderr)
 	max := fs.Int("max", 0, "the most sessions to process in this run (0: the built-in default, 20)")
 	until := fs.String("until", "", "stop sending requests after this time of day, HH:MM (today)")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 0 || *max < 0 {
-		return usageErr(stderr, "usage: memorai mine [--max N] [--until HH:MM] | memorai mine pause | memorai mine resume")
+		return usageErr(stderr,
+			"usage: memorai mine [--max N] [--until HH:MM] | memorai mine pause | memorai mine resume | memorai mine report | memorai mine clear <id>")
 	}
 	var untilT time.Time
 	if *until != "" {
@@ -2070,6 +2101,81 @@ func runMinePause(rest []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintln(stdout, "mine: resumed")
 	}
+	return 0
+}
+
+// runMineReport prints one line per stored mine batch (phase 3,
+// task 5, design §7): the counts over the batch's review items —
+// proposed, approved, rejected, open — and the confirmed rate, the
+// FLAGGED mark when the batch is flagged. The flag is a fact about
+// the batch, so it shows whether or not the batch is cleared; the
+// cleared flag only lifts the hold on the open items and on new runs.
+// A read-only command: it works with the model block off or on.
+func runMineReport(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) != 1 {
+		return usageErr(stderr,
+			"usage: memorai mine [--max N] [--until HH:MM] | memorai mine pause | memorai mine resume | memorai mine report | memorai mine clear <id>")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	batches, err := mining.BatchQuality(d, cfg)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if len(batches) == 0 {
+		fmt.Fprintln(stdout, "mine: no batches (a run that sends a request opens the first one)")
+		return 0
+	}
+	for _, b := range batches {
+		line := fmt.Sprintf("batch %d: %d proposed, %d approved, %d rejected, %d open, confirmed %d%%",
+			b.ID, b.Proposed, b.Approved, b.Rejected, b.Open, b.ConfirmedPct())
+		if b.Flagged {
+			line += ", FLAGGED"
+		}
+		fmt.Fprintln(stdout, line)
+	}
+	return 0
+}
+
+// runMineClear clears one flagged batch's hold (phase 3, task 5,
+// design §7): it stores the setting pass2_cleared_<id> in one
+// audited write — CLI only, there is no MCP tool — so the reviewer
+// agent may decide the batch's open items again and a new mine run
+// starts again. An id that is not a stored batch is refused: a typo
+// cannot clear a flag that does not exist.
+func runMineClear(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) != 2 {
+		return usageErr(stderr,
+			"usage: memorai mine [--max N] [--until HH:MM] | memorai mine pause | memorai mine resume | memorai mine report | memorai mine clear <id>")
+	}
+	id, err := strconv.Atoi(rest[1])
+	if err != nil || id <= 0 {
+		return usageErr(stderr, "usage: memorai mine clear <id> (a stored batch id)")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	if err := mining.SetCleared(d, id); err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "mine: batch %d cleared\n", id)
 	return 0
 }
 

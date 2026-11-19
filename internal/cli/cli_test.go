@@ -2159,3 +2159,193 @@ func TestMineCLIRun(t *testing.T) {
 		t.Errorf("mine printed to stderr: %s", errOut.String())
 	}
 }
+
+// TestMineQualityCLI (phase 3, task 5, design §7): over the two
+// parsed interactive sessions of the fixture, a batch whose decisions
+// fall below the confirmation threshold is flagged — `mine report`
+// prints its line with the FLAGGED mark, `mine` refuses to start with
+// the exact stop message (zero new requests), `summary` lists the
+// batch at the top of Needs your eye — and `mine clear <id>` lifts
+// the hold in one audited write, refusing an id that is not a stored
+// batch.
+func TestMineQualityCLI(t *testing.T) {
+	home, now := historySurveyHome(t)
+	// The shared fixture's sessions share fingerprints, so the mined
+	// batch would carry one summary: replace the root with two
+	// synthetic interactive sessions, one user turn each, distinct
+	// ids, and the batch carries two.
+	entries, err := os.ReadDir(filepath.Join(os.Getenv("HOME"), "claude"))
+	if err != nil {
+		t.Fatalf("read the claude root: %v", err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(os.Getenv("HOME"), "claude", e.Name())); err != nil {
+			t.Fatalf("clear the claude root: %v", err)
+		}
+	}
+	qualityLine := func(sid, uuid, ts, text string) string {
+		return fmt.Sprintf(
+			`{"type":"user","sessionId":%q,"uuid":%q,"parentUuid":"","timestamp":%q,`+
+				`"cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325",`+
+				`"message":{"role":"user","content":%q}}`, sid, uuid, ts, text)
+	}
+	for name, sid := range map[string]string{"qa.jsonl": strings.Repeat("a", 32), "qb.jsonl": strings.Repeat("b", 32)} {
+		body := qualityLine(sid, "11111111-0000-4000-8000-000000000001", "2026-01-02T09:00:00.000Z",
+			"fix the parser please") + "\n"
+		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "claude", name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	const modelBody = `{"choices":[{"message":{"content":"{\"summary\":\"They wanted a parser fix and chose sqlite\",\"summary_lines\":[1],\"items\":[]}"}}]}`
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, modelBody)
+	}))
+	t.Cleanup(srv.Close)
+	cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+	cfg.Model = store.ModelConfig{
+		Enabled: true, BaseURL: srv.URL, Model: "test",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	// The fixture parses two interactive sessions, so two decided
+	// items reach the threshold: one of them rejected is 50%, above
+	// the 0.3 default.
+	cfg.Pass2MinDecided = 2
+	writeConfigFile(t, home, cfg)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("backfill exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	sent := atomic.LoadInt32(&requests)
+	if sent == 0 {
+		t.Fatalf("mine sent no requests:\n%s", out.String())
+	}
+
+	// The two summary items of batch 1: one approved, one rejected.
+	d := openDB(t, home)
+	rows, err := d.SQL().Query(`SELECT id FROM review_items WHERE batch > 0 AND state='open' ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query open model items: %v", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan item id: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate item ids: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("open model items = %d, want 2 (one summary per session)", len(ids))
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"approve", fmt.Sprintf("note-%d", ids[0])}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"reject", fmt.Sprintf("note-%d", ids[1])}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("reject exited %d: %s", rc, errOut.String())
+	}
+
+	// mine report: the exact batch line, FLAGGED.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine", "report"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine report exited %d: %s", rc, errOut.String())
+	}
+	wantReport := "batch 1: 2 proposed, 1 approved, 1 rejected, 0 open, confirmed 50%, FLAGGED\n"
+	if out.String() != wantReport {
+		t.Errorf("mine report output = %q, want %q", out.String(), wantReport)
+	}
+	if errOut.String() != "" {
+		t.Errorf("mine report printed to stderr: %s", errOut.String())
+	}
+
+	// mine refuses to start while the batch is flagged: the exact
+	// stop message, zero new requests.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(),
+		"stopped: batch 1 flagged (50% rejected); review it, then memorai mine clear 1") {
+		t.Errorf("flagged mine output lacks the stop reason:\n%s", out.String())
+	}
+	if got := atomic.LoadInt32(&requests); got != sent {
+		t.Errorf("requests = %d, want %d (the flagged run sent nothing)", got, sent)
+	}
+
+	// summary lists the flagged batch at the top of Needs your eye.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"summary"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("summary exited %d: %s", rc, errOut.String())
+	}
+	i := strings.Index(out.String(), "Needs your eye:")
+	if i < 0 {
+		t.Fatalf("summary lacks the Needs your eye section:\n%s", out.String())
+	}
+	eye := out.String()[i:]
+	if !strings.Contains(eye, "batch 1 flagged (50% rejected): review it, then memorai mine clear 1") {
+		t.Errorf("Needs your eye lacks the flagged batch line:\n%s", eye)
+	}
+
+	// mine clear lifts the hold; an id that is not a stored batch is
+	// refused, a non-number is a usage error.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine", "clear", "1"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine clear 1 exited %d: %s", rc, errOut.String())
+	}
+	if out.String() != "mine: batch 1 cleared\n" {
+		t.Errorf("mine clear output = %q, want the cleared line", out.String())
+	}
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		// An id the store does not hold is an error (exit 1); a
+		// non-number or a non-positive one is a usage error (exit 2).
+		{args: []string{"mine", "clear", "99"}, want: 1},
+		{args: []string{"mine", "clear", "0"}, want: 2},
+		{args: []string{"mine", "clear", "x"}, want: 2},
+		{args: []string{"mine", "clear"}, want: 2},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run(tc.args, &out, &errOut, time.Now()); rc != tc.want {
+			t.Errorf("Run(%q) exited %d, want %d: %s%s", tc.args, rc, tc.want, out.String(), errOut.String())
+		}
+	}
+
+	// The cleared batch holds nothing: mine runs again, no stop.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine after clear exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), "flagged") {
+		t.Errorf("cleared batch still stops mine:\n%s", out.String())
+	}
+	if got := atomic.LoadInt32(&requests); got != sent {
+		t.Errorf("requests = %d, want %d (nothing re-mined)", got, sent)
+	}
+}

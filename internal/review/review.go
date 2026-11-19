@@ -54,15 +54,20 @@ type Item struct {
 	Target    string
 	Scope     string
 	BaseRow   int64
-	Proposal  facts.Fact
-	Record    records.Record
+	// Batch is the mine batch the run that proposed the item sent
+	// its requests in (migration 8, phase 3, task 4): set only for
+	// the memorai-model items, 0 for everything else — and 0 is not
+	// a batch: the batch quality (task 5) measures batches > 0.
+	Batch    int
+	Proposal facts.Fact
+	Record   records.Record
 }
 
 // itemColumns is the column list every review_items scan shares; the
 // nullable columns are COALESCEd so the row scans into plain fields.
 const itemColumns = `id, kind, fact_key, proposal, base_value, proposer, created_at, state, ` +
 	`COALESCE(decided_by, ''), COALESCE(decided_at, ''), COALESCE(checked, ''), ` +
-	`target, scope, base_row`
+	`target, scope, base_row, batch`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -76,7 +81,7 @@ func scanItem(s rowScanner) (Item, error) {
 	var proposal string
 	if err := s.Scan(&it.ID, &it.Kind, &it.FactKey, &proposal, &it.BaseValue, &it.Proposer,
 		&it.CreatedAt, &it.State, &it.DecidedBy, &it.DecidedAt, &it.Checked,
-		&it.Target, &it.Scope, &it.BaseRow); err != nil {
+		&it.Target, &it.Scope, &it.BaseRow, &it.Batch); err != nil {
 		return Item{}, err
 	}
 	if it.Target == "fact" {
@@ -103,6 +108,7 @@ type itemJSON struct {
 	Target    string         `json:"target"`
 	Scope     string         `json:"scope"`
 	BaseRow   int64          `json:"base_row"`
+	Batch     int            `json:"batch"`
 	Proposer  string         `json:"proposer"`
 	CreatedAt string         `json:"created_at"`
 	State     string         `json:"state"`
@@ -116,11 +122,39 @@ func jsonOf(it Item) string {
 	b, _ := json.Marshal(itemJSON{
 		ID: it.ID, Kind: it.Kind, FactKey: it.FactKey, Proposal: it.Proposal,
 		Record: it.Record, BaseValue: it.BaseValue, Target: it.Target,
-		Scope: it.Scope, BaseRow: it.BaseRow, Proposer: it.Proposer,
-		CreatedAt: it.CreatedAt, State: it.State, DecidedBy: it.DecidedBy,
-		DecidedAt: it.DecidedAt, Checked: it.Checked,
+		Scope: it.Scope, BaseRow: it.BaseRow, Batch: it.Batch,
+		Proposer: it.Proposer, CreatedAt: it.CreatedAt, State: it.State,
+		DecidedBy: it.DecidedBy, DecidedAt: it.DecidedAt, Checked: it.Checked,
 	})
 	return string(b)
+}
+
+// batchHold reports whether batch is flagged — at least
+// pass2_min_decided items decided and the reject rate above
+// pass2_max_reject_rate — and not cleared by memorai mine clear
+// (phase 3, task 5, design §7), and returns the reject rate in whole
+// percents for the refusal message. The per-item mirror of
+// mining.BatchQuality's flag, which owns the batch-wide view: the
+// formula must agree with it. Batch 0 is not a batch and never
+// holds.
+func batchHold(d *db.DB, cfg store.Config, batch int) (hold bool, rejectPct int, err error) {
+	minDecided, maxReject := cfg.Pass2Quality()
+	var approved, rejected int
+	if err := d.SQL().QueryRow(
+		`SELECT COALESCE(SUM(CASE WHEN state='approved' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN state='rejected' THEN 1 ELSE 0 END), 0)
+		 FROM review_items WHERE batch=?`, batch).Scan(&approved, &rejected); err != nil {
+		return false, 0, fmt.Errorf("memorai: read batch %d decisions: %w", batch, err)
+	}
+	decided := approved + rejected
+	if decided < minDecided || float64(rejected)/float64(decided) <= maxReject {
+		return false, 0, nil
+	}
+	v, err := readingSetting(d, "pass2_cleared_"+strconv.Itoa(batch))
+	if err != nil {
+		return false, 0, err
+	}
+	return v == "", (rejected*100 + decided/2) / decided, nil
 }
 
 // Propose queues f for a human decision as an open review item of
@@ -426,13 +460,32 @@ func waitsForUser(cfg store.Config) error {
 // review_fallback_minutes (0 disables the age fallback). An item
 // proposed by a machine proposer (IsMachineProposer) is decided at
 // once: the user's own words, reviewed at the moment they arrive
-// (phase 2, task 3). The scope of the item no longer matters for
-// deciding; the proposer rule stays in Approve, so the reviewer
-// agent's own proposals always wait for the user. The CLI never
-// calls this: the user is never refused.
+// (phase 2, task 3) — except one hold above the proposer rule
+// (phase 3, task 5, design §7): an item of a flagged, not-cleared
+// mine batch waits for the user, whatever the proposer is, until the
+// user reviews the batch and clears the flag (memorai mine clear).
+// The scope of the item no longer matters for deciding; the
+// proposer rule stays in Approve, so the reviewer agent's own
+// proposals always wait for the user. The CLI never calls this: the
+// user is never refused.
 func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Time) error {
 	if cfg.ReviewerAgent == "" || decider != cfg.ReviewerAgent {
 		return waitsForUser(cfg)
+	}
+	// The flagged-batch hold comes before the machine-proposer
+	// shortcut: a memorai-model item of a flagged, not-cleared batch
+	// waits for the user, whatever the proposer rule would give it.
+	// Batch 0 (phase-2 items and runs that sent nothing) never
+	// holds.
+	if it.Batch > 0 {
+		hold, rejectPct, err := batchHold(d, cfg, it.Batch)
+		if err != nil {
+			return err
+		}
+		if hold {
+			return fmt.Errorf("memorai: this item waits for the user: batch %d flagged (%d%% rejected); review it, then memorai mine clear %d",
+				it.Batch, rejectPct, it.Batch)
+		}
 	}
 	if IsMachineProposer(it.Proposer) {
 		return nil

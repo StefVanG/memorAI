@@ -153,6 +153,13 @@ type pass2Row struct {
 //   - One run at a time across processes: a non-blocking exclusive
 //     flock on $MEMORAI_HOME/mine.lock for the whole run; a second
 //     run exits at once with ErrMineBusy and sends nothing.
+//   - Batch quality (task 5, design §7): the run refuses to start
+//     while any batch is flagged and not cleared — a batch with at
+//     least pass2_min_decided decisions and a reject rate above
+//     pass2_max_reject_rate holds its open items for the user (the
+//     reviewer agent is refused on them) and new work on top of it
+//     would only grow the queue the user must review. The refusal
+//     sends zero requests and writes zero rows.
 //
 // The model's output is a candidate, never a fact: nothing here
 // stores it except through the proposal step and the pass2 row's
@@ -173,6 +180,22 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 		return MineReport{}, err
 	}
 	defer lock.Close()
+
+	// The batch quality (task 5, design §7): a flagged, not-cleared
+	// batch stops promotion from it — the reviewer agent no longer
+	// approves its open items, and this run would only add to the
+	// queue the user must review. The run refuses to start: zero
+	// requests, zero rows, the exact stop message.
+	batches, err := BatchQuality(d, cfg)
+	if err != nil {
+		return rep, err
+	}
+	for i := range batches {
+		if batches[i].Flagged && !batches[i].Cleared {
+			rep.Stopped = flagStop(batches[i])
+			return rep, nil
+		}
+	}
 
 	nowStr := now().UTC().Format(time.RFC3339)
 
@@ -564,6 +587,132 @@ func SetPaused(d *db.DB, paused bool) error {
 			RecordID: pausedKey, Before: old, After: value,
 		}}, nil
 	})
+}
+
+// Batch is the quality of one mine batch (phase 3, task 5, design
+// §7): the counts over the batch's review items — proposed (every
+// state), approved, rejected, still open — and the flag: at least
+// pass2_min_decided decisions with a reject rate above
+// pass2_max_reject_rate. A flagged batch holds its open items for
+// the user (review.MayDecide refuses the reviewer agent on them) and
+// a new mine run (the refusal here) until the user reviews it and
+// clears the flag (SetCleared, memorai mine clear).
+type Batch struct {
+	ID, Proposed, Approved, Rejected, Open int
+	Flagged, Cleared                       bool
+}
+
+// RejectPct is the batch's rejected rate as whole percents (rounded
+// to the nearest): the display form of the number the flag compares,
+// so the stop message and the report show what the flag computed.
+func (b Batch) RejectPct() int {
+	decided := b.Approved + b.Rejected
+	if decided == 0 {
+		return 0
+	}
+	return (b.Rejected*100 + decided/2) / decided
+}
+
+// ConfirmedPct is the batch's approved rate as whole percents
+// (rounded to the nearest): the "confirmed" number of mine report.
+func (b Batch) ConfirmedPct() int {
+	decided := b.Approved + b.Rejected
+	if decided == 0 {
+		return 0
+	}
+	return (b.Approved*100 + decided/2) / decided
+}
+
+// BatchQuality measures the quality of every stored mine batch
+// (phase 3, task 5, design §7): one count row per batch id over the
+// batch's review items — batch 0 is not a batch, the rows of runs
+// that sent nothing stay out — the flag on the decided count and the
+// reject rate against the config's thresholds, and the cleared flag
+// on the settings key pass2_cleared_<id> (memorai mine clear).
+func BatchQuality(d *db.DB, cfg store.Config) ([]Batch, error) {
+	minDecided, maxReject := cfg.Pass2Quality()
+	rows, err := d.SQL().Query(
+		`SELECT batch, COUNT(*),
+		        SUM(CASE WHEN state='approved' THEN 1 ELSE 0 END),
+		        SUM(CASE WHEN state='rejected' THEN 1 ELSE 0 END),
+		        SUM(CASE WHEN state='open' THEN 1 ELSE 0 END)
+		 FROM review_items WHERE batch > 0 GROUP BY batch ORDER BY batch`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: read batch quality: %w", err)
+	}
+	defer rows.Close()
+	var out []Batch
+	for rows.Next() {
+		var b Batch
+		if err := rows.Scan(&b.ID, &b.Proposed, &b.Approved, &b.Rejected, &b.Open); err != nil {
+			return nil, fmt.Errorf("memorai: read batch quality: %w", err)
+		}
+		decided := b.Approved + b.Rejected
+		b.Flagged = decided >= minDecided && float64(b.Rejected)/float64(decided) > maxReject
+		if v, err := settingOf(d.SQL(), clearedKey(b.ID)); err != nil {
+			return nil, err
+		} else {
+			b.Cleared = v != ""
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("memorai: read batch quality: %w", err)
+	}
+	return out, nil
+}
+
+// clearedKey is the settings key memorai mine clear stores for one
+// batch: while it is set, the batch's flag holds nothing.
+func clearedKey(id int) string {
+	return fmt.Sprintf("pass2_cleared_%d", id)
+}
+
+// SetCleared stores the cleared flag of one batch (memorai mine
+// clear, CLI only — there is no MCP tool): the settings key
+// pass2_cleared_<id>, value 1, in one audited write. The id must be
+// a stored batch (a batch > 0 the review items carry); an unknown
+// id is an error, so a typo cannot clear a flag that does not exist.
+// Storing the value the key already holds is a no-op, like SetPaused.
+func SetCleared(d *db.DB, id int) error {
+	if id <= 0 {
+		return fmt.Errorf("memorai: batch %d is not a stored batch", id)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM review_items WHERE batch=?`, id).Scan(&n); err != nil {
+		return fmt.Errorf("memorai: read batch %d: %w", id, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("memorai: batch %d is not a stored batch", id)
+	}
+	key := clearedKey(id)
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var old string
+		if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&old); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("memorai: read setting %s: %w", key, err)
+			}
+		}
+		if old == "1" {
+			return nil, nil
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			key, "1"); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: auditActor, Op: "mine", Table: "settings",
+			RecordID: key, Before: old, After: "1",
+		}}, nil
+	})
+}
+
+// flagStop is the stop reason a flagged, not-cleared batch imposes on
+// a new run (design §7): the exact text the plan pins.
+func flagStop(b Batch) string {
+	return fmt.Sprintf("batch %d flagged (%d%% rejected); review it, then memorai mine clear %d",
+		b.ID, b.RejectPct(), b.ID)
 }
 
 // stopped reports the reason the run must stop before its next

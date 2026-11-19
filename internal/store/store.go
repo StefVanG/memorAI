@@ -88,6 +88,20 @@ type Config struct {
 	// matching is case-insensitive, so an uppercase phrase would never
 	// match.
 	Pass2AgentMarkers []string `json:"pass2_agent_markers"`
+	// Pass2MinDecided is the number of decided items (approved or
+	// rejected) a mine batch needs before its reject rate can flag
+	// it (phase 3, task 5, design §7): below this many decisions the
+	// rate is too coarse to act on. Zero keeps the built-in default
+	// (10); a negative value is a config error.
+	Pass2MinDecided int `json:"pass2_min_decided"`
+	// Pass2MaxRejectRate is the reject rate above which a decided
+	// mine batch is flagged: its open items wait for the user (the
+	// reviewer agent is refused) and a new mine run refuses to start
+	// until the user reviews the batch and clears the flag
+	// (memorai mine clear, phase 3, task 5, design §7). Zero keeps
+	// the built-in default (0.3); a value outside (0,1] is a config
+	// error.
+	Pass2MaxRejectRate float64 `json:"pass2_max_reject_rate"`
 	// InstructionFiles are the paths or globs of the instruction
 	// files the user writes (source class S2), under the user's
 	// home: ~ allowed, * matching within one path component
@@ -268,6 +282,8 @@ var configKeys = map[string]bool{
 	"mining_skip_prefixes":    true,
 	"mining_queue_max":        true,
 	"pass2_agent_markers":     true,
+	"pass2_min_decided":       true,
+	"pass2_max_reject_rate":   true,
 	"instruction_files":       true,
 	"memory_files":            true,
 	"probes":                  true,
@@ -637,6 +653,17 @@ func LoadConfig(home string) (Config, error) {
 			return cfg, fmt.Errorf("memorai: config.json: pass2_agent_markers phrase %q must be lowercase (the matching is case-insensitive)", m)
 		}
 	}
+	// pass2_min_decided (phase 3, task 5): a negative value is a
+	// config error; zero keeps the built-in default (applied by
+	// Pass2Quality).
+	if cfg.Pass2MinDecided < 0 {
+		return cfg, fmt.Errorf("memorai: config.json: pass2_min_decided must not be negative (0 keeps the default)")
+	}
+	// pass2_max_reject_rate (phase 3, task 5): zero keeps the
+	// built-in default; a non-zero value must be in (0,1].
+	if cfg.Pass2MaxRejectRate < 0 || cfg.Pass2MaxRejectRate > 1 {
+		return cfg, fmt.Errorf("memorai: config.json: pass2_max_reject_rate must be in (0,1] (0 keeps the default)")
+	}
 	// The model block (phase 3, task 1): validated and defaulted only
 	// when enabled — a disabled (or absent) block is never an error,
 	// so a config without the key loads exactly as before.
@@ -758,6 +785,24 @@ func normalizeModel(m ModelConfig) (ModelConfig, error) {
 		}
 	}
 	return m, nil
+}
+
+// Pass2Quality resolves the pass-2 batch-quality thresholds
+// (phase 3, task 5, design §7): minDecided, the number of decided
+// (approved or rejected) items a mine batch needs before its reject
+// rate can flag it (default 10), and maxRejectRate, the reject rate
+// above which a flagged batch holds its open items for the user and
+// a new mine run (default 0.3). A zero config value keeps the
+// default; the range checks run at config read.
+func (c Config) Pass2Quality() (minDecided int, maxRejectRate float64) {
+	minDecided, maxRejectRate = c.Pass2MinDecided, c.Pass2MaxRejectRate
+	if minDecided <= 0 {
+		minDecided = 10
+	}
+	if maxRejectRate <= 0 {
+		maxRejectRate = 0.3
+	}
+	return minDecided, maxRejectRate
 }
 
 // expandHome applies the config's ~ expansion (docs/design.md §8) to

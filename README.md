@@ -169,6 +169,8 @@ memorai coverage
 memorai mine [--max N] [--until HH:MM]
 memorai mine pause
 memorai mine resume
+memorai mine report
+memorai mine clear <id>
 memorai doctor
 memorai backup <file>
 memorai restore <file> [--force]
@@ -254,8 +256,10 @@ memorai restore --check
   and the way to reverse one), with the mined decisions reduced to a
   count line per decider (`mined: <a> approved, <r> rejected by
   <agent>`) and the section capped at 20 lines — `--all` lifts the
-  cap — and, under `Needs your eye:`, the open review items older
-  than `review_max_age_days`: a queue that has been waiting gets your
+  cap — and, under `Needs your eye:`, one line per flagged mine
+  batch (the hold from **Batch quality**, with the `mine clear`
+  command to lift it) and the open review items older than
+  `review_max_age_days`: a queue that has been waiting gets your
   attention instead of piling up silently.
 - `unattended [until <HH:MM> | off]` switches unattended mode on or
   off: while it is on, the client named in `reviewer_agent` may
@@ -401,8 +405,11 @@ memorai restore --check
   recorded); three failed sessions in a row stop the run. The
   output is one line per counter and the stop reason — never chat
   text; `memorai coverage`'s `pass 2:` block shows the standing
-  state. Schedule it when no executor uses the model: at night,
-  the way `backfill` runs by day.
+  state. A flagged batch stops a new run with the stop message
+  (**Batch quality**, below); `memorai mine report` reads the batch
+  lines and `memorai mine clear <id>` lifts a flagged batch's hold.
+  Schedule it when no executor uses the model: at night, the way
+  `backfill` runs by day.
 - Scheduling: `backfill` is a standing job, and it is idempotent and
   resumable, so a missed day or an overlapping run loses nothing —
   schedule it the way you keep the machine: cron
@@ -660,6 +667,9 @@ serialised as always. It is never pushed.
 | `mining_max_turn_chars` | The longest user turn the extractor reads; a longer turn is probably pasted and is skipped (`long_turn`, default 2000; 0 keeps the default). |
 | `mining_skip_prefixes` | User-turn prefixes that are program-driven prompts (a slash command, an automation): a turn starting with one is skipped (`skip_prefix`). Default: empty. |
 | `mining_queue_max` | The most mined items open at once before the backfill stops proposing and leaves the remaining sources pending (reason `queue full`), resumed by the next run (default 200; 0 keeps the default). |
+| `pass2_agent_markers` | The lowercase phrases an agent turn must carry to be sent to the model alongside the user turns (chat-summary mining, pass 2). A list that is absent or `null` keeps the built-in phrases (the defaults below); an explicit list replaces them (an empty one sends no agent turn). An empty or non-lowercase phrase is refused at config read. Default: `decided`, `decision`, `instead`, `because`, `the reason`, `failed`, `fails`, `doesn't work`, `does not work`, `didn't work`, `reverted`, `revert`, `wrong`, `mistake`, `root cause`, `fixed by`, `abbiamo deciso`, `perché`, `non funziona`, `sbagliato`. |
+| `pass2_min_decided` | The number of decided items (approved or rejected) a mine batch needs before its reject rate can flag it (design §7); below this many decisions the rate is too coarse to act on (default 10; 0 keeps the default; a negative value is a config error). See **Batch quality** below. |
+| `pass2_max_reject_rate` | The reject rate above which a decided mine batch is flagged: its open items wait for you (the reviewer agent is refused) and `mine` refuses to start until you review it and run `memorai mine clear <id>` (default 0.3; 0 keeps the default; a value outside (0,1] is a config error). See **Batch quality** below. |
 | `instruction_files` | The paths or globs of the instruction files you write (source class S2) that `backfill` reads as sources after the sessions: under your home, `~` allowed, `*` matching within one path component. A pattern matching no file is recorded `skipped` (reason `no match`), never silently absent. Default: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.qwen/QWEN.md`. |
 | `memory_files` | The paths or globs of the agents' native memory files (source class S3 — written by a model, not you), same syntax and rules as `instruction_files`. Default: `~/.claude/projects/*/memory/*.md`, `~/.codex/memories/MEMORY.md`, `~/.codex/memories/memory_summary.md`, `~/.codex/memories/raw_memories.md`, `~/.qwen/memories/*.md`, `~/.qwen/memories/*/*.md`. The codex rollout summaries are deliberately not a source: they are per-session summaries, read by the next phase. |
 | `probes` | The allowlist of machine commands `memorai verify` may run: a list of `{ "fact", "exec", "args", "pattern", "timeout_seconds" }`. `exec` must be an absolute path (checked at config read, its existence is not — a config from another machine must still load); `pattern` is a Go regexp that must compile and carry the named group `v`; `timeout_seconds` must be 1–30. Every error names the fact. Default: empty. |
@@ -730,6 +740,23 @@ the whole run, and a concurrent `mine` exits at once with
 `another mine run is active`. Every run's rows carry a batch number
 (1 + the highest stored, for a run that sent at least one request),
 so each batch's output can be traced in the pass-2 table.
+
+**Batch quality.** A batch's output is measured over its review
+items: `memorai mine report` prints one line per batch — proposed,
+approved, rejected, open and the confirmed rate, `FLAGGED` when the
+batch is flagged. A batch is **flagged** when it carries at least
+`pass2_min_decided` decisions (default 10) and more than
+`pass2_max_reject_rate` of them are rejected (default 0.3). A
+flagged batch holds its output until you have looked at it (design
+§7: a falling confirmation rate stops promotion from that batch
+until reviewed): the reviewer agent is refused on its open items
+(they wait for you), and `memorai mine` refuses to start with
+`stopped: batch <id> flagged (<r>% rejected); review it, then
+memorai mine clear <id>`, sending nothing. `memorai summary` lists
+each flagged batch at the top of `Needs your eye:`. Review the
+batch's candidates (`memorai pending --mined`, the quotes are
+memorAI's own), then lift the hold with `memorai mine clear <id>` —
+one audited write, an id that is not a stored batch is refused.
 
 ## Secrets
 
