@@ -7,8 +7,9 @@
 // or incomplete model block) makes no request. The model's output is
 // a candidate, never a fact: it is parsed back against the window's
 // own lines, every model string passes secrets.Clean before it is
-// stored or proposed, and the result is handed to the proposal step
-// (task 4). The pass-2 table stores locators, not transcripts:
+// stored or proposed, and the result is turned into review
+// candidates by ProposeTx inside the session's transaction
+// (propose2.go). The pass-2 table stores locators, not transcripts:
 // fingerprints, digests, counts and the batch — never raw turn text.
 package mining
 
@@ -25,7 +26,6 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
-	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/model"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
@@ -78,7 +78,9 @@ type MineOptions struct {
 // stored, for a run that sent at least one request (fixed at the
 // first request; rows written before it carry 0), 0 for a run that
 // sent none. Stopped names the early stop, when there is one:
-// interrupted, until reached, paused, max sessions reached, or
+// interrupted, until reached, paused, max sessions reached,
+// queue full (the mined queue at its cap: no more model time spent
+// on sessions whose proposals would fit no slot), or
 // model keeps failing: <the last reason>.
 type MineReport struct {
 	Batch            int
@@ -92,16 +94,6 @@ type MineReport struct {
 	DroppedCertain   int
 	DroppedUncertain int
 	Stopped          string
-}
-
-// proposeFn hands one session's parsed result to the proposal step:
-// its review items, the mined dedupe rows and their audit events,
-// inside the run's per-session transaction, returning how many were
-// proposed. Until task 4 lands it is a no-op that returns 0; task 4
-// replaces this one line with ProposeTx, and this task's tests swap
-// in their own counter.
-var proposeFn = func(tx *sql.Tx, cfg store.Config, s history.Session, scope string, res Result, batch int, now time.Time) (int, []db.Event, error) {
-	return 0, nil, nil
 }
 
 // pass2Row is one row of the pass-2 table (migration 7): the
@@ -142,7 +134,7 @@ type pass2Row struct {
 //     Complete per window, one merge Complete when there is more
 //     than one window, ParseResult / ParseMerge, then secrets.Clean
 //     on every model string (added to the dropped counts), and the
-//     result handed to the proposal step (task 4).
+//     result turned into review candidates by ProposeTx.
 //   - Commit per session: the pass2 row is written in the same
 //     db.Write as the session's proposals, so a stop mid-session
 //     leaves nothing behind and the session is re-done.
@@ -153,7 +145,11 @@ type pass2Row struct {
 //   - Stops: before each request, the job checks the context,
 //     opt.Until and the settings key mine_paused (read from the
 //     database each time); it stops after MaxSessions sessions
-//     (default 20).
+//     (default 20). It also stops before a session's first request
+//     when the mined queue is at its cap, and a session whose
+//     ProposeTx does not fit in the remaining slots rolls its whole
+//     write back (no pass2 row: the session stays eligible) and
+//     stops the run: queue full.
 //   - One run at a time across processes: a non-blocking exclusive
 //     flock on $MEMORAI_HOME/mine.lock for the whole run; a second
 //     run exits at once with ErrMineBusy and sends nothing.
@@ -208,6 +204,14 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			batch = maxBatch + 1
 			batchFixed = true
 		}
+	}
+	// The mined queue's cap, resolved like the backfill resolves it:
+	// the pre-request stop (a session whose first request would
+	// spend model time on proposals that fit no slot is skipped)
+	// and ProposeTx's in-transaction check share the same number.
+	queueMax := cfg.MiningQueueMax
+	if queueMax <= 0 {
+		queueMax = defaultQueueMax
 	}
 	// The request and batch counters are set on every exit path,
 	// early stops included: the report describes the run as it was
@@ -309,6 +313,18 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			rep.DroppedUncertain += row.DroppedUncertain
 			failedInARow = 0
 			continue
+		}
+
+		// The mined queue is already at its cap: spending model
+		// time on this session's proposals would only end in a
+		// rolled-back ErrQueueFull. Stop before the session's first
+		// request: no request sent, no pass2 row written, the
+		// session stays eligible and the run stops.
+		if open, err := openMined(d); err != nil {
+			return rep, err
+		} else if open >= queueMax {
+			rep.Stopped = "queue full"
+			break
 		}
 
 		// The windows, one request each, then the merge when there
@@ -461,7 +477,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 		row.Batch = batch
 		var proposed int
 		err = d.Write(ctx, func(tx *sql.Tx) ([]db.Event, error) {
-			p, evs, err := proposeFn(tx, cfg, s, scope, res, batch, now())
+			p, evs, err := ProposeTx(tx, cfg, s, scope, res, batch, now())
 			if err != nil {
 				return nil, err
 			}
@@ -473,8 +489,18 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			return append(evs, evs2...), nil
 		})
 		if err != nil {
+			if errors.Is(err, ErrQueueFull) {
+				// The session's proposals did not all fit in the
+				// mined queue's remaining slots: the whole write
+				// rolled back — no pass2 row, nothing half-
+				// proposed, the session stays eligible — and the
+				// run stops without an error.
+				rep.Stopped = "queue full"
+				return rep, nil
+			}
 			return rep, err
 		}
+		proposed = row.Candidates
 		stored[row.Source] = row
 		rep.Summarized++
 		rep.Sessions++
@@ -660,6 +686,17 @@ func maxPass2Batch(d *db.DB) (int, error) {
 	return n, nil
 }
 
+// openMined is the mined queue's current occupancy (its state-open
+// rows): the pre-request stop reads it, so the run does not spend
+// model time on a session whose proposals would fit no slot.
+func openMined(d *db.DB) (int, error) {
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM mined WHERE state='open'`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("memorai: read the mined queue: %w", err)
+	}
+	return n, nil
+}
+
 // writePass2 writes r in its own db.Write, with one audit event
 // carrying the row before and after.
 func writePass2(ctx context.Context, d *db.DB, r pass2Row) error {
@@ -669,9 +706,9 @@ func writePass2(ctx context.Context, d *db.DB, r pass2Row) error {
 }
 
 // upsertPass2Tx writes r inside an existing transaction — the
-// per-session commit, where the session's proposals (task 4) land in
-// the same db.Write — and returns the audit event with the row before
-// and after.
+// per-session commit, where the session's proposals (ProposeTx)
+// land in the same db.Write — and returns the audit event with the
+// row before and after.
 func upsertPass2Tx(tx *sql.Tx, r pass2Row) ([]db.Event, error) {
 	old, err := pass2In(tx, r.Source)
 	if err != nil {

@@ -149,92 +149,25 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 // events and mined row land in the one transaction this write is.
 // rec must already be cleaned, keyed and scoped; hash is the mined
 // row's identity (the retraction proposals of task 4 use their own
-// hash through the same path).
+// hash through the same path). The checks and the write run in the
+// one transaction: minedCheckIn classifies against the state the
+// write will see, and the queue cap counts that same state's open
+// mined rows.
 func minedProposalTx(d *db.DB, rec records.Record, hash string, queueMax int, now time.Time) (candOutcome, error) {
-	nowStr := now.UTC().Format(time.RFC3339)
 	outcome := candNoop
 	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
-		// 1. The hash is already stored, in any state: never
-		// re-proposed. A legal no-op write: no row change, no event.
-		var known int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM mined WHERE hash=?`, hash).Scan(&known); err != nil {
-			return nil, fmt.Errorf("mining: read the mined row for %s: %w", hash, err)
+		oc, err := minedCheckIn(tx, &rec, hash, false)
+		if err != nil {
+			return nil, err
 		}
-		if known > 0 {
+		switch oc {
+		case candNoop:
+			// A legal no-op write: no row change, no event.
 			return nil, nil
+		case candDuplicate:
+			return minedDuplicate(tx, hash, rec.Kind, rec.Scope, now.UTC().Format(time.RFC3339))
 		}
-		// 2. A duplicate of a current record in the scope is stored,
-		// not proposed: mining never re-asks what memory holds.
-		norm := normalizeText(rec.Text)
-		rows, err := tx.Query(
-			`SELECT text FROM records WHERE scope=? AND status NOT IN ('superseded','retracted')`, rec.Scope)
-		if err != nil {
-			return nil, err
-		}
-		dup := false
-		for rows.Next() {
-			var t string
-			if err := rows.Scan(&t); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if normalizeText(t) == norm {
-				dup = true
-				break
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-		if dup {
-			return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
-		}
-		// 3. The key is occupied — by an open proposal (a six-hex
-		// hash or slug collision with a different statement) or by
-		// a current record of the same kind and scope (its text
-		// necessarily differs: the same text was the duplicate case
-		// above) — and a proposal on it would overwrite what memory
-		// holds there. The candidate moves to the key carrying the
-		// full digest: the collision can only ever live in the
-		// six-hex suffix, and the digest is unique per candidate.
-		// If that key is occupied too, the candidate is stored as
-		// duplicate (Codex fix A.8).
-		occupied := func(key string) (bool, error) {
-			var n int
-			if err := tx.QueryRow(
-				`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
-				rec.Kind, key, rec.Scope).Scan(&n); err != nil {
-				return false, err
-			}
-			if n > 0 {
-				return true, nil
-			}
-			if err := tx.QueryRow(
-				`SELECT COUNT(*) FROM records WHERE kind=? AND key=? AND scope=?
-				 AND status NOT IN ('superseded','retracted')`,
-				rec.Kind, key, rec.Scope).Scan(&n); err != nil {
-				return false, err
-			}
-			return n > 0, nil
-		}
-		occ, err := occupied(rec.Key)
-		if err != nil {
-			return nil, err
-		}
-		if occ {
-			fallback := minedKeyFull(rec.Key, hash)
-			occ, err = occupied(fallback)
-			if err != nil {
-				return nil, err
-			}
-			if occ {
-				return minedDuplicate(tx, hash, rec.Kind, rec.Scope, nowStr)
-			}
-			rec.Key = fallback
-		}
-		// 4. The mined queue is at its cap: not proposed; the source
+		// The mined queue is at its cap: not proposed; the source
 		// stays pending and the run stops.
 		var open int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM mined WHERE state='open'`).Scan(&open); err != nil {
@@ -244,20 +177,126 @@ func minedProposalTx(d *db.DB, rec records.Record, hash string, queueMax int, no
 			outcome = candQueueFull
 			return nil, nil
 		}
-		// 5. The review item, its audit events and the mined row, in
-		// the one transaction this write is.
-		it, evs, err := review.ProposeRecordTx(tx, review.MinerProposer, rec, now)
+		_, evs, err := minedWriteIn(tx, rec, hash, review.MinerProposer, now)
 		if err != nil {
 			return nil, err
 		}
-		if err := insertMinedRowTx(tx, hash, rec.Kind, rec.Scope, it.ID, "open", nowStr); err != nil {
-			return nil, err
-		}
 		outcome = candProposed
-		evs = append(evs, minedEvent("mine", "open", hash, it.ID))
 		return evs, nil
 	})
 	return outcome, err
+}
+
+// minedCheckIn is the read-only half of the mined write path, run
+// inside the open write transaction — the same state the write will
+// see: a hash the table already holds, in any state, is a no-op
+// (re-runs stay idempotent, a rejection is remembered); a duplicate
+// of a current record in the scope is stored, not proposed (mining
+// never re-asks what memory holds); the occupied key — an open
+// proposal (a six-hex hash or slug collision with a different
+// statement) or a current record of the same kind and scope (its
+// text necessarily differs: the same text was the duplicate case
+// above) — moves the candidate to the key carrying the full digest,
+// the collision only ever living in the six-hex suffix and the
+// digest being unique per candidate, and a fallback key occupied
+// too is a duplicate (Codex fix A.8). skipKeyGuard is the summary's
+// exception (phase 3, task 4): a grown session's new summary
+// supersedes the current record of its key, so the guard would only
+// stand in the way. rec must be keyed and scoped; on candProposed
+// rec.Key carries the key the proposal lands on. It writes nothing.
+func minedCheckIn(tx *sql.Tx, rec *records.Record, hash string, skipKeyGuard bool) (candOutcome, error) {
+	var known int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM mined WHERE hash=?`, hash).Scan(&known); err != nil {
+		return candNoop, fmt.Errorf("mining: read the mined row for %s: %w", hash, err)
+	}
+	if known > 0 {
+		return candNoop, nil
+	}
+	dup, err := duplicateTextIn(tx, rec.Scope, rec.Text)
+	if err != nil {
+		return candNoop, err
+	}
+	if dup {
+		return candDuplicate, nil
+	}
+	if skipKeyGuard {
+		return candProposed, nil
+	}
+	occupied := func(key string) (bool, error) {
+		var n int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
+			rec.Kind, key, rec.Scope).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM records WHERE kind=? AND key=? AND scope=?
+			 AND status NOT IN ('superseded','retracted')`,
+			rec.Kind, key, rec.Scope).Scan(&n); err != nil {
+			return false, err
+		}
+		return n > 0, nil
+	}
+	occ, err := occupied(rec.Key)
+	if err != nil {
+		return candNoop, err
+	}
+	if occ {
+		fallback := minedKeyFull(rec.Key, hash)
+		occ, err = occupied(fallback)
+		if err != nil {
+			return candNoop, err
+		}
+		if occ {
+			return candDuplicate, nil
+		}
+		rec.Key = fallback
+	}
+	return candProposed, nil
+}
+
+// duplicateTextIn reports whether a current record of scope carries
+// a text equal to text normalized: the duplicate check shared by the
+// session sentences, the file units and the model's candidates.
+func duplicateTextIn(tx *sql.Tx, scope, text string) (bool, error) {
+	norm := normalizeText(text)
+	rows, err := tx.Query(
+		`SELECT text FROM records WHERE scope=? AND status NOT IN ('superseded','retracted')`, scope)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return false, err
+		}
+		if normalizeText(t) == norm {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// minedWriteIn is the write half of the mined path, inside the
+// caller's open transaction: the candidate's review item (the
+// proposer's), its audit events, and the mined row (open, the item's
+// id) with its event. The queue cap is not here: the caller checked
+// it — per candidate for the backfill, for the whole session for
+// the job's ProposeTx — against the state the transaction sees.
+func minedWriteIn(tx *sql.Tx, rec records.Record, hash, proposer string, now time.Time) (review.Item, []db.Event, error) {
+	it, evs, err := review.ProposeRecordTx(tx, proposer, rec, now)
+	if err != nil {
+		return review.Item{}, nil, err
+	}
+	if err := insertMinedRowTx(tx, hash, rec.Kind, rec.Scope, it.ID, "open", now.UTC().Format(time.RFC3339)); err != nil {
+		return review.Item{}, nil, err
+	}
+	evs = append(evs, minedEvent("mine", "open", hash, it.ID))
+	return it, evs, nil
 }
 
 // minedDuplicate stores the mined row as duplicate and returns its

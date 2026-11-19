@@ -212,6 +212,15 @@ CREATE TABLE pass2(
 	scanned_at TEXT NOT NULL
 );
 `,
+	// Migration 8: the batch column on review items (phase 3,
+	// task 4): the batch the mine run that proposed the item
+	// belongs to, set only for the model-mined items (proposer
+	// memorai-model); 0 for everything else. The batch quality
+	// (task 5) measures the model's batches, and a flagged batch
+	// waits for the user.
+	`
+ALTER TABLE review_items ADD COLUMN batch INTEGER NOT NULL DEFAULT 0;
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

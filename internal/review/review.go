@@ -281,21 +281,24 @@ func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (
 // end time (migration 3).
 const unattendedKey = "unattended_until"
 
-// The machine proposers (phase 2, task 3): items they propose are
-// the user's own words, not an agent's guess — the mining backfill
-// mines marked user sentences, the probe (task 6) will surface
-// verified findings. They are decided by the configured reviewer
-// agent immediately (MayDecide), without the age fallback or
-// unattended mode: the user's decision, 2026-11-16.
+// The machine proposers: the items they propose are candidates the
+// configured reviewer agent decides immediately (MayDecide), without
+// the age fallback or unattended mode. memorai-mining mines marked
+// user sentences (phase 2, task 3); memorai-model proposes the
+// session summaries and items the local model mined, with the
+// quotes memorAI took from the cited session lines — the reviewer
+// checks them (phase 3, task 4); memorai-probe surfaces verified
+// findings (phase 2, task 6).
 const (
 	MinerProposer = "memorai-mining"
+	ModelProposer = "memorai-model"
 	ProbeProposer = "memorai-probe"
 )
 
 // IsMachineProposer reports whether p is a machine proposer: the
-// mining backfill or the probe.
+// mining backfill, the model mining or the probe.
 func IsMachineProposer(p string) bool {
-	return p == MinerProposer || p == ProbeProposer
+	return p == MinerProposer || p == ModelProposer || p == ProbeProposer
 }
 
 // readingSetting returns the settings table's value for key, or ""
