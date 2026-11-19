@@ -82,10 +82,16 @@ func gitAddCommit(t *testing.T, dir, file, content, msg string) string {
 	return testGit(t, dir, "rev-parse", "HEAD")
 }
 
-// gitRevert reverts sha (a plain, no-edit revert commit).
+// gitRevert reverts sha with a reason line: a revert commit whose
+// body is git's pointer line plus "the change was wrong" (phase 2,
+// fixes D: a plain no-edit revert's body is the pointer line only,
+// and a revert without a reason is no lesson — see
+// TestRevertWithoutReasonSkipped).
 func gitRevert(t *testing.T, dir, sha string) {
 	t.Helper()
-	testGit(t, dir, "revert", "--no-edit", sha)
+	testGit(t, dir, "revert", "--no-commit", sha)
+	testGit(t, dir, "commit", "-m", "Revert the broken change",
+		"-m", "This reverts commit "+sha+".", "-m", "the change was wrong")
 }
 
 // gitHead is the repo's HEAD sha.
@@ -155,8 +161,8 @@ func TestRevertBecomesLesson(t *testing.T) {
 	if it.Record.Outcome != "reverted" {
 		t.Errorf("outcome = %q, want reverted", it.Record.Outcome)
 	}
-	if it.Record.Reason != "" {
-		t.Errorf("reason = %q, want empty (the body is only the pointer)", it.Record.Reason)
+	if it.Record.Reason != "the change was wrong" {
+		t.Errorf("reason = %q, want the fixture's reason line (the pointer line is not a reason)", it.Record.Reason)
 	}
 	if it.Record.Scope != "repo:"+id {
 		t.Errorf("scope = %q, want repo:<id>", it.Record.Scope)
@@ -192,6 +198,93 @@ func TestRevertBecomesLesson(t *testing.T) {
 	}
 	if rep2.Candidates != 0 || rep2.Proposed != 0 || rep2.Parsed != 0 {
 		t.Errorf("run 2 report = %+v, want nothing re-read, nothing proposed", rep2)
+	}
+}
+
+// TestRevertWithoutReasonSkipped (phase 2, fixes D): a plain git
+// revert — the no-edit default, whose body is the pointer line only
+// — carries no reason and is no lesson: it is skipped and counted
+// under revert_no_reason, and the run proposes nothing.
+func TestRevertWithoutReasonSkipped(t *testing.T) {
+	setTestIdentity(t)
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	repoDir := t.TempDir()
+	newRepo(t, repoDir)
+	shaB := gitAddCommit(t, repoDir, "feature.txt", "the feature\n", "add the feature")
+	testGit(t, repoDir, "revert", "--no-edit", shaB) // body: the pointer line only
+	id := trackRepo(t, d, repoDir)
+	now := testNow()
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, now)
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 0 || rep.Proposed != 0 {
+		t.Fatalf("report = %+v, want no candidate, no proposal (the revert has no reason)", rep)
+	}
+	if n := rep.TurnSkips["revert_no_reason"]; n != 1 {
+		t.Errorf("TurnSkips[revert_no_reason] = %d, want 1", n)
+	}
+	if n := len(openReviewItems(t, d)); n != 0 {
+		t.Fatalf("open items = %d, want 0", n)
+	}
+	// The coverage row is still parsed: the revert was read, and
+	// the tips stored, so a re-run reads nothing.
+	rows := coverageRows(t, d)
+	if r := rows["repo:"+id]; r.State != "parsed" || r.Units != 0 {
+		t.Errorf("coverage row = %+v, want parsed with 0 units (the revert was skipped)", r)
+	}
+	rep2, err := Backfill(d, cfg, userHome, extractOpts, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Candidates != 0 || rep2.Proposed != 0 || rep2.Parsed != 0 {
+		t.Errorf("run 2 report = %+v, want nothing re-read, nothing proposed", rep2)
+	}
+}
+
+// TestReappliedRevertSkipped (phase 2, fixes D): a revert that
+// another commit in the same walk reverts — the "This reverts commit
+// <revert sha>" of a revert-of-a-revert — was undone again: the
+// mistake stands corrected, and the first revert is skipped and
+// counted under revert_reapplied. The second revert keeps its
+// lesson, whose tried is the first revert's subject.
+func TestReappliedRevertSkipped(t *testing.T) {
+	setTestIdentity(t)
+	userHome, root, cfg, d := env(t)
+	clearRoot(t, root)
+	repoDir := t.TempDir()
+	newRepo(t, repoDir)
+	shaB := gitAddCommit(t, repoDir, "feature.txt", "the feature\n", "add the feature")
+	gitRevert(t, repoDir, shaB) // R: reverts B, with a reason
+	shaR := gitHead(t, repoDir)
+	gitRevert(t, repoDir, shaR) // R2: reverts R, with a reason
+	id := trackRepo(t, d, repoDir)
+	now := testNow()
+
+	rep, err := Backfill(d, cfg, userHome, extractOpts, now)
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Candidates != 1 || rep.Proposed != 1 {
+		t.Fatalf("report = %+v, want 1 candidate, 1 proposed (only the standing revert)", rep)
+	}
+	if n := rep.TurnSkips["revert_reapplied"]; n != 1 {
+		t.Errorf("TurnSkips[revert_reapplied] = %d, want 1 (the undone revert)", n)
+	}
+	items := openReviewItems(t, d)
+	if len(items) != 1 {
+		t.Fatalf("open items = %d, want 1", len(items))
+	}
+	it := items[0]
+	if it.Target != "lesson" || it.Record.Text != "Revert the broken change" {
+		t.Errorf("item = target %s tried %q, want the second revert's lesson (tried: the first revert's subject)", it.Target, it.Record.Text)
+	}
+	// The coverage row counts only the kept revert.
+	rows := coverageRows(t, d)
+	if r := rows["repo:"+id]; r.State != "parsed" || r.Units != 1 {
+		t.Errorf("coverage row = %+v, want parsed with 1 unit (the standing revert)", r)
 	}
 }
 

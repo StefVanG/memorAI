@@ -392,6 +392,11 @@ func scanReverts(dir string, fn func(revertSignal) error, not []string) error {
 		args = append(args, not...)
 	}
 	return readGitRecords(dir, func(rec string) error {
+		// git appends a newline after each record's %x1e
+		// separator: every record after the first arrives with a
+		// leading \n in the sha field, which would break the
+		// sha-to-sha comparisons and the evidence fingerprints.
+		rec = strings.TrimLeft(rec, " \t\r\n")
 		parts := strings.SplitN(rec, "\x00", 3)
 		if len(parts) != 3 {
 			return nil
@@ -677,6 +682,30 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 			}
 			continue
 		}
+		// A revert becomes a lesson only with a reason and when
+		// it is not reapplied (phase 2, fixes D): git's default
+		// revert body is the pointer line only — no lesson
+		// without a why — and a revert another commit in the same
+		// walk reverts was undone again: the mistake stands
+		// corrected, both skips counted like the other turn
+		// skips.
+		revertedBy := map[string]bool{}
+		for _, sig := range reverts {
+			revertedBy[sig.reverted] = true
+		}
+		kept := reverts[:0]
+		for _, sig := range reverts {
+			if revertReason(sig.body) == "" {
+				foldSkips(rep, Skips{"revert_no_reason": 1})
+				continue
+			}
+			if revertedBy[sig.sha] {
+				foldSkips(rep, Skips{"revert_reapplied": 1})
+				continue
+			}
+			kept = append(kept, sig)
+		}
+		reverts = kept
 		row := covRow{Source: src, Digest: digest, State: "parsed", Units: len(reverts)}
 		full := false
 		droppedC, droppedU := 0, 0
