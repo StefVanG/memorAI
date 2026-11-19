@@ -42,7 +42,7 @@ Reasoning/thinking blocks are skipped: they are not what was said.
     - `web_search_call` (`action.type`, `action.query`/`queries`/`url`, `status`): `tool_call` with tool `web_search`. `tool_search_call` (`call_id`, `arguments`): `tool_call` with tool `tool_search`. `tool_search_output` (`call_id`, `tools`): `tool_result`.
     - `reasoning`: skipped.
   - `compacted`: `payload.message` (string: the compaction summary → `summary` turn; an empty message writes no turn), `payload.replacement_history[]` (repeats earlier turns: ignored), optional `window_id`.
-  - Ignored as metadata: `session_meta` (after reading identity), `turn_context`, `event_msg` (progress events that repeat the response items: `item_completed`, `token_count`, `task_started`, `task_complete`, `thread_settings_applied`, …), `token_usage_record`, `world_state`, `inter_agent_communication_metadata`, `response_item`/`additional_tools` (tool definitions), `response_item`/`compaction` (`encrypted_content` only).
+  - Ignored as metadata: `session_meta` (after reading identity), `turn_context`, `event_msg` (progress events that repeat the response items: `item_completed`, `token_count`, `task_started`, `task_complete`, `thread_settings_applied`, …), `token_usage_record`, `world_state`, `inter_agent_communication_metadata`, `response_item`/`additional_tools` (tool definitions), `response_item`/`compaction` (`encrypted_content` only), `response_item`/`configuration_update` (a configuration change: `type`, `reasoning.effort` — metadata).
 
 ## Qwen Code
 

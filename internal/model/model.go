@@ -57,12 +57,13 @@ var (
 const maxResponseBytes = 1 << 20
 
 // thinkOpen and thinkClose are the angle-bracketed tags some models
-// wrap their internal reasoning in. They are built by concatenation:
-// the angle-bracketed literals get stripped from generated source
-// before they reach the disk, which would silently break the regex.
+// wrap their internal reasoning in, each closed with its >. They are
+// built by concatenation: the angle-bracketed literals get stripped
+// from generated source before they reach the disk, which would
+// silently break the regex.
 const (
-	thinkOpen  = "<" + "think"
-	thinkClose = "</" + "think"
+	thinkOpen  = "<" + "think" + ">"
+	thinkClose = "</" + "think" + ">"
 )
 
 // thinkRe matches one reasoning block (any content, including

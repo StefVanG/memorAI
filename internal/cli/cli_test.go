@@ -580,6 +580,98 @@ func TestRestoreReportRedactsSecrets(t *testing.T) {
 	}
 }
 
+// TestRestoreExitsOneOnDoctorProblem (Codex fix C.3): restore keeps
+// the store installed when the post-install doctor reports a
+// problem — the report is printed as today — but the command exits
+// 1, the same way memorai doctor does for the same findings. Scrubs
+// alone keep exit 0.
+func TestRestoreExitsOneOnDoctorProblem(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	base := t.TempDir()
+	const pass = "restore-exit-test-pass"
+	t.Setenv("MEMORAI_PASSPHRASE", pass)
+
+	run0 := func(home string, args ...string) string {
+		t.Helper()
+		t.Setenv("MEMORAI_HOME", home)
+		var out, errOut bytes.Buffer
+		if rc := cli.Run(args, &out, &errOut, now); rc != 0 {
+			t.Fatalf("memorai %v exited %d: %s%s", args, rc, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+
+	// A doctor problem the restore itself does not fix: a .git
+	// folder in the destination home (the restore tightens the mode
+	// to 0700 and keeps the home's config, but it never touches
+	// .git).
+	src := filepath.Join(base, "src")
+	dst := filepath.Join(base, "dst")
+	backupPath := filepath.Join(base, "backup.age")
+	run0(src, "init")
+	run0(src, "backup", backupPath)
+	run0(dst, "init")
+	if err := os.MkdirAll(filepath.Join(dst, ".git"), 0o700); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	t.Setenv("MEMORAI_HOME", dst)
+	rc := cli.Run([]string{"restore", backupPath, "--force"}, &out, &errOut, now)
+	if rc != 1 {
+		t.Fatalf("restore exited %d, want 1 (the doctor reported a problem): %s%s",
+			rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "doctor: the data home contains a .git folder") {
+		t.Fatalf("the report lacks the doctor problem:\n%s", s)
+	}
+	// The store stays installed: that is the design.
+	if _, err := os.Stat(filepath.Join(dst, "memorai.db")); err != nil {
+		t.Fatalf("the restored store is not installed: %v", err)
+	}
+
+	// Scrubs alone keep exit 0: a backup carrying an uncertain
+	// secret — the kind the staged scan's certain-pattern check does
+	// not refuse — is scrubbed with today's rules and the command
+	// succeeds.
+	src2 := filepath.Join(base, "src2")
+	dst2 := filepath.Join(base, "dst2")
+	backup2 := filepath.Join(base, "backup2.age")
+	run0(src2, "init")
+	d2 := openDB(t, src2)
+	token := "ABCDEFGH" + "abcdefghijkl" + "mnop" + "23456789"
+	// A hand edit past the write checks, the way the doctor's own
+	// tests plant their canaries: one audited write, no value in
+	// the event.
+	err := d2.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		_, err := tx.Exec(
+			`INSERT INTO records(kind, key, scope, text, source_class, status, valid_from, decided_by)
+			 VALUES ('note', 'old-note', 'global', ?, 'S1', 'stated-unverified', ?, 'user')`,
+			"the checksum was "+token, now.UTC().Format(time.RFC3339))
+		if err != nil {
+			return nil, err
+		}
+		return []db.Event{{Actor: "test", Op: "hand-edit", Table: "records", RecordID: "old-note"}}, nil
+	})
+	if err != nil {
+		t.Fatalf("plant record: %v", err)
+	}
+	run0(src2, "backup", backup2)
+	run0(dst2, "init")
+	out.Reset()
+	errOut.Reset()
+	rc = cli.Run([]string{"restore", backup2, "--force"}, &out, &errOut, now)
+	if rc != 0 {
+		t.Fatalf("restore with a scrub alone exited %d, want 0: %s%s",
+			rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "doctor: scrubbed 1 span(s) in records") {
+		t.Fatalf("the report lacks the scrub line:\n%s", out.String())
+	}
+}
+
 // TestSessionStartQuietWhenNothing: an initialized home with no
 // proposals and no drift prints nothing and exits 0.
 func TestSessionStartQuietWhenNothing(t *testing.T) {

@@ -286,8 +286,9 @@ func (p *codexParse) responseItem(n int, raw *json.RawMessage, ts string) error 
 			Line: n, Time: ts, Kind: ToolResult,
 		})
 		return nil
-	case "additional_tools", "compaction":
-		// Tool definitions and encrypted compaction state: metadata.
+	case "additional_tools", "compaction", "configuration_update":
+		// Tool definitions, encrypted compaction state and a
+		// configuration change (the reasoning effort): metadata.
 		p.session.Ignored["response_item/"+item.Type]++
 		return nil
 	case "reasoning":

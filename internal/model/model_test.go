@@ -105,7 +105,12 @@ func TestCompleteSendsOneRequestAndStripsThink(t *testing.T) {
 		gotMsgs = req.Messages
 		gotTemp = req.Temperature
 		gotStream = req.Stream
-		respond(t, w, thinkOpen+"x"+thinkClose+`{"a":1}`)
+		// The tag literals are built independently of the
+		// thinkOpen/thinkClose constants (with \x3c escapes, so no
+		// angle-bracketed tag literal reaches the source): a block
+		// built from the constants cannot see a constant that lost
+		// its closing ">" (Codex fix C.8).
+		respond(t, w, "\x3cthink\x3ex\x3c/think\x3e{\"a\":1}")
 	}))
 	defer srv.Close()
 

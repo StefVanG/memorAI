@@ -2009,8 +2009,11 @@ func runDoctor(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if len(rep.CanaryFailures) == 0 {
 		fmt.Fprintf(stdout, "canaries: %d of %d dropped\n", len(names), len(names))
 	} else {
+		// Each failure is a complete line ("canary <name>: not
+		// extracted" or "canary <name>: not dropped"), printed
+		// verbatim.
 		for _, f := range rep.CanaryFailures {
-			fmt.Fprintf(stdout, "canary %s: not dropped\n", f)
+			fmt.Fprintln(stdout, f)
 		}
 	}
 	for _, p := range rep.Problems {
@@ -2099,7 +2102,10 @@ func runBackup(rest []string, stdout, stderr io.Writer) int {
 // path), per missing repo, per unresolved piece of evidence, and the
 // config keys that differ when the home kept its own config. --check
 // exits 1 while a repo is missing or evidence is unresolved, like
-// check while drift exists.
+// check while drift exists. The file restore exits 1 when the
+// post-install doctor reports a problem (the store stays installed,
+// as memorai doctor does for the same findings); scrubs alone keep
+// exit 0.
 func runRestore(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("restore", stderr)
 	force := fs.Bool("force", false, "replace the existing store (it is kept in home/replaced-<utc timestamp>/)")
@@ -2140,6 +2146,13 @@ func runRestore(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	printReport(stdout, rep)
+	if len(rep.DoctorProblems) > 0 {
+		// The store stays installed (that is the design); the
+		// problems are the doctor's, and memorai doctor exits 1
+		// for the same findings: restore does the same. Scrubs
+		// alone keep exit 0 (Codex fix C.3).
+		return 1
+	}
 	return 0
 }
 

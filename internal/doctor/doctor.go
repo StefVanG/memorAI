@@ -59,6 +59,11 @@ const scrubMarker = "[removed by doctor]"
 const (
 	lastRunKey    = "doctor_last_run"
 	scrubCountKey = "doctor_scrub_count"
+	// cleanupPendingKey is "1" while a scrub is committed but the
+	// maintenance that sweeps the old bytes has not succeeded yet:
+	// the next run retries it, even with nothing left to scrub
+	// (Codex fix C.1).
+	cleanupPendingKey = "doctor_cleanup_pending"
 )
 
 // auditActor names the doctor as the actor of its own audited
@@ -71,8 +76,11 @@ type Report struct {
 	// table (part 1). A config.json hit is not a scrub: it is a
 	// Problem, the file is not edited.
 	Scrubbed map[string]int
-	// CanaryFailures names the canary classes the self-test could
-	// not drop (part 2).
+	// CanaryFailures are the canary self-test failure lines (part
+	// 2), printed verbatim: "canary <name>: not extracted" (the
+	// fixture no longer reaches a candidate, so the canary's
+	// absence proves nothing) or "canary <name>: not dropped" (the
+	// cleaner kept it).
 	CanaryFailures []string
 	// Problems are the config and data folder findings (parts 1 and
 	// 3), one line each.
@@ -100,16 +108,22 @@ func run(d *db.DB, home string, cfg store.Config, now time.Time, canaries bool) 
 	if err := scrubStore(d, &rep); err != nil {
 		return rep, err
 	}
-	if totalScrubbed(rep) > 0 {
-		// The scrubs committed: the old bytes must leave the DB,
-		// the WAL and the FTS (design §8).
-		if err := maintenance(filepath.Join(home, "memorai.db")); err != nil {
+	if totalScrubbed(rep) > 0 || cleanupPending(d) {
+		// The scrubs committed, or a previous run left a cleanup
+		// pending: the old bytes must leave the DB, the WAL and
+		// the FTS (design §8). A failure keeps the pending flag
+		// (stored with the scrub): the next run retries, even with
+		// nothing left to scrub (Codex fix C.1).
+		if err := Maintenance(filepath.Join(home, "memorai.db")); err != nil {
+			return rep, err
+		}
+		if err := clearCleanupPending(d); err != nil {
 			return rep, err
 		}
 	}
 	scanConfig(home, &rep)
 	if canaries {
-		rep.CanaryFailures = canarySelfTest()
+		rep.CanaryFailures = canarySelfTest(mining.ExtractConfigFrom(cfg))
 	}
 	if err := dataFolder(d, home, cfg, &rep); err != nil {
 		return rep, err
@@ -281,7 +295,7 @@ func scrubTable(d *db.DB, table string, cells []cell) (int, error) {
 		spans += c.spans
 	}
 	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
-		evs := make([]db.Event, 0, len(cells))
+		evs := make([]db.Event, 0, len(cells)+1)
 		for _, c := range cells {
 			if _, err := tx.Exec(
 				`UPDATE `+quoteIdent(table)+` SET `+quoteIdent(c.col)+`=? WHERE rowid=?`,
@@ -293,12 +307,75 @@ func scrubTable(d *db.DB, table string, cells []cell) (int, error) {
 				RecordID: strconv.FormatInt(c.rowid, 10) + ":" + c.col,
 			})
 		}
+		// The pending-cleanup flag is stored in the same write as
+		// the scrub: when the maintenance fails after this commit,
+		// the flag survives, and the next run retries the sweep
+		// (Codex fix C.1).
+		var old string
+		if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, cleanupPendingKey).Scan(&old); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("memorai: doctor read setting %s: %w", cleanupPendingKey, err)
+			}
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			cleanupPendingKey, "1"); err != nil {
+			return nil, fmt.Errorf("memorai: doctor store setting %s: %w", cleanupPendingKey, err)
+		}
+		evs = append(evs, db.Event{
+			Actor: auditActor, Op: "doctor", Table: "settings",
+			RecordID: cleanupPendingKey, Before: old, After: "1",
+		})
 		return evs, nil
 	})
 	if err != nil {
 		return 0, err
 	}
 	return spans, nil
+}
+
+// Maintenance is the post-scrub storage sweep on dbPath (the
+// maintenance below). It is a variable so a test can fail it once
+// and prove the pending cleanup is retried on the next run
+// (Codex fix C.1).
+var Maintenance = maintenance
+
+// cleanupPending reports whether a previous run committed scrubs
+// whose maintenance has not succeeded yet. A flag that cannot be
+// read counts as pending: the maintenance is idempotent and the
+// successful run clears the flag again.
+func cleanupPending(d *db.DB) bool {
+	var v string
+	err := d.SQL().QueryRow(`SELECT value FROM settings WHERE key=?`, cleanupPendingKey).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return v == "1"
+}
+
+// clearCleanupPending clears the pending flag after the maintenance
+// succeeded: one audited settings write.
+func clearCleanupPending(d *db.DB) error {
+	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var old string
+		if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, cleanupPendingKey).Scan(&old); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("memorai: doctor read setting %s: %w", cleanupPendingKey, err)
+			}
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			cleanupPendingKey, "0"); err != nil {
+			return nil, fmt.Errorf("memorai: doctor store setting %s: %w", cleanupPendingKey, err)
+		}
+		return []db.Event{{
+			Actor: auditActor, Op: "doctor", Table: "settings",
+			RecordID: cleanupPendingKey, Before: old, After: "0",
+		}}, nil
+	})
 }
 
 // maintenance sweeps the old bytes out of the database after a scrub
@@ -472,30 +549,39 @@ func Canaries() []string {
 }
 
 // canarySelfTest runs the built-in canaries through the mining path
-// in memory (Extract, then Clean) and returns the classes whose
-// canary survived: the sentence must come out with the span gone,
-// whether the extractor never made a candidate carry it or Clean
-// dropped it (part 2, design §8). A build error is reported as the
-// class "setup".
-func canarySelfTest() []string {
+// in memory (Extract, then Clean) with the configured markers and
+// returns the failure lines (part 2, design §8). A fixture whose
+// canary never reaches a candidate is a failure (not extracted): a
+// marker change that stops every sentence from matching would
+// otherwise pass with every canary "dropped", and the canary's
+// absence would prove nothing. A canary Clean kept is a failure
+// (not dropped). A build error is reported as the class "setup".
+func canarySelfTest(ecfg mining.ExtractConfig) []string {
 	cs, err := canaries()
 	if err != nil {
-		return []string{"setup"}
+		return []string{"canary setup: not built"}
 	}
 	var failures []string
-	for _, c := range cs {
+	for _, k := range cs {
 		s := history.Session{
 			Adapter: "doctor-selftest",
 			Origin:  history.Interactive,
-			Turns:   []history.Turn{{Kind: history.User, Line: 1, Text: c.sentence}},
+			Turns:   []history.Turn{{Kind: history.User, Line: 1, Text: k.sentence}},
 		}
-		cands, _ := mining.Extract(s, mining.ExtractConfigFrom(store.Config{}))
+		cands, _ := mining.Extract(s, ecfg)
+		extracted := false
 		for _, cand := range cands {
-			cleaned, _ := secrets.Clean(cand.Text)
-			if strings.Contains(cleaned, c.secret) {
-				failures = append(failures, c.name)
-				break
+			if !strings.Contains(cand.Text, k.secret) {
+				continue
 			}
+			extracted = true
+			cleaned, _ := secrets.Clean(cand.Text)
+			if strings.Contains(cleaned, k.secret) {
+				failures = append(failures, "canary "+k.name+": not dropped")
+			}
+		}
+		if !extracted {
+			failures = append(failures, "canary "+k.name+": not extracted")
 		}
 	}
 	return failures

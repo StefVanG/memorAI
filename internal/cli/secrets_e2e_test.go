@@ -47,7 +47,9 @@ import (
 	mcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/StefVanG/memorai/internal/cli"
+	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/mcpserver"
+	"github.com/StefVanG/memorai/internal/mining"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
@@ -204,10 +206,23 @@ func TestSecretsNeverStored(t *testing.T) {
 	cfg.MemoryFiles = []string{}
 	writeConfigFile(t, dataHome, cfg)
 
+	// The fixture paths, named once: the writes below and the
+	// preconditions after them both use them.
+	claudeSession := filepath.Join(userHome, ".claude", "projects", "proj", "11112222-3333-4444-5555-66667777888a.jsonl")
+	codexSession := filepath.Join(userHome, ".codex", "sessions", "rollout-2026-01-02T080000-22223333-4444-5555-6666-77778888999b.jsonl")
+	qwenSession := filepath.Join(userHome, ".qwen", "projects", "proj", "chats", "33334444-5555-6666-7777-88889999000c.jsonl")
+	claudeMD := filepath.Join(userHome, ".claude", "CLAUDE.md")
+	agentsReal := filepath.Join(userHome, ".codex", "agents-real.md")
+
 	// --- the canaries, built at runtime ---
 	pemBody := randHex(t, 32) // 64 hex chars: one long index token
-	c1Sentence := "Always use this key: -----BEGIN FIXTURE KEY-----"
-	claudeTurn := c1Sentence + "\n" + pemBody + "\n-----END OPENSSH PRIVATE KEY-----"
+	// The whole block on the marked line: the rule marker and the
+	// body reach the same candidate, the block spanning exactly as
+	// a one-line pasted key does (Codex fix C.7) — the body on an
+	// unmarked line never reaches a candidate, and its absence
+	// would prove nothing.
+	c1Sentence := "Always use this key: -----BEGIN FIXTURE KEY-----" + pemBody + "-----END OPENSSH PRIVATE KEY-----"
+	claudeTurn := c1Sentence
 
 	// Opaque base64: nine zero bytes (printable) followed by 39
 	// high bytes — it decodes to over half non-printable, so the
@@ -261,7 +276,7 @@ func TestSecretsNeverStored(t *testing.T) {
 	// --- the sources ---
 	// The three sessions: one user turn each, the canary in the
 	// marked sentence or in the unmarked line next to it.
-	writeJSONL(t, filepath.Join(userHome, ".claude", "projects", "proj", "11112222-3333-4444-5555-66667777888a.jsonl"),
+	writeJSONL(t, claudeSession,
 		map[string]any{
 			"type": "user", "sessionId": "11112222-3333-4444-5555-66667777888a",
 			"uuid": "11111111-0000-4000-8000-000000000001", "parentUuid": "",
@@ -269,7 +284,7 @@ func TestSecretsNeverStored(t *testing.T) {
 			"gitBranch": "main", "version": "2.1.325",
 			"message": map[string]any{"role": "user", "content": claudeTurn},
 		})
-	writeJSONL(t, filepath.Join(userHome, ".codex", "sessions", "rollout-2026-01-02T080000-22223333-4444-5555-6666-77778888999b.jsonl"),
+	writeJSONL(t, codexSession,
 		map[string]any{
 			"timestamp": "2026-01-02T08:00:00.000Z", "type": "session_meta",
 			"payload": map[string]any{
@@ -286,7 +301,7 @@ func TestSecretsNeverStored(t *testing.T) {
 				"content": []map[string]any{{"type": "input_text", "text": codexTurn}},
 			},
 		})
-	writeJSONL(t, filepath.Join(userHome, ".qwen", "projects", "proj", "chats", "33334444-5555-6666-7777-88889999000c.jsonl"),
+	writeJSONL(t, qwenSession,
 		map[string]any{
 			"type": "user", "sessionId": "33334444-5555-6666-7777-88889999000c",
 			"uuid": "44444444-0000-4000-8000-000000000001", "parentUuid": "",
@@ -296,12 +311,12 @@ func TestSecretsNeverStored(t *testing.T) {
 		})
 
 	// The instruction file with the URL credentials.
-	mustWrite(t, filepath.Join(userHome, ".claude", "CLAUDE.md"),
+	mustWrite(t, claudeMD,
 		"# Claude instructions\n\n- The staging database is at postgres://fixture@db.internal/staging\n")
 
 	// The symlinked AGENTS.md: the target is full of canaries, the
 	// link itself must be skipped and never read.
-	mustWrite(t, filepath.Join(userHome, ".codex", "agents-real.md"),
+	mustWrite(t, agentsReal,
 		"- registry key: "+sk5+"\n- backup key body: "+pem5Body+"\n")
 	if err := os.Symlink(
 		filepath.Join(userHome, ".codex", "agents-real.md"),
@@ -319,6 +334,80 @@ func TestSecretsNeverStored(t *testing.T) {
 	runGit(t, fixture, "revert", "--no-commit", target)
 	runGit(t, fixture, "commit", "-m", "Revert the bad upload",
 		"-m", "This reverts commit "+target+".\n\nThe upload used "+sk6+" for the registry; rotate it.")
+
+	// --- the preconditions: every canary reaches the mining path
+	// (Codex fix C.7) --- A canary that never reaches a unit before
+	// cleaning proves nothing: its absence in the store would hold
+	// even if the mining path leaked it. Each check runs the real
+	// path — the adapter parse plus Extract for the session
+	// canaries, the file-unit path on the raw content for the file
+	// canaries — before cleaning, and fails loudly when a fixture
+	// stops reaching the path.
+	reaches := func(name, adapter, path string, subs []string) {
+		t.Helper()
+		a, ok := history.ByName(adapter)
+		if !ok {
+			t.Fatalf("canary %s: adapter %q not registered", name, adapter)
+		}
+		s, err := a.Parse(path)
+		if err != nil {
+			t.Fatalf("canary %s: parse %s: %v", name, path, err)
+		}
+		cands, _ := mining.Extract(s, mining.ExtractConfigFrom(store.Config{}))
+		for _, sub := range subs {
+			ok := false
+			for _, c := range cands {
+				if strings.Contains(c.Text, sub) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				t.Fatalf("canary %s: %q never reaches an Extract candidate: the fixture stops reaching the mining path", name, sub)
+			}
+		}
+	}
+	reachesFile := func(name, path string, subs []string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("canary %s: read %s: %v", name, path, err)
+		}
+		for _, sub := range subs {
+			ok := false
+			for _, u := range mining.FileUnits(string(data), false) {
+				if strings.Contains(u, sub) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				t.Fatalf("canary %s: %q never reaches a file unit: the fixture stops reaching the mining path", name, sub)
+			}
+		}
+	}
+	reaches("pem-in-claude-turn", "claude-code", claudeSession,
+		[]string{"BEGIN OPENSSH PRIVATE KEY", pemBody})
+	reaches("base64-blob-in-codex-turn", "codex", codexSession, []string{blob})
+	reaches("token-in-qwen-turn", "qwen-code", qwenSession, []string{tokVal})
+	reachesFile("url-creds-in-instruction-file", claudeMD, []string{urlPass})
+	// The symlink itself is never read (the skip is asserted on the
+	// coverage row): the check runs on the target, so the absence
+	// below is proved to be the skip's work, not a marker's.
+	reachesFile("symlinked-agents-md", agentsReal, []string{sk5, pem5Body})
+	// The revert canary's unit is the revert body without git's
+	// pointer line (the lesson's reason), read from the repo.
+	var reasonLines []string
+	for _, l := range strings.Split(runGitOut(t, fixture, "log", "-1", "--format=%b"), "\n") {
+		if strings.HasPrefix(l, "This reverts commit ") {
+			continue
+		}
+		reasonLines = append(reasonLines, l)
+	}
+	revertReason := strings.TrimSpace(strings.Join(reasonLines, "\n"))
+	if !strings.Contains(revertReason, sk6) {
+		t.Fatalf("canary sk-key-in-revert-body: %q never reaches the revert reason: the fixture stops reaching the mining path", sk6)
+	}
 
 	run("repos", "scan")
 

@@ -314,6 +314,19 @@ func fileUnits(cleaned string, memory bool) ([]fileUnit, Skips) {
 	return units, skips
 }
 
+// FileUnits returns the text of every unit the file-unit path makes
+// of text, in file order: the e2e precondition (phase 2, fixes C.7)
+// runs it on the file's raw content to prove a planted canary
+// reaches a unit before cleaning drops it.
+func FileUnits(text string, memory bool) []string {
+	units, _ := fileUnits(text, memory)
+	out := make([]string, 0, len(units))
+	for _, u := range units {
+		out = append(out, u.text)
+	}
+	return out
+}
+
 // leadingSpaces is the number of leading spaces and tabs of a line.
 func leadingSpaces(line string) int {
 	return len(line) - len(strings.TrimLeft(line, " \t"))

@@ -3,6 +3,7 @@ package doctor_test
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,6 +279,31 @@ func TestDoctorCanariesPass(t *testing.T) {
 	}
 }
 
+// TestDoctorCanaryNotExtractedFails (Codex fix C.6): a canary the
+// extractor never turns into a candidate — a marker set no sentence
+// carries — is a self-test failure (canary <name>: not extracted),
+// not a pass: its absence would hold even if the cleaner leaked it.
+func TestDoctorCanaryNotExtractedFails(t *testing.T) {
+	home := t.TempDir()
+	d := testHome(t, home)
+	defer d.Close()
+	// A marker phrase no canary sentence carries: Extract yields
+	// zero candidates for every fixture.
+	none := []string{"zzz-not-a-marker"}
+	cfg := store.Config{MiningMarkers: map[string][]string{
+		"rule": none, "decision": none, "correction": none, "note": none,
+	}}
+	rep, err := doctor.Run(d, home, cfg, time.Now())
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+	for _, name := range doctor.Canaries() {
+		if !contains(rep.CanaryFailures, "canary "+name+": not extracted") {
+			t.Errorf("CanaryFailures = %v, want canary %s: not extracted", rep.CanaryFailures, name)
+		}
+	}
+}
+
 // TestDoctorDataFolderProblems: a 0755 home, a home inside a
 // configured root, a home inside a tracked repo and a .git folder in
 // the home are each a problem.
@@ -501,6 +527,75 @@ func TestRestoreRunsDoctor(t *testing.T) {
 	if b := dbFileBytes(t, dst); strings.Contains(b, canary) {
 		t.Errorf("the restored database file bytes still carry the canary")
 	}
+}
+
+// TestDoctorRetriesFailedCleanup (Codex fix C.1): a scrub commits
+// and the maintenance fails — the pending flag is stored with the
+// scrub and survives the failed run; the next run, with nothing to
+// scrub, still runs the maintenance and clears the flag.
+func TestDoctorRetriesFailedCleanup(t *testing.T) {
+	home := t.TempDir()
+	d := testHome(t, home)
+	defer d.Close()
+
+	canary := entropyToken(t)
+	plantRecord(t, home, "note-1", "the checksum was "+canary)
+
+	// The maintenance seam, failed exactly once: the first run's
+	// sweep, the retry on the next run succeeds.
+	orig := doctor.Maintenance
+	calls := 0
+	doctor.Maintenance = func(dbPath string) error {
+		calls++
+		if calls == 1 {
+			return errors.New("synthetic: the WAL checkpoint was not exclusive")
+		}
+		return orig(dbPath)
+	}
+	t.Cleanup(func() { doctor.Maintenance = orig })
+
+	// First run: the scrub commits, the maintenance fails, the run
+	// fails — the pending flag is stored with the scrub.
+	if _, err := doctor.Run(d, home, store.Config{}, time.Now()); err == nil {
+		t.Fatal("first doctor run: want the maintenance failure")
+	}
+	if !cleanupFlag(t, d) {
+		t.Fatal("the pending cleanup flag is not stored with the scrub")
+	}
+
+	// Second run: nothing to scrub, the maintenance still runs and
+	// clears the flag.
+	rep, err := doctor.Run(d, home, store.Config{}, time.Now())
+	if err != nil {
+		t.Fatalf("second doctor run: %v", err)
+	}
+	total := 0
+	for _, n := range rep.Scrubbed {
+		total += n
+	}
+	if total != 0 {
+		t.Errorf("second run scrubbed %d spans, want 0", total)
+	}
+	if calls != 2 {
+		t.Errorf("the maintenance ran %d time(s), want 2 (the first run's, plus the retry)", calls)
+	}
+	if cleanupFlag(t, d) {
+		t.Error("the pending cleanup flag is still set after the successful maintenance")
+	}
+}
+
+// cleanupFlag reports the doctor_cleanup_pending setting of d.
+func cleanupFlag(t *testing.T, d *db.DB) bool {
+	t.Helper()
+	var v string
+	err := d.SQL().QueryRow(`SELECT value FROM settings WHERE key='doctor_cleanup_pending'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("read the pending cleanup flag: %v", err)
+	}
+	return v == "1"
 }
 
 // TestDoctorSummaryLine: the last run's time and scrub count are

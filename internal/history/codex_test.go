@@ -109,6 +109,9 @@ func TestCodexNewEntryTypes(t *testing.T) {
 		"inter_agent_communication_metadata": 1,
 		"response_item/additional_tools":     1,
 		"response_item/compaction":           1,
+		// A configuration change (reasoning effort): metadata,
+		// counted like the other response_item metadata.
+		"response_item/configuration_update": 1,
 		// The first session_meta is the identity carrier, not ignored.
 		"session_meta": 0,
 	} {
