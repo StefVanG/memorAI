@@ -154,6 +154,7 @@ memorai pending [--mined]
 memorai show <id>
 memorai approve <id>
 memorai reject <id>
+memorai retract <kind> <key> --reason <text> [--repo <path>]
 memorai query <text> [--repo <path>]
 memorai brief [--repo <path>]
 memorai summary [--days N] [--all]
@@ -530,8 +531,11 @@ a hand-edited store cannot leak through them.
 ## The approval model
 
 You decide every item, at any time, at the CLI: `memorai
-approve|reject <id>`. The reviewer agent is your backup for when you
-are away — not a colleague with standing approval.
+approve|reject <id>`. Approve something wrong? `memorai retract
+<kind> <key> --reason <text>` takes the record back — retracted with
+the reason, gone from the brief and the query, still in `memorai
+record history` with why. The reviewer agent is your backup for when
+you are away — not a colleague with standing approval.
 
 An MCP client may decide an item only when both hold: its name —
 the initialize `clientInfo.name`, recorded, not authenticated — is

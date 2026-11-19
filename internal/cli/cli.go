@@ -87,6 +87,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runApprove(rest, stdout, stderr, now)
 	case "reject":
 		return runReject(rest, stdout, stderr, now)
+	case "retract":
+		return runRetract(rest, stdout, stderr, now)
 	case "summary":
 		return runSummary(rest, stdout, stderr, now)
 	case "unattended":
@@ -225,6 +227,7 @@ Usage:
   memorai show <id>
   memorai approve <id>
   memorai reject <id>
+  memorai retract <kind> <key> --reason <text> [--repo <path>]
   memorai summary [--days N] [--all]
   memorai unattended [until <HH:MM> | off]
   memorai session-start
@@ -687,9 +690,10 @@ func runRecord(rest []string, stdout, stderr io.Writer) int {
 }
 
 // runRecordHistory prints every row of the record (kind, key, scope),
-// newest first, one line per row: "<valid_from> <status> <text>".
-// Supersede, never delete: the current row comes first, then the
-// rows it superseded.
+// newest first, one line per row: "<valid_from> <status> <text>". A
+// retracted row appends " — <why_changed>": the reason the retraction
+// took it back (phase 2, fixes D). Supersede, never delete: the
+// current row comes first, then the rows it superseded.
 func runRecordHistory(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("record history", stderr)
 	var repo string
@@ -712,7 +716,11 @@ func runRecordHistory(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	for _, r := range rows {
-		fmt.Fprintf(stdout, "%s %s %s\n", r.ValidFrom, r.Status, secrets.Redact(r.Text))
+		line := fmt.Sprintf("%s %s %s", r.ValidFrom, r.Status, secrets.Redact(r.Text))
+		if r.Status == "retracted" && r.WhyChanged != "" {
+			line += " — " + secrets.Redact(r.WhyChanged)
+		}
+		fmt.Fprintln(stdout, line)
 	}
 	return 0
 }
@@ -1190,6 +1198,47 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
+	return 0
+}
+
+// runRetract takes back a stored record: it is the user's own undo
+// for an approved record (phase 2, fixes D). The record is marked
+// retracted with the reason in one Write — supersede-style, with
+// valid_to and why_changed — so it leaves the current view, not the
+// store: brief, query and the MCP instructions no longer show it,
+// and record history shows it retracted with the reason. --repo
+// resolves the scope like the record commands; the reason is
+// required and cleaned through secrets.Clean before it is stored.
+func runRetract(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("retract", stderr)
+	var reason, repo string
+	fs.StringVar(&reason, "reason", "", "why the record is taken back (required)")
+	fs.StringVar(&repo, "repo", "", "the repo path the record is in (default: global)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 2 || reason == "" {
+		return usageErr(stderr, "usage: memorai retract <kind> <key> --reason <text> [--repo <path>]")
+	}
+	reason, _ = secrets.Clean(reason)
+	if reason == "" {
+		return usageErr(stderr, "usage: memorai retract <kind> <key> --reason <text> [--repo <path>]")
+	}
+	scope, err := recordScope(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	if _, err := records.Retract(d, "user", pos[0], pos[1], scope, reason, now); err != nil {
+		return fail(err, stderr)
+	}
+	if scope == "global" {
+		fmt.Fprintf(stdout, "retracted: %s %s\n", pos[0], pos[1])
+	} else {
+		fmt.Fprintf(stdout, "retracted: %s %s %s\n", pos[0], pos[1], scope)
+	}
 	return 0
 }
 

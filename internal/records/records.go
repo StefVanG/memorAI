@@ -402,10 +402,12 @@ func Add(d *db.DB, actor string, r Record, now time.Time) (old Record, changed b
 // write behind the review approval of a retraction proposal (phase 2,
 // task 4): a record whose every evidence is a home_file of a changed
 // or removed file goes back to review, and an approved retraction
-// takes it out of the current view. The caller commits the
-// transaction; the events it returns commit the change and its audit
-// row together (design §3).
-func RetractTx(tx *sql.Tx, actor string, kind, key, scope string, now time.Time) (old Record, events []db.Event, err error) {
+// takes it out of the current view. The reason is stored in the
+// row's why_changed in the same UPDATE, so the retraction answers
+// "why was it taken back" in History without inventing it (phase 2,
+// fixes D). The caller commits the transaction; the events it returns
+// commit the change and its audit row together (design §3).
+func RetractTx(tx *sql.Tx, actor, kind, key, scope, reason string, now time.Time) (old Record, events []db.Event, err error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	if scope == "" {
 		scope = "global"
@@ -415,22 +417,42 @@ func RetractTx(tx *sql.Tx, actor string, kind, key, scope string, now time.Time)
 		return old, nil, err
 	}
 	if cur.Key == "" {
-		return old, nil, fmt.Errorf("memorai: no current %s %s in %s to retract", kind, key, scope)
+		return old, nil, fmt.Errorf("memorai: no current %s %s in %s", kind, key, scope)
 	}
 	before := rowJSON(cur)
-	if _, err := tx.Exec(`UPDATE records SET status='retracted', valid_to=? WHERE row=?`,
-		nowStr, cur.Row); err != nil {
+	if _, err := tx.Exec(`UPDATE records SET status='retracted', valid_to=?, why_changed=? WHERE row=?`,
+		nowStr, reason, cur.Row); err != nil {
 		return old, nil, err
 	}
 	after := cur
 	after.Status = "retracted"
 	after.ValidTo = nowStr
+	after.WhyChanged = reason
 	events = append(events, db.Event{
 		Actor: actor, Op: "retract", Table: "records",
 		RecordID: strconv.FormatInt(cur.Row, 10),
 		Before:   before, After: rowJSON(after),
 	})
 	return cur, events, nil
+}
+
+// Retract marks the current row of (kind, key, scope) retracted with
+// reason in one Write: the row and its audit event commit together
+// (design §3), and the reason lands in the row's why_changed so the
+// retraction is answerable in History (phase 2, fixes D). There is no
+// current row when the coordinates name no record — the same error
+// Get reports.
+func Retract(d *db.DB, actor, kind, key, scope, reason string, now time.Time) (old Record, err error) {
+	if err := validateCoords(kind, key, scope); err != nil {
+		return old, err
+	}
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var ev []db.Event
+		var werr error
+		old, ev, werr = RetractTx(tx, actor, kind, key, scope, reason, now)
+		return ev, werr
+	})
+	return old, err
 }
 
 // Current returns the current records of kind (all kinds when kind is

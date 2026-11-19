@@ -692,8 +692,10 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 				// removed. The approval marks the current row
 				// retracted — supersede-style, with valid_to — so
 				// the record leaves the current view, not the
-				// store.
-				_, changeEvents, err = records.RetractTx(tx, decidedBy, it.Record.Kind, it.Record.Key, it.Record.Scope, now)
+				// store. The proposal's reason becomes the row's
+				// why_changed (phase 2, fixes D), so the retraction
+				// answers why in History.
+				_, changeEvents, err = records.RetractTx(tx, decidedBy, it.Record.Kind, it.Record.Key, it.Record.Scope, it.Record.WhyChanged, now)
 			} else {
 				// The approver is the second party that decided the
 				// change: record who made the decision, not only who

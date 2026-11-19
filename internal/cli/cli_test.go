@@ -1111,6 +1111,105 @@ func TestDecisionCLIStoresAndSupersedes(t *testing.T) {
 	}
 }
 
+// TestRetractCLI (phase 2, fixes D1): the user takes back an
+// approved record — memorai retract <kind> <key> --reason <text> —
+// the current row is retracted supersede-style, the reason in its
+// why_changed, in one write with its audit event: the record leaves
+// brief and query, record history still shows it, as retracted with
+// the reason, and a second retract is refused.
+func TestRetractCLI(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	if rc := cli.Run([]string{"rule", "style.tabs", "always use tabs in this project"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("rule exited %d: %s", rc, errOut.String())
+	}
+
+	// The rule is in brief and in query while it is current.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"brief"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("brief exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "always use tabs in this project") {
+		t.Fatalf("brief does not carry the current rule:\n%s", out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"query", "tabs"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("query exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "style.tabs") {
+		t.Fatalf("query did not find the current rule:\n%s", out.String())
+	}
+
+	// --reason is required and non-empty.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"retract", "rule", "style.tabs"}, &out, &errOut, now); rc != 2 {
+		t.Fatalf("retract without --reason exited %d, want 2 (usage): %s", rc, errOut.String())
+	}
+
+	// The retraction: the record leaves brief and query.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"retract", "rule", "style.tabs", "--reason", "wrong for this project"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("retract exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "retracted: rule style.tabs") {
+		t.Fatalf("retract output %q does not confirm the retraction", out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"brief"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("brief (after) exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), "always use tabs in this project") {
+		t.Fatalf("brief still carries the retracted rule:\n%s", out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"query", "tabs"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("query (after) exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), "style.tabs") {
+		t.Fatalf("query still finds the retracted rule:\n%s", out.String())
+	}
+
+	// record history still shows it, as retracted with the reason.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"record", "history", "rule", "style.tabs"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("record history exited %d: %s", rc, errOut.String())
+	}
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("record history printed %d lines, want 1:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "retracted always use tabs in this project") ||
+		!strings.Contains(lines[0], "wrong for this project") {
+		t.Fatalf("history line %q does not show the retraction with its reason", lines[0])
+	}
+
+	// The audit row is there, and a second retract is refused.
+	d := openDB(t, home)
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM audit WHERE tbl='records' AND op='retract'`).Scan(&n); err != nil {
+		t.Fatalf("audit count: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("audit retract rows = %d, want 1", n)
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"retract", "rule", "style.tabs", "--reason", "again"}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("second retract exited %d, want 1: %s", rc, out.String())
+	}
+	if !strings.Contains(errOut.String(), "no current rule style.tabs in global") {
+		t.Fatalf("second retract error %q does not name the missing current row", errOut.String())
+	}
+}
+
 // TestRuleWithRepoScope: --repo scopes a record to the repo's root
 // commit id, so the same key can hold a global rule and a repo rule;
 // the record is stored as the user's (S1) with the default CLI

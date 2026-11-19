@@ -489,6 +489,67 @@ func TestChangedFileRetractsBackedRule(t *testing.T) {
 	}
 }
 
+// TestRetractedMinedNotReproposed (phase 2, fixes D1): a mined
+// candidate the user approved and then retracted is never proposed
+// again — its hash is known, whatever the record's status: a re-run
+// over the unchanged source re-reads nothing, and a forced re-read
+// proposes only the new material.
+func TestRetractedMinedNotReproposed(t *testing.T) {
+	path := ".claude/CLAUDE.md"
+	userHome, cfg, d := fileEnv(t, []string{"~/.claude/CLAUDE.md"}, nil, map[string]string{
+		path: "- Always use tabs in this project.\n- Never cache the token.\n",
+	})
+	now := testNow()
+
+	rep1, err := Backfill(d, cfg, userHome, extractOpts, now)
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep1.Proposed != 2 {
+		t.Fatalf("run 1 report = %+v, want 2 proposed", rep1)
+	}
+	it := itemByText(t, d, "Always use tabs in this project.")
+	if err := review.Approve(d, "user", "checked the quote", it.ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := records.Retract(d, "user", "rule", it.FactKey, "global", "wrong for this project", now); err != nil {
+		t.Fatalf("Retract: %v", err)
+	}
+	if _, err := records.Get(d, "rule", it.FactKey, "global"); err == nil {
+		t.Fatal("the retracted record is still current")
+	}
+
+	// Unchanged source: nothing re-read, nothing proposed.
+	rep2, err := Backfill(d, cfg, userHome, extractOpts, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Candidates != 0 || rep2.Proposed != 0 || rep2.Parsed != 0 {
+		t.Fatalf("run 2 report = %+v, want nothing re-read, nothing proposed", rep2)
+	}
+
+	// The file grows by one line: the re-read re-extracts every unit,
+	// but the retracted candidate's hash is known — only the new
+	// line is proposed.
+	if err := os.WriteFile(filepath.Join(userHome, filepath.FromSlash(path)),
+		[]byte("- Always use tabs in this project.\n- Never cache the token.\n- Always lint the docs too.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep3, err := Backfill(d, cfg, userHome, extractOpts, now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	if rep3.Candidates != 3 || rep3.Proposed != 1 {
+		t.Fatalf("run 3 report = %+v, want 3 candidates re-read, 1 proposed (only the new line)", rep3)
+	}
+	if items := openReviewItems(t, d); len(items) != 2 {
+		t.Fatalf("open items after run 3 = %d, want 2 (the undecided old line and the new one)", len(items))
+	}
+	if _, err := records.Get(d, "rule", it.FactKey, "global"); err == nil {
+		t.Fatal("the retracted record came back to the current view")
+	}
+}
+
 // TestMemoryIndexPointersSkipped (fix B.2): a memory file's index
 // pointer — a list item starting with a markdown link to a relative
 // .md target — is the file's own index, not a statement: it is
