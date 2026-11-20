@@ -6,7 +6,7 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: phase 2 of [`docs/design.md`](docs/design.md)** — the
+**Status: phase 3 of [`docs/design.md`](docs/design.md)** — the
 store is SQLite with a transactional audit, the read-only history
 adapters report on agent sessions (docs/history-formats.md), records
 — notes, decisions, lessons and rules — are written from the CLI and
@@ -23,7 +23,14 @@ and what was skipped, and `doctor` checks the store against the
 secret rules. The memory is portable too:
 `backup` writes an age-encrypted bundle of the whole data home, and
 `restore` installs it on another machine, re-resolving the repos and
-the evidence against the new paths.
+the evidence against the new paths. And the sessions themselves are
+mined: with a local model configured, `mine` sends each parsed
+session's secret-cleaned windows to the endpoint — one request at a
+time, off by default, pausable from any shell — and the answer
+becomes review candidates: one summary per session plus the implicit
+decisions, lessons and notes, each with memorAI's own quote of the
+cited lines, and a batch whose rejections run high waits for you
+(**Model (optional)** and **Batch quality** below).
 
 ## Principles
 

@@ -15,10 +15,18 @@
 // backup. On B, where the session is not on disk, the record's
 // evidence resolves source-gone, never stale, and the record's text
 // and quote equal A's.
+//
+// Phase-3 scope: the same session is also mined by the model —
+// `mine` against a fake local endpoint before the backup, the
+// summary approved by the user. After the restore into B, where the
+// session is not on disk, the summary is still recalled, and its
+// evidence resolves source-gone, never stale, like the backfilled
+// record.
 package cli_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +37,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -122,11 +131,42 @@ func TestPortability(t *testing.T) {
 	if n := approveMined(t, homeA, run); n != 2 {
 		t.Fatalf("approved %d mined candidate(s), want 2 (the session rule and the superseded-decision lesson)", n)
 	}
+	// Phase-3 scope: the same session is also mined by the model —
+	// `mine` against the fake local endpoint, the summary approved
+	// by the user, the record rides the backup.
+	ms := newModelServer(t, func(string, string) string {
+		return `{"summary":"They wanted the logs in English and chose to keep the logs in English.","summary_lines":[1],"items":[]}`
+	})
+	cfg.Model = store.ModelConfig{
+		Enabled: true, BaseURL: ms.srv.URL, Model: "test",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	writeConfigFile(t, homeA, cfg)
+	if got := run("mine"); !strings.Contains(got, "mine: summarized 1") {
+		t.Fatalf("mine did not summarize the session:\n%s", got)
+	}
+	if n := ms.requestCount(); n != 1 {
+		t.Fatalf("mine sent %d requests, want 1 (the one session)", n)
+	}
+	dm := openDB(t, homeA)
+	var modelItemID int64
+	if err := dm.SQL().QueryRow(
+		`SELECT id FROM review_items WHERE target='note' AND state='open' AND proposer=?`,
+		review.ModelProposer).Scan(&modelItemID); err != nil {
+		t.Fatalf("the model's summary is not open for review: %v", err)
+	}
+	dm.Close()
+	if got := run("approve", fmt.Sprintf("note-%d", modelItemID)); !strings.Contains(got, "approved") {
+		t.Fatalf("approve the model summary: %s", got)
+	}
 	// On A the session is on disk: the evidence resolves ok, so
 	// the answer carries no status annotation.
 	queryEnglishA := run("query", "English", "--repo", repoA)
 	if !strings.Contains(queryEnglishA, "Always keep the logs in English.") {
 		t.Fatalf("query English on A does not carry the backfilled rule:\n%s", queryEnglishA)
+	}
+	if !strings.Contains(queryEnglishA, "Session summary (claude-code, 2026-01-02)") {
+		t.Fatalf("query English on A does not carry the model summary:\n%s", queryEnglishA)
 	}
 	if strings.Contains(queryEnglishA, "[source-gone]") || strings.Contains(queryEnglishA, "[stale]") {
 		t.Fatalf("query English on A carries a status annotation:\n%s", queryEnglishA)
@@ -197,13 +237,24 @@ func TestPortability(t *testing.T) {
 		t.Fatalf("query deploy differs:\nA:\n%s\nB:\n%s", queryDeployA, got)
 	}
 
-	// The backfilled record on B: the session is not on this
-	// machine, so its evidence resolves source-gone — never stale —
-	// and the record itself is unchanged from A's.
-	if got := run("query", "English", "--repo", repoB); !strings.Contains(got, "[source-gone]") {
-		t.Fatalf("query English on B: the session evidence is not source-gone:\n%s", got)
-	} else if strings.Contains(got, "[stale]") {
-		t.Fatalf("query English on B: the session evidence resolved stale:\n%s", got)
+	// The session-derived records on B: the session is not on this
+	// machine, so the backfilled rule's and the model summary's
+	// evidence resolve source-gone — never stale — and the records
+	// themselves are unchanged from A's.
+	queryEnglishB := run("query", "English", "--repo", repoB)
+	if !strings.Contains(queryEnglishB, "Session summary (claude-code, 2026-01-02)") {
+		t.Fatalf("query English on B does not carry the model summary:\n%s", queryEnglishB)
+	}
+	if !strings.Contains(queryEnglishB, "[source-gone]") {
+		t.Fatalf("query English on B: the session evidence is not source-gone:\n%s", queryEnglishB)
+	}
+	if strings.Contains(queryEnglishB, "[stale]") {
+		t.Fatalf("query English on B: the session evidence resolved stale:\n%s", queryEnglishB)
+	}
+	for _, l := range strings.Split(queryEnglishB, "\n") {
+		if strings.Contains(l, "model summary, cited line") && !strings.Contains(l, "[source-gone]") {
+			t.Fatalf("the model summary's evidence line is not source-gone:\n%s", l)
+		}
 	}
 	dB := openDB(t, homeB)
 	recB, err := records.Get(dB, "rule", minedKey, "global")
