@@ -22,6 +22,12 @@
 // session is not on disk, the summary is still recalled, and its
 // evidence resolves source-gone, never stale, like the backfilled
 // record.
+//
+// Phase-4 scope: A also carries a picture section bound to a repo
+// file. It survives the backup and restore into B, where the repo
+// copy sits under a different root: `picture` there serves the
+// section with the same text, fresh — the bound file's hash matches
+// the copy's content.
 package cli_test
 
 import (
@@ -85,6 +91,23 @@ func TestPortability(t *testing.T) {
 	}
 
 	run("repos", "scan")
+	// A picture section bound to a repo file (phase-4 scope): it
+	// rides the backup like every other memory, and on B — where
+	// the repo copy sits under a different root — the picture must
+	// serve it fresh with the same text.
+	withStdin(t, `{
+		"sections": [{
+			"title": "the demo app",
+			"text": "main.go holds the whole demo; it prints nothing.",
+			"files": ["src/main.go"],
+			"read": ["src/main.go"]
+		}]
+	}`)
+	run("picture", "update", "--repo", repoA)
+	pictureA := run("picture", "--repo", repoA)
+	if !strings.Contains(pictureA, "## the demo app") || !strings.Contains(pictureA, "fresh") {
+		t.Fatalf("picture on A lacks the section or its fresh state:\n%s", pictureA)
+	}
 	run("note", "deploy.tz", "Europe/Amsterdam")
 	run("decision", "db.driver", "--question", "which sqlite driver", "--choice", "modernc")
 	run("decision", "db.driver", "--question", "which sqlite driver", "--choice", "libsql", "--why-changed", "vendor maintained")
@@ -235,6 +258,12 @@ func TestPortability(t *testing.T) {
 	}
 	if got := run("query", "deploy", "--repo", repoB); got != queryDeployA {
 		t.Fatalf("query deploy differs:\nA:\n%s\nB:\n%s", queryDeployA, got)
+	}
+	// The picture section (phase-4 scope): the repo copy under B's
+	// different root carries the same content, so the section is
+	// fresh there, with the same text as on A.
+	if got := run("picture", "--repo", repoB); got != pictureA {
+		t.Fatalf("picture differs between A and B:\nA:\n%s\nB:\n%s", pictureA, got)
 	}
 
 	// The session-derived records on B: the session is not on this
