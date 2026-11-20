@@ -32,6 +32,7 @@ import (
 	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/mining"
 	"github.com/StefVanG/memorai/internal/model"
+	"github.com/StefVanG/memorai/internal/picture"
 	"github.com/StefVanG/memorai/internal/probe"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
@@ -74,6 +75,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runQuery(rest, stdout, stderr)
 	case "brief":
 		return runBrief(rest, stdout, stderr, now)
+	case "picture":
+		return runPicture(rest, stdout, stderr, now)
 	case "use":
 		return runUse(rest, stdout, stderr)
 	case "find":
@@ -224,6 +227,8 @@ Usage:
   memorai record history <kind> <key> [--repo <path>]
   memorai query <text> [--repo <path>]
   memorai brief [--repo <path>]
+  memorai picture [--repo <path>] [<path>...]
+  memorai picture update [--repo <path>]
   memorai use add <id> <repo-path> <file> <pattern>
   memorai find <literal>
   memorai check
@@ -843,6 +848,115 @@ func runBrief(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if b != "" {
 		fmt.Fprint(stdout, b)
 	}
+	return 0
+}
+
+// --- picture ---
+
+// pictureDir resolves the repo checkout the picture command works in:
+// --repo <path> when given, otherwise the current working directory.
+func pictureDir(repo string) (string, error) {
+	if repo != "" {
+		return repo, nil
+	}
+	return os.Getwd()
+}
+
+// pictureRepo resolves the identity of the checkout at dir: refused
+// with the per-repo error when dir is not inside a git checkout
+// (the picture is per repo), otherwise the root commit identity
+// (plus the configured name, like every repo identity).
+func pictureRepo(dir string) (string, error) {
+	if !picture.InRepo(dir) {
+		return "", picture.ErrNotInRepo
+	}
+	names, err := repoNames()
+	if err != nil {
+		return "", err
+	}
+	return repos.Identity(dir, names)
+}
+
+// runPicture dispatches the picture command group: the read
+// (memorai picture) and the update (memorai picture update).
+func runPicture(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	if len(rest) > 0 && rest[0] == "update" {
+		return runPictureUpdate(rest[1:], stdout, stderr, now)
+	}
+	return runPictureRead(rest, stdout, stderr, now)
+}
+
+// runPictureRead prints the shared picture of the repo — the map,
+// then each current section with its fresh/stale state, provenance
+// and text: the same text the MCP memorai_picture tool returns.
+// --repo names the repo checkout (default: the current directory);
+// the positional paths filter the map and the sections to those
+// files' packages.
+func runPictureRead(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("picture", stderr)
+	var repo string
+	fs.StringVar(&repo, "repo", "", "the repo checkout (default: the current directory)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil {
+		return usageErr(stderr, "usage: memorai picture [--repo <path>] [<path>...]")
+	}
+	dir, err := pictureDir(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	id, err := pictureRepo(dir)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	text, err := picture.RenderPicture(d, dir, id, pos)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if text != "" {
+		fmt.Fprintln(stdout, text)
+	}
+	return 0
+}
+
+// runPictureUpdate writes, updates or retires the repo's sections
+// from the same JSON the MCP memorai_picture_update tool takes, read
+// from stdin, with the writer recorded as "cli" (the orchestrator's
+// scripts and the tests drive it this way).
+func runPictureUpdate(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("picture update", stderr)
+	var repo string
+	fs.StringVar(&repo, "repo", "", "the repo checkout (default: the current directory)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai picture update [--repo <path>]")
+	}
+	dir, err := pictureDir(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	id, err := pictureRepo(dir)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	var in picture.UpdateInput
+	if err := json.NewDecoder(os.Stdin).Decode(&in); err != nil {
+		return fail(fmt.Errorf("picture update: read the sections from stdin: %w", err), stderr)
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rep, err := picture.Update(d, dir, id, "cli", in.Sections, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintln(stdout, picture.RenderUpdateReport(rep))
 	return 0
 }
 

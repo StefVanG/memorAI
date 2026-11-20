@@ -256,10 +256,11 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 
 // TestListsEveryTool: the server exposes the six phase-0 tools plus
 // the four record tools, the three scoped review tools (approve,
-// reject, show), the mined-queue tool (review_next) and the two
-// recall tools (query, brief) — and no bare approve, reject or edited
-// tool: a decision tool must carry the "memorai_review_" prefix that
-// scopes it (design §6).
+// reject, show), the mined-queue tool (review_next), the two recall
+// tools (query, brief) and the two picture tools (picture,
+// picture_update) — and no bare approve, reject or edited tool: a
+// decision tool must carry the "memorai_review_" prefix that scopes
+// it (design §6).
 func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -294,6 +295,8 @@ func TestListsEveryTool(t *testing.T) {
 		"memorai_review_next",
 		"memorai_query",
 		"memorai_brief",
+		"memorai_picture",
+		"memorai_picture_update",
 	}
 	if len(res.Tools) != len(want) {
 		t.Fatalf("ListTools returned %d tools, want %d: %v", len(res.Tools), len(want), names)
@@ -1317,5 +1320,88 @@ func TestQueryAndBriefTools(t *testing.T) {
 	}
 	if strings.Contains(brief, "cache.ttl") {
 		t.Fatalf("brief %q carried a record from another repo", brief)
+	}
+}
+
+// TestPictureTools: the two picture tools over the in-process client.
+// A server whose workdir is a temp git repo: an update stores one
+// section, and the read returns the map line for the section's file
+// plus the section as fresh, with the client's name as its writer.
+// Outside a repo both tools refuse with the per-repo error, and the
+// tool list holds eighteen tools including both picture names.
+func TestPictureTools(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connectAs(t, home, repoPath, "test", d)
+
+	// Update one section bound to the repo's tracked notes.txt.
+	text, isErr := callTool(t, ctx, cs, "memorai_picture_update", map[string]any{
+		"sections": []map[string]any{{
+			"title": "the app", "text": "the app serves notes",
+			"files": []string{"notes.txt"}, "read": []string{"notes.txt"},
+		}},
+	})
+	if isErr {
+		t.Fatalf("picture update failed: %s", text)
+	}
+	if !strings.Contains(text, "written: 1") {
+		t.Fatalf("picture update reply %q does not report the written section", text)
+	}
+
+	// The read carries the map line for the bound file and the section
+	// as fresh, with the client's name as writer.
+	text, isErr = callTool(t, ctx, cs, "memorai_picture", nil)
+	if isErr {
+		t.Fatalf("picture failed: %s", text)
+	}
+	if !strings.Contains(text, "notes.txt") {
+		t.Fatalf("picture output has no map line for notes.txt:\n%s", text)
+	}
+	if !strings.Contains(text, "## the app") {
+		t.Fatalf("picture output has no section:\n%s", text)
+	}
+	if !strings.Contains(text, "fresh") {
+		t.Fatalf("picture output has no fresh state:\n%s", text)
+	}
+	if !strings.Contains(text, "written by test") {
+		t.Fatalf("picture output has no writer (the client name):\n%s", text)
+	}
+	if !strings.Contains(text, "agent's account") {
+		t.Fatalf("picture output does not flag the section as the agent's account:\n%s", text)
+	}
+
+	// Outside a repo the read refuses with the per-repo error.
+	co, ctxO := connectAs(t, home, t.TempDir(), "test", d)
+	if text, isErr := callTool(t, ctxO, co, "memorai_picture", nil); !isErr {
+		t.Fatalf("picture outside a repo succeeded: %s", text)
+	} else if !strings.Contains(text, "not in a repo") {
+		t.Fatalf("picture outside a repo = %q, want the not-in-a-repo error", text)
+	}
+	// ...and so does the update.
+	if text, isErr := callTool(t, ctxO, co, "memorai_picture_update", map[string]any{
+		"sections": []map[string]any{{
+			"title": "x", "text": "t", "files": []string{"notes.txt"}, "read": []string{"notes.txt"},
+		}},
+	}); !isErr {
+		t.Fatalf("picture update outside a repo succeeded: %s", text)
+	} else if !strings.Contains(text, "not in a repo") {
+		t.Fatalf("picture update outside a repo = %q, want the not-in-a-repo error", text)
+	}
+
+	// The tool list holds eighteen tools including both picture names.
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(res.Tools) != 18 {
+		t.Fatalf("ListTools returned %d tools, want 18", len(res.Tools))
+	}
+	seen := map[string]bool{}
+	for _, tool := range res.Tools {
+		seen[tool.Name] = true
+	}
+	for _, name := range []string{"memorai_picture", "memorai_picture_update"} {
+		if !seen[name] {
+			t.Errorf("tool list is missing %q", name)
+		}
 	}
 }

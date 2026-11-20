@@ -164,6 +164,8 @@ memorai reject <id>
 memorai retract <kind> <key> --reason <text> [--repo <path>]
 memorai query <text> [--repo <path>]
 memorai brief [--repo <path>]
+memorai picture [--repo <path>] [<path>...]
+memorai picture update [--repo <path>]
 memorai summary [--days N] [--all]
 memorai unattended [until <HH:MM> | off]
 memorai session-start
@@ -588,6 +590,76 @@ inside one.
 Every line these surfaces print goes through the secret redaction:
 a hand-edited store cannot leak through them.
 
+## Shared picture
+
+The picture is what an agent knows about the code once it has
+finished orienting: a map memorAI computes from the checkout, plus
+understanding sections the agents write about it. A fresh agent
+session starts a task from the picture the previous tasks left, and
+re-reads only the stale parts and the files it will edit. There is
+one picture per repo, shared by every agent, and it is portable like
+every other record (repos are referred to by identity, paths are
+repo-relative).
+
+It is two layers, served together:
+
+- **The map** is computed on demand from the repo's current files
+  (`git ls-files`, one `git log` pass, `go/parser` for Go files) and
+  is never stored, so it is never stale: every tracked file (path,
+  size, last commit), and for Go files the top-level types,
+  functions, methods and test names with their signatures. Above 400
+  files it serves a per-package summary instead of one line per
+  file.
+- **The sections** are written by the agent that has the picture —
+  in practice the executor, at the end of each task, in the same
+  session, while the code is still in its context. Each has a title
+  (unique per repo, the key it is updated by), is bound to the files
+  it describes, and records the content hash of each bound file, the
+  writing agent, the time and the repo's `HEAD`. On an update a
+  file's hash is refreshed **only if the writer says it read that
+  file in this session**; the others keep their old hash, so a
+  section the writer only partly re-read stays stale where it is
+  partly stale.
+
+**No review.** Sections bypass the review queue: they are re-checked
+against the code every time they are used, and a wrong one costs a
+re-read, not a wrong memory. They are working notes, never evidence —
+they never enter the rules, the `brief` facts or the recall answers,
+and they are always shown flagged `agent's account`, written by
+`<agent>` on `<date>`. A section's bound files that have changed or
+been removed are listed as `stale: <files> changed since <date>,
+<commit>`, so the agent knows exactly what to re-read; a section
+whose files are all gone is served as `files gone` and still counts
+toward the cap until someone retires it.
+
+**Limits** keep reading the picture far cheaper than reading the
+code: section text at most 2,000 characters, title at most 80, at
+most 60 current sections per repo (superseded and retired rows do not
+count); the map caps as above. Over the limit the update is refused
+with the reason, so the writer condenses or retires instead of
+piling up. Sections are superseded, never deleted.
+
+**The tools.** Agents get and give the picture through two MCP tools:
+
+- `memorai_picture` (input `{paths?}`): the map — filtered to the
+  paths you name and their packages — then each current section with
+  its fresh/stale state, provenance and text. Call it at the start of
+  a task with the files the task names; trust the fresh sections,
+  re-read the stale files and every file you will edit.
+- `memorai_picture_update` (input `{sections: [{title, text, files,
+  read, retire?, reason?}]}`): write, update or retire sections by
+  title. Call it at the end of a task, for the code read or changed
+  in it; `read` lists only the bound files read in this session. The
+  text passes the secret filter before storage; dropped spans and
+  unknown Go identifiers are reported back.
+
+Both refuse outside a repo (`the picture is per repo`). The same two
+operations are at the CLI for the orchestrator's scripts: `memorai
+picture [--repo <path>] [<path>...]` prints the same text as the MCP
+read, and `memorai picture update [--repo <path>]` reads the same
+JSON from stdin, with the writer recorded as `cli`. Outside a repo
+both exit 1.
+
 ## The approval model
 
 You decide every item, at any time, at the CLI: `memorai
@@ -789,14 +861,16 @@ Every agent-facing and CLI surface hides matching text as
 
 ## MCP server
 
-The server speaks MCP on stdin/stdout and exposes sixteen tools:
+The server speaks MCP on stdin/stdout and exposes eighteen tools:
 `memorai_session_start`, `memorai_fact_get`, `memorai_fact_search`,
 `memorai_fact_propose`, `memorai_find`, `memorai_pending`, the four
 record tools `memorai_note`, `memorai_decision`, `memorai_lesson`,
 `memorai_rule`, the four review tools `memorai_review_approve`,
 `memorai_review_reject`, `memorai_review_show`,
-`memorai_review_next`, and the two recall tools `memorai_query` and
-`memorai_brief`. `memorai_review_show`
+`memorai_review_next`, the two recall tools `memorai_query` and
+`memorai_brief`, and the two picture tools `memorai_picture` and
+`memorai_picture_update` (the **Shared picture**, above).
+`memorai_review_show`
 prints a queued change in full — every field of the proposal, its
 evidence, and the current version it would replace — read-only, open
 to any client, redacted; it is how a decider sees what they approve.

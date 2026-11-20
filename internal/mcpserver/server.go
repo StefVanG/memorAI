@@ -1,5 +1,5 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as sixteen tools. It holds no lock between calls:
+// agent sessions as eighteen tools. It holds no lock between calls:
 // each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
@@ -41,6 +41,7 @@ import (
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/picture"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
@@ -99,21 +100,24 @@ func Serve(home string) error {
 }
 
 // New returns the memorAI MCP server for the data home home and the
-// working directory workdir, with exactly sixteen tools:
+// working directory workdir, with exactly eighteen tools:
 // session_start, fact_get, fact_search, fact_propose, find, pending,
 // the four record tools (note, decision, lesson, rule), the four
-// review tools (approve, reject, show, review_next) and the two
-// recall tools (query, brief). workdir is
+// review tools (approve, reject, show, review_next), the two recall
+// tools (query, brief) and the two picture tools (picture,
+// picture_update). workdir is
 // used once, at start-up, to find the repo the server runs in
 // (repos.Identity, with the home's config repo_names): scope repo
 // resolves against that repo's identity,
-// and the read scope of the recall tools and of the initialize
-// instructions is global plus that repo. A workdir outside every
-// repo makes scope repo unavailable and makes the recall scope
-// global-only. The decision rule does not look at the repo: the user
-// decides every item at any time through the CLI, and a client may
-// decide only when it is the configured reviewer agent and the user
-// is away (review.MayDecide).
+// the read scope of the recall tools and of the initialize
+// instructions is global plus that repo, and the picture tools read
+// and write that repo's picture from the checkout at workdir. A
+// workdir outside every repo makes scope repo unavailable, makes the
+// recall scope global-only and makes the picture tools refuse (the
+// picture is per repo). The decision rule does not look at the repo:
+// the user decides every item at any time through the CLI, and a
+// client may decide only when it is the configured reviewer agent
+// and the user is away (review.MayDecide).
 //
 // The server's initialize response carries the recall instructions:
 // the preamble plus the current in-scope rules with their citation
@@ -210,6 +214,14 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_brief",
 		Description: "Report the standing memory of the session's scopes: the current rules, decisions and lessons with their citations, and the pending review count.",
 	}, briefHandler(d, scopes))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_picture",
+		Description: "Return the shared picture of this repo: the map of tracked files (filtered to the paths you name and their packages), then each current understanding section with its fresh/stale state, who wrote it and when, and its text. Call it at the start of a task with the files the task names: trust the fresh sections, re-read the stale files (listed) and every file you will edit. Sections are the agent's account of the code — they orient you, they are never evidence.",
+	}, pictureHandler(d, workdir, serverRepo))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_picture_update",
+		Description: "Write, update or retire this repo's understanding sections by title, for the code you read or changed in the task you just finished. Call it at the end of a task, in the same session, while the code is still in your context. Each section gives its title, the bound files, its text, and read — the bound files you actually read in this session (only those get a fresh hash). To retire a section, set retire and give a reason. The text passes the secret filter before storage; dropped spans and unknown Go identifiers are reported back.",
+	}, pictureUpdateHandler(d, workdir, serverRepo))
 	return s
 }
 
@@ -787,5 +799,54 @@ func briefHandler(d *db.DB, scopes []string) mcp.ToolHandlerFor[any, any] {
 			return textResult("no stored memory yet"), nil, nil
 		}
 		return textResult(b), nil, nil
+	}
+}
+
+// pictureReadIn is the input of memorai_picture: the repo-relative
+// paths to filter the map and the sections to (nil = the whole repo).
+type pictureReadIn struct {
+	Paths []string `json:"paths,omitempty"`
+}
+
+// pictureHandler is the memorai_picture tool (spec §6): it renders
+// the shared picture of the repo the session runs in — the map
+// (filtered to paths when given), then each current section with its
+// fresh/stale state, provenance and text. Outside a repo it refuses:
+// the picture is per repo.
+func pictureHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerFor[pictureReadIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in pictureReadIn) (*mcp.CallToolResult, any, error) {
+		if !picture.InRepo(workdir) {
+			return nil, nil, picture.ErrNotInRepo
+		}
+		text, err := picture.RenderPicture(d, workdir, serverRepo, in.Paths)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(text), nil, nil
+	}
+}
+
+// pictureUpdateIn is the input of memorai_picture_update: the
+// sections to write, update or retire, the same JSON shape the CLI's
+// picture update reads from stdin.
+type pictureUpdateIn struct {
+	Sections []picture.SectionInput `json:"sections"`
+}
+
+// pictureUpdateHandler is the memorai_picture_update tool (spec §4,
+// §6): it writes, updates or retires the repo's sections in one
+// all-or-nothing write, with the client's name as the writer, and
+// reports what it did, the secret spans dropped, and the identifier
+// warnings. Outside a repo it refuses: the picture is per repo.
+func pictureUpdateHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerFor[pictureUpdateIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in pictureUpdateIn) (*mcp.CallToolResult, any, error) {
+		if !picture.InRepo(workdir) {
+			return nil, nil, picture.ErrNotInRepo
+		}
+		rep, err := picture.Update(d, workdir, serverRepo, clientName(req), in.Sections, time.Now())
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(picture.RenderUpdateReport(rep)), nil, nil
 	}
 }

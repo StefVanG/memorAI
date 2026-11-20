@@ -2453,3 +2453,58 @@ func TestMineWaitingPrintsLine(t *testing.T) {
 		t.Errorf("mine after grow lacks the waiting line:\n%s", out.String())
 	}
 }
+
+// TestPictureCLI: the picture command at the CLI. `picture update`
+// reads the same JSON as the MCP update from stdin (writer "cli"),
+// and `picture <path>` prints the map and the section; `picture` with
+// a --repo outside a git repo exits 1 with the per-repo error.
+func TestPictureCLI(t *testing.T) {
+	_, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+
+	// Write one section bound to the repo's tracked notes.txt.
+	withStdin(t, `{
+		"sections": [{
+			"title": "the app",
+			"text": "the app serves notes",
+			"files": ["notes.txt"],
+			"read": ["notes.txt"]
+		}]
+	}`)
+	if rc := cli.Run([]string{"picture", "update", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("picture update exited %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "written: 1") {
+		t.Fatalf("picture update output %q does not report the written section", out.String())
+	}
+
+	// The read prints the map line and the section, fresh, by cli.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"picture", "--repo", repoPath, "notes.txt"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("picture exited %d: %s", rc, errOut.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "notes.txt") {
+		t.Fatalf("picture output has no map line for notes.txt:\n%s", got)
+	}
+	if !strings.Contains(got, "## the app") {
+		t.Fatalf("picture output has no section:\n%s", got)
+	}
+	if !strings.Contains(got, "fresh") {
+		t.Fatalf("picture output has no fresh state:\n%s", got)
+	}
+	if !strings.Contains(got, "written by cli") {
+		t.Fatalf("picture output has no writer (cli):\n%s", got)
+	}
+
+	// Outside a repo the read exits 1 with the per-repo error.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"picture", "--repo", t.TempDir()}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("picture outside a repo exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "not in a repo") {
+		t.Fatalf("picture outside a repo error = %q, want the not-in-a-repo error", errOut.String())
+	}
+}

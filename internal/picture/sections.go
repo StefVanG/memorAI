@@ -49,13 +49,20 @@ type Section struct {
 // SectionInput is one section a writer writes, updates or retires.
 // Files is the full binding after this update; Read is the bound
 // files the writer read in this session — the only ones whose hash
-// may be refreshed (spec §3.2).
+// may be refreshed (spec §3.2). The field names are the JSON shape
+// the MCP tool and the CLI stdin share (title, text, files, read,
+// retire, reason). Only the title is required in the schema: a
+// retire names just a title and a reason, and the rest of the
+// per-kind checks (a section needs files, a new one needs them read,
+// a retire needs a reason) run in Update, where they can name the
+// title.
 type SectionInput struct {
-	Title, Text string
-	Files       []string
-	Read        []string
-	Retire      bool
-	Reason      string // required when Retire
+	Title  string   `json:"title"`
+	Text   string   `json:"text,omitempty"`
+	Files  []string `json:"files,omitempty"`
+	Read   []string `json:"read,omitempty"`
+	Retire bool     `json:"retire,omitempty"`
+	Reason string   `json:"reason,omitempty"` // required when Retire
 }
 
 // UpdateReport is what Update did and saw: the sections it wrote and
