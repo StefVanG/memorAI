@@ -1,6 +1,7 @@
 package picture
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -301,6 +302,138 @@ func (c *Counter) Inc() { c.n++ }
 	}
 	if m.Knows("Missing") {
 		t.Error("Knows(Missing) = true, want false")
+	}
+}
+
+func TestMapDoesNotFollowLinks(t *testing.T) {
+	dir := t.TempDir()
+	repo := newRepo(t, dir, map[string]string{"a.go": "package main\n"})
+	outside := t.TempDir()
+	outsideGo := filepath.Join(outside, "outside.go")
+	if err := os.WriteFile(outsideGo, []byte("package outside\n\nfunc OutsideSecretFunc() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideGo, filepath.Join(repo, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "link.go")
+	git(t, repo, "commit", "-m", "add link")
+
+	m, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap: %v", err)
+	}
+	if !m.Has("link.go") {
+		t.Error("Has(link.go) = false, want true: a tracked link stays listed")
+	}
+	if m.Knows("OutsideSecretFunc") {
+		t.Error("Knows(OutsideSecretFunc) = true, want false: the map must not follow links")
+	}
+}
+
+func TestMapFromSubfolder(t *testing.T) {
+	dir := t.TempDir()
+	repo := newRepo(t, dir, map[string]string{
+		"root.go":    "package main\n",
+		"pkg/a/x.go": "package a\n",
+		"pkg/a/y.go": "package a\n",
+		"pkg/b/z.go": "package b\n",
+	})
+
+	fromRoot, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap(repo): %v", err)
+	}
+	fromSub, err := BuildMap(filepath.Join(repo, "pkg", "a"), nil)
+	if err != nil {
+		t.Fatalf("BuildMap(repo/pkg/a): %v", err)
+	}
+
+	if len(fromRoot.Files) != len(fromSub.Files) {
+		t.Fatalf("BuildMap from a subfolder has %d files, from the root %d", len(fromSub.Files), len(fromRoot.Files))
+	}
+	for i := range fromRoot.Files {
+		if fromRoot.Files[i].Path != fromSub.Files[i].Path {
+			t.Errorf("Files[%d] from subfolder = %q, from root = %q", i, fromSub.Files[i].Path, fromRoot.Files[i].Path)
+		}
+	}
+}
+
+func TestMapRenderDropsSymbolsWhenLarge(t *testing.T) {
+	dir := t.TempDir()
+	src := "package main\n\n"
+	for i := 0; i < 40; i++ {
+		src += fmt.Sprintf("func LongFunction%02d(longParamName int, anotherParamName string) (int, string) { return longParamName, anotherParamName }\n", i)
+	}
+	files := map[string]string{}
+	for i := 0; i < 30; i++ {
+		files[filepath.Join("big", "f"+itoa(i)+".go")] = src
+	}
+	repo := newRepo(t, dir, files)
+
+	m, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap: %v", err)
+	}
+
+	rendered := m.Render()
+	lines := strings.Split(strings.TrimRight(rendered, "\n"), "\n")
+	if len(lines) != 30 {
+		t.Fatalf("Render has %d lines, want 30 file lines", len(lines))
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "  ") {
+			t.Errorf("symbol line survived above 24 KiB: %q", line)
+		}
+		if !strings.Contains(line, "40 symbols") {
+			t.Errorf("file line %q does not contain 40 symbols", line)
+		}
+	}
+	if len(rendered) > 24<<10 {
+		t.Errorf("Render is %d bytes, want <= %d", len(rendered), 24<<10)
+	}
+}
+
+func TestMapNonASCIIPath(t *testing.T) {
+	dir := t.TempDir()
+	repo := newRepo(t, dir, map[string]string{
+		"città.go": "package main\n",
+	})
+
+	m, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap: %v", err)
+	}
+	for _, f := range m.Files {
+		if f.Path == "città.go" {
+			if f.LastCommit == "" {
+				t.Errorf("LastCommit for città.go is empty, want the commit that added it")
+			}
+			return
+		}
+	}
+	t.Error("città.go not in map")
+}
+
+func TestMapKnowsExactReceiver(t *testing.T) {
+	dir := t.TempDir()
+	src := `package a
+
+type Count struct{ n int }
+type Counter struct{ n int }
+func (c *Counter) Inc() { c.n++ }
+`
+	repo := newRepo(t, dir, map[string]string{"pkg/a/x.go": src})
+
+	m, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap: %v", err)
+	}
+	if m.Knows("Count.Inc") {
+		t.Error(`Knows("Count.Inc") = true, want false: the receiver must match exactly`)
+	}
+	if !m.Knows("Counter.Inc") {
+		t.Error(`Knows("Counter.Inc") = false, want true`)
 	}
 }
 

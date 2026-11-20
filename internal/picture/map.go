@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
 )
 
 // Symbol is one Go symbol in a file.
@@ -36,8 +37,9 @@ type RepoMap struct {
 }
 
 const (
-	maxGoFileSize = 1 << 20 // 1 MiB
-	renderCap     = 400     // above this many entries, Render uses per-package summary
+	maxGoFileSize  = 1 << 20 // 1 MiB
+	renderCap      = 400     // above this many entries, Render uses per-package summary
+	renderMaxBytes = 24 << 10
 )
 
 // BuildMap computes the repo map from the checkout at dir. paths is a
@@ -50,15 +52,18 @@ func BuildMap(dir string, paths []string) (RepoMap, error) {
 		return RepoMap{}, fmt.Errorf("memorai: picture map: %w", err)
 	}
 
-	// List tracked files.
-	out, err := gitOutput(dir, "ls-files", "-z")
+	// List tracked files from the repo top: dir may be a subfolder
+	// (an agent's working directory), and git prints paths relative
+	// to the directory it is run in.
+	out, err := gitOutput(top, "ls-files", "-z")
 	if err != nil {
 		return RepoMap{}, fmt.Errorf("memorai: picture map: %w", err)
 	}
 	allFiles := strings.Split(out, "\x00")
 
-	// One git log pass for last commit per file.
-	logOut, err := gitOutput(dir, "log", "--format=%x00%h %cs", "--name-only")
+	// One git log pass for last commit per file. core.quotePath=false
+	// keeps non-ASCII names raw, so they match ls-files -z output.
+	logOut, err := gitOutput(top, "-c", "core.quotePath=false", "log", "--format=%x00%h %cs", "--name-only")
 	if err != nil {
 		return RepoMap{}, fmt.Errorf("memorai: picture map: %w", err)
 	}
@@ -106,13 +111,15 @@ func (m RepoMap) Has(path string) bool {
 }
 
 // Knows reports whether the map contains a Go symbol by name or Recv.Method.
+// The receiver of Recv.Method must match the method's receiver type
+// exactly (a "Count" query does not match a "Counter" method).
 func (m RepoMap) Knows(ident string) bool {
 	if i := strings.IndexByte(ident, '.'); i > 0 {
 		recv := ident[:i]
 		method := ident[i+1:]
 		for _, f := range m.Files {
 			for _, s := range f.Symbols {
-				if s.Kind == "method" && s.Name == method && strings.Contains(s.Signature, recv) {
+				if s.Kind == "method" && s.Name == method && baseReceiver(s.Signature) == recv {
 					return true
 				}
 			}
@@ -129,21 +136,60 @@ func (m RepoMap) Knows(ident string) bool {
 	return false
 }
 
-// Render produces the human-readable map. Above renderCap entries it
-// prints one line per directory instead of per-file lines.
+// Render produces the human-readable map, three levels:
+//  1. at most renderCap files and the full output (with symbols) at
+//     most renderMaxBytes: one line per file, then its symbol lines;
+//  2. at most renderCap files but over renderMaxBytes: one line per
+//     file with a symbol count, no symbol lines;
+//  3. more than renderCap files: one line per directory.
 func (m RepoMap) Render() string {
-	var b strings.Builder
 	if len(m.Files) > renderCap {
+		var b strings.Builder
 		renderSummary(&b, m.Files)
 		return b.String()
 	}
+	var b strings.Builder
 	for _, f := range m.Files {
 		fmt.Fprintf(&b, "%s (%d bytes, %s %s)\n", f.Path, f.Size, f.LastDate, f.LastCommit)
 		for _, s := range f.Symbols {
 			fmt.Fprintf(&b, "  %s %s\n", s.Kind, s.Signature)
 		}
 	}
+	if b.Len() <= renderMaxBytes {
+		return b.String()
+	}
+	b.Reset()
+	for _, f := range m.Files {
+		fmt.Fprintf(&b, "%s (%d bytes, %s %s, %d symbols)\n", f.Path, f.Size, f.LastDate, f.LastCommit, len(f.Symbols))
+	}
 	return b.String()
+}
+
+// baseReceiver extracts the receiver's base type name from a method
+// signature printed by go/printer, e.g. "func (c *Counter) Inc()" ->
+// "Counter". It takes the last field of the first parenthesis group,
+// strips a leading "*" and any type parameters, so "func (c
+// *Counter[T any]) M()" also yields "Counter". Only called on
+// symbols of kind "method".
+func baseReceiver(signature string) string {
+	open := strings.IndexByte(signature, '(')
+	if open < 0 {
+		return ""
+	}
+	rest := signature[open+1:]
+	recv := rest
+	if close := strings.IndexByte(rest, ')'); close >= 0 {
+		recv = rest[:close]
+	}
+	fields := strings.Fields(recv)
+	if len(fields) == 0 {
+		return ""
+	}
+	typ := fields[len(fields)-1]
+	if i := strings.IndexByte(typ, '['); i >= 0 {
+		typ = typ[:i]
+	}
+	return strings.TrimPrefix(typ, "*")
 }
 
 func renderSummary(b *strings.Builder, files []FileEntry) {
@@ -176,20 +222,16 @@ func renderSummary(b *strings.Builder, files []FileEntry) {
 	}
 }
 
-// goSymbols parses a Go file and extracts top-level symbols.
+// goSymbols parses a Go file and extracts top-level symbols. The file
+// is opened without following symlinks (bound files stay inside the
+// repo): a tracked link gets no symbols, so its target — possibly
+// outside the repo — is never read.
 func goSymbols(absPath string) []Symbol {
-	f, err := os.Open(absPath)
+	f, err := resolve.OpenRegular(absPath)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-
-	// O_NOFOLLOW: re-open to check. Actually os.Open already opened it;
-	// we use Lstat to confirm it's a regular file.
-	fi, err := f.Stat()
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		return nil
-	}
 
 	fset := token.NewFileSet()
 	node, err := parser.ParseFile(fset, absPath, f, parser.SkipObjectResolution)

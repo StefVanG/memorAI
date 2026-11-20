@@ -251,7 +251,7 @@ func fileStatus(path, base, fingerprint string) Status {
 	if !staysInside(base, path) {
 		return Stale
 	}
-	f, err := openRegular(path)
+	f, err := OpenRegular(path)
 	if err != nil {
 		return Stale
 	}
@@ -275,10 +275,11 @@ func staysInside(base, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// openRegular opens path for reading without following symlinks
+// OpenRegular opens path for reading without following symlinks
 // (history.openSession's safety, design §8): O_NOFOLLOW on the
-// open, then a regular-file requirement on the opened file.
-func openRegular(path string) (*os.File, error) {
+// open, then a regular-file requirement on the opened file. Shared
+// by evidence hashing and the repo map's Go symbol extraction.
+func OpenRegular(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
