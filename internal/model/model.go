@@ -13,8 +13,16 @@
 //     the key;
 //   - the client never follows a redirect, so a local endpoint cannot
 //     forward chat text to another host;
+//   - with allow_remote off, every dial checks that the endpoint
+//     resolves to a loopback address: a hostname that spells loopback
+//     but resolves elsewhere is refused before a connection is made;
 //   - the response is read to at most 1 MiB, and the answer is the
 //     model's message with every reasoning block stripped.
+//
+// Every failure of Complete is a fixed diagnostic (Reason), never the
+// raw transport error: Go's HTTP parser can quote fragments of a
+// malformed response in its text, and a stored reason must not carry
+// model output.
 //
 // The model's output is a candidate, never a fact: the caller (the
 // mining job) cleans it, cites the session lines itself, and proposes
@@ -28,10 +36,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/StefVanG/memorai/internal/store"
@@ -42,14 +53,54 @@ import (
 // be made.
 var ErrDisabled = errors.New("model: disabled")
 
+// ErrTimeout is returned by Complete when the request takes longer
+// than the block's timeout_seconds, or the endpoint times out
+// reading. The mining job stops the whole run on it: a slow local
+// model will only slow every later request too.
+var ErrTimeout = errors.New("model: timeout")
+
 // Sentinel errors Complete can return. Each carries the reason and
 // nothing about the response body or the key.
 var (
-	errRedirect  = errors.New("model: redirect refused")
-	errTimeout   = errors.New("model: timeout")
-	errTooLarge  = errors.New("model: response too large")
-	errNoChoices = errors.New("model: no choices")
+	errRedirect    = errors.New("model: redirect refused")
+	errTooLarge    = errors.New("model: response too large")
+	errNoChoices   = errors.New("model: no choices")
+	errConnRefused = errors.New("model: connection refused")
+	errNotLoopback = errors.New("model: endpoint not loopback")
+	errTransport   = errors.New("model: request failed")
+	errDecode      = errors.New("model: bad response")
 )
+
+// statusErr carries a non-2xx HTTP status and nothing of the body.
+type statusErr struct{ code int }
+
+func (e *statusErr) Error() string { return fmt.Sprintf("model: status %d", e.code) }
+
+// Reason maps a model error to a fixed diagnostic code: timeout,
+// connection refused, http <status>, bad response, too large, other.
+// It never returns the raw error text (which Go's HTTP parser can
+// fill with fragments of a malformed response), so a stored or
+// printed reason stays a small, stable set. The parser's own invalid
+// codes are not model errors and are not remapped here.
+func Reason(err error) string {
+	switch {
+	case err == nil:
+		return "other"
+	case errors.Is(err, ErrTimeout):
+		return "timeout"
+	case errors.Is(err, errConnRefused):
+		return "connection refused"
+	case errors.Is(err, errTooLarge):
+		return "too large"
+	case errors.Is(err, errNoChoices), errors.Is(err, errDecode):
+		return "bad response"
+	}
+	var se *statusErr
+	if errors.As(err, &se) {
+		return fmt.Sprintf("http %d", se.code)
+	}
+	return "other"
+}
 
 // maxResponseBytes caps the model response the client is willing to
 // read: a longer body is refused (response too large) instead of
@@ -71,6 +122,51 @@ const (
 // stripped of it: the reasoning is not part of the candidate.
 var thinkRe = regexp.MustCompile(`(?s)` + thinkOpen + `.*?` + thinkClose)
 
+// loopbackLookup resolves a hostname to its addresses. It is a test
+// hook: the loopback-at-dial test points it at a fixed answer instead
+// of real DNS.
+var loopbackLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if v4 := a.IP.To4(); v4 != nil {
+			var ip4 [4]byte
+			copy(ip4[:], v4)
+			out = append(out, netip.AddrFrom4(ip4))
+		} else {
+			var ip6 [16]byte
+			copy(ip6[:], a.IP.To16())
+			out = append(out, netip.AddrFrom16(ip6))
+		}
+	}
+	return out, nil
+}
+
+// loopbackDialContext is the transport's dialer when allow_remote is
+// off: it resolves the endpoint's host itself and dials only when
+// every resolved address is loopback. A failure to resolve, or any
+// non-loopback address, is a refusal (errNotLoopback) before a
+// connection is made — fail closed, naming nothing from the response.
+func loopbackDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := loopbackLookup(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, errNotLoopback
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return nil, errNotLoopback
+		}
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+}
+
 // Client is a chat client bound to one configured endpoint. It is
 // built by New from the config's model block; the endpoint key is read
 // from the environment on every request and is not held here.
@@ -84,7 +180,8 @@ type Client struct {
 // ErrDisabled, a block that is disabled or that carries no base_url or
 // model. httpc may be nil: a default client is used. Whichever client
 // is used, redirects are always refused (a local endpoint must not be
-// able to forward chat text elsewhere).
+// able to forward chat text elsewhere), and when allow_remote is off
+// the client dials through the loopback check.
 func New(c store.ModelConfig, httpc *http.Client) (*Client, error) {
 	if !c.Enabled || c.BaseURL == "" || c.Model == "" {
 		return nil, ErrDisabled
@@ -97,6 +194,14 @@ func New(c store.ModelConfig, httpc *http.Client) (*Client, error) {
 	cli := *httpc
 	cli.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return errRedirect
+	}
+	if !c.AllowRemote {
+		// No proxy, and every dial through the loopback check: the
+		// endpoint is local by resolution, not by spelling.
+		cli.Transport = &http.Transport{
+			Proxy:       nil,
+			DialContext: loopbackDialContext,
+		}
 	}
 	return &Client{cfg: c, http: &cli}, nil
 }
@@ -113,9 +218,11 @@ func (c *Client) Requests() int {
 //
 // The request carries temperature 0 and stream false. The context
 // deadline is the block's timeout_seconds (when positive). Errors are
-// one of: model: status <n> (a non-2xx answer), model: timeout,
-// model: response too large, model: no choices, model: redirect
-// refused — never the response body, never the key.
+// the fixed set mapped by Reason — model: status <n>, model: timeout,
+// model: response too large, model: connection refused, model: bad
+// response, model: request failed, model: endpoint not loopback,
+// model: redirect refused, model: no choices — never the response
+// body, never the key.
 func (c *Client) Complete(ctx context.Context, system, user string) (string, error) {
 	if c.cfg.TimeoutSeconds > 0 {
 		var cancel context.CancelFunc
@@ -154,28 +261,39 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 	c.requests++
 	resp, err := c.http.Do(req)
 	if err != nil {
-		if errors.Is(err, errRedirect) {
+		switch {
+		case errors.Is(err, errRedirect):
 			return "", errRedirect
+		case ctx.Err() == context.DeadlineExceeded:
+			return "", ErrTimeout
+		default:
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return "", ErrTimeout
+			}
+			switch {
+			case errors.Is(err, syscall.ECONNREFUSED):
+				return "", errConnRefused
+			case errors.Is(err, errNotLoopback):
+				return "", errNotLoopback
+			}
+			return "", errTransport
 		}
-		if ctx.Err() == context.DeadlineExceeded {
-			return "", errTimeout
-		}
-		return "", fmt.Errorf("model: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// The status is reported; the body (which may carry the key
 		// or other private text) is not.
-		return "", fmt.Errorf("model: status %d", resp.StatusCode)
+		return "", &statusErr{resp.StatusCode}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return "", errTimeout
+			return "", ErrTimeout
 		}
-		return "", fmt.Errorf("model: %w", err)
+		return "", errTransport
 	}
 	if len(body) > maxResponseBytes {
 		return "", errTooLarge
@@ -184,7 +302,7 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 	var out chatResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		// The body is not an error: it may carry private text.
-		return "", fmt.Errorf("model: %w", err)
+		return "", errDecode
 	}
 	if len(out.Choices) == 0 {
 		return "", errNoChoices

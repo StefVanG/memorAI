@@ -4,10 +4,12 @@
 // secret-cleaned windows for the local model; the model's answer is
 // parsed back into a summary and items, every citation checked
 // against the window's own lines. The model's output is a candidate,
-// never a fact: nothing here is stored until the job (task 3) cleans
-// the model's text and proposes it for review. Nothing here talks to
-// the model or to the database: the functions are pure over the
-// parsed session and the model's raw answer.
+// never a fact: nothing here is stored until the job (task 3)
+// proposes it for review — the parser already cleaned the model's
+// strings (before cutting them to the caps, so a cut cannot split a
+// secret span) and returns the dropped spans for the pass2 row.
+// Nothing here talks to the model or to the database: the functions
+// are pure over the parsed session and the model's raw answer.
 package mining
 
 import (
@@ -238,23 +240,32 @@ type parsedItem struct {
 // in the window drops the item (bad_citation), never the window; an
 // item the model gives a reason for without marking it stated comes
 // back with an empty reason (the job writes "reason not recorded
-// (mined)"). The errors are unparseable model output or empty summary
-// — never the model's text itself, which may carry private content.
-func ParseResult(raw string, w Window) (Result, Invalid, error) {
+// (mined)"). Every model string passes secrets.Clean before it is
+// cut to the caps (Codex review E.2): a cut can lose a PEM footer,
+// and a header without its footer leaves the key's body lines
+// behind — the cleaning must run on the complete text. The dropped
+// spans are returned, counted by the job into the pass2 row. The
+// errors are unparseable model output or empty summary — never the
+// model's text itself, which may carry private content.
+func ParseResult(raw string, w Window) (Result, Invalid, secrets.Dropped, error) {
 	inv := Invalid{}
+	var drop secrets.Dropped
 	obj, ok := balancedObject(raw)
 	if !ok {
-		return Result{}, inv, errors.New("unparseable model output")
+		return Result{}, inv, drop, errors.New("unparseable model output")
 	}
 	var parsed parsedResult
 	if err := json.Unmarshal([]byte(obj), &parsed); err != nil {
-		return Result{}, inv, errors.New("unparseable model output")
+		return Result{}, inv, drop, errors.New("unparseable model output")
 	}
 	summary := strings.TrimSpace(parsed.Summary)
 	if summary == "" {
-		return Result{}, inv, errors.New("empty summary")
+		return Result{}, inv, drop, errors.New("empty summary")
 	}
-	res := Result{Summary: cutAtWord(summary, maxSummaryChars)}
+	cleaned, sd := secrets.Clean(summary)
+	drop.Certain += sd.Certain
+	drop.Uncertain += sd.Uncertain
+	res := Result{Summary: cutAtWord(cleaned, maxSummaryChars)}
 	res.SummaryLines = keepLines(parsed.SummaryLines, w.Lines, maxSummaryLines)
 	if len(res.SummaryLines) == 0 {
 		// A summary that cites no line in the window still needs a
@@ -272,24 +283,30 @@ func ParseResult(raw string, w Window) (Result, Invalid, error) {
 			break
 		}
 		kind := strings.TrimSpace(it.Kind)
-		text := strings.TrimSpace(it.Text)
-		reason := strings.TrimSpace(it.Reason)
-		outcome := strings.TrimSpace(it.Outcome)
-		var drop string
+		// The model's strings are cleaned before the cut and the
+		// drop checks: a span cut in half is not a span, and a text
+		// that is one whole secret reads as empty after the
+		// cleaning, not as a statement.
+		text, td := secrets.Clean(strings.TrimSpace(it.Text))
+		reason, rd := secrets.Clean(strings.TrimSpace(it.Reason))
+		outcome, od := secrets.Clean(strings.TrimSpace(it.Outcome))
+		drop.Certain += td.Certain + rd.Certain + od.Certain
+		drop.Uncertain += td.Uncertain + rd.Uncertain + od.Uncertain
+		var dropped string
 		switch {
 		case kind != "decision" && kind != "lesson" && kind != "note":
-			drop = "bad_kind"
+			dropped = "bad_kind"
 		case text == "":
-			drop = "empty_text"
+			dropped = "empty_text"
 		case len(it.Lines) == 0:
-			drop = "no_lines"
+			dropped = "no_lines"
 		case !allLinesIn(it.Lines, w.Lines):
-			drop = "bad_citation"
+			dropped = "bad_citation"
 		case kind == "lesson" && outcome == "":
-			drop = "no_outcome"
+			dropped = "no_outcome"
 		}
-		if drop != "" {
-			inv[drop]++
+		if dropped != "" {
+			inv[dropped]++
 			continue
 		}
 		if !it.ReasonStated {
@@ -307,35 +324,40 @@ func ParseResult(raw string, w Window) (Result, Invalid, error) {
 			Lines:        dedupeLines(it.Lines),
 		})
 	}
-	return res, inv, nil
+	return res, inv, drop, nil
 }
 
 // ParseMerge decodes the merge answer (the consecutive windows'
 // summaries merged into one) with the same JSON rules as
 // ParseResult: the first balanced top-level object, the summary
-// trimmed and cut to maxSummaryChars, the lines kept to the lines the
-// merge was given — at most maxSummaryLines. The merge input lists
-// each window summary followed by its lines, so the merged lines can
-// be checked against allLines; when none survives, the windows' first
-// line is used.
-func ParseMerge(raw string, allLines []int) (string, []int, error) {
+// trimmed, cleaned and cut to maxSummaryChars, the lines kept to the
+// lines the merge was given — at most maxSummaryLines. The merge
+// input lists each window summary followed by its lines, so the
+// merged lines can be checked against allLines; when none survives,
+// the windows' first line is used. The dropped secret spans are
+// returned, like ParseResult's.
+func ParseMerge(raw string, allLines []int) (string, []int, secrets.Dropped, error) {
+	var drop secrets.Dropped
 	obj, ok := balancedObject(raw)
 	if !ok {
-		return "", nil, errors.New("unparseable model output")
+		return "", nil, drop, errors.New("unparseable model output")
 	}
 	var parsed parsedResult
 	if err := json.Unmarshal([]byte(obj), &parsed); err != nil {
-		return "", nil, errors.New("unparseable model output")
+		return "", nil, drop, errors.New("unparseable model output")
 	}
 	summary := strings.TrimSpace(parsed.Summary)
 	if summary == "" {
-		return "", nil, errors.New("empty summary")
+		return "", nil, drop, errors.New("empty summary")
 	}
+	cleaned, sd := secrets.Clean(summary)
+	drop.Certain += sd.Certain
+	drop.Uncertain += sd.Uncertain
 	lines := keepLines(parsed.SummaryLines, allLines, maxSummaryLines)
 	if len(lines) == 0 && len(allLines) > 0 {
 		lines = []int{allLines[0]}
 	}
-	return cutAtWord(summary, maxSummaryChars), lines, nil
+	return cutAtWord(cleaned, maxSummaryChars), lines, drop, nil
 }
 
 // balancedObject returns the first balanced top-level {...} in s:

@@ -222,31 +222,13 @@ func minedCheckIn(tx *sql.Tx, rec *records.Record, hash string, skipKeyGuard boo
 	if skipKeyGuard {
 		return candProposed, nil
 	}
-	occupied := func(key string) (bool, error) {
-		var n int
-		if err := tx.QueryRow(
-			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
-			rec.Kind, key, rec.Scope).Scan(&n); err != nil {
-			return false, err
-		}
-		if n > 0 {
-			return true, nil
-		}
-		if err := tx.QueryRow(
-			`SELECT COUNT(*) FROM records WHERE kind=? AND key=? AND scope=?
-			 AND status NOT IN ('superseded','retracted')`,
-			rec.Kind, key, rec.Scope).Scan(&n); err != nil {
-			return false, err
-		}
-		return n > 0, nil
-	}
-	occ, err := occupied(rec.Key)
+	occ, err := keyOccupiedIn(tx, rec.Kind, rec.Key, rec.Scope)
 	if err != nil {
 		return candNoop, err
 	}
 	if occ {
 		fallback := minedKeyFull(rec.Key, hash)
-		occ, err = occupied(fallback)
+		occ, err = keyOccupiedIn(tx, rec.Kind, fallback, rec.Scope)
 		if err != nil {
 			return candNoop, err
 		}
@@ -256,6 +238,32 @@ func minedCheckIn(tx *sql.Tx, rec *records.Record, hash string, skipKeyGuard boo
 		rec.Key = fallback
 	}
 	return candProposed, nil
+}
+
+// keyOccupiedIn reports whether key is taken in scope for kind: an
+// open review item on it, or a current record (not superseded or
+// retracted) of the same kind. The mined write path (minedCheckIn's
+// six-hex key guard) and the model candidates' in-run key
+// reservation (ProposeTx) share it: a key two candidates would both
+// want must be told occupied whether the collision lives in the
+// database or in the run itself.
+func keyOccupiedIn(tx *sql.Tx, kind, key, scope string) (bool, error) {
+	var n int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
+		kind, key, scope).Scan(&n); err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM records WHERE kind=? AND key=? AND scope=?
+		 AND status NOT IN ('superseded','retracted')`,
+		kind, key, scope).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // duplicateTextIn reports whether a current record of scope carries

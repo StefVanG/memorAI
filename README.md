@@ -401,7 +401,10 @@ memorai restore --check
   result to the candidate proposal. A session whose content has
   not changed since its last summarized or skipped row is not
   re-sent; a session that grew is re-mined even without a new
-  backfill (the coverage row stays the backfill's); a session with
+  backfill (the coverage row stays the backfill's) — unless its
+  summary is still open for review: a grown session with an open
+  summary spends no request, waits for the decision, and is counted
+  on the `mine: waiting for review <n>` line; a session with
   no user turns, or more windows than `max_windows`, is skipped
   with its reason, never cut. One run at a time across processes
   (a second run exits at once with `another mine run is active`),
@@ -750,8 +753,12 @@ so each batch's output can be traced in the pass-2 table.
 
 **Batch quality.** A batch's output is measured over its review
 items: `memorai mine report` prints one line per batch — proposed,
-approved, rejected, open and the confirmed rate, `FLAGGED` when the
-batch is flagged. A batch is **flagged** when it carries at least
+approved, rejected, open and the confirmed rate (`-` while the batch
+has no decided item, so a fresh batch does not read as 0% confirmed),
+`FLAGGED` when the batch is flagged — and `, cleared` after
+`memorai mine clear <id>`: the flag is a fact about the batch, so the
+mark stays on the report while the hold on its open items and on new
+runs is lifted. A batch is **flagged** when it carries at least
 `pass2_min_decided` decisions (default 10) and more than
 `pass2_max_reject_rate` of them are rejected (default 0.3). A
 flagged batch holds its output until you have looked at it (design

@@ -343,16 +343,22 @@ func assertNoCanaryInTables(t *testing.T, phase, dataHome string, canaries []e2e
 // assertNoCanaryInStoreFiles scans the raw bytes of the database and
 // its WAL and SHM sidecars: a page the checkpoint or a rollback has
 // not reclaimed yet would still carry the old bytes, and the SQL
-// scan above cannot see a page twice.
-func assertNoCanaryInStoreFiles(t *testing.T, phase, dataHome string, canaries []e2eCanary) {
+// scan above cannot see a page twice. When requireWAL, the WAL file
+// must exist: the last closed connection checkpoints and deletes it,
+// which would make the scan of the WAL bytes hold without checking a
+// byte (Codex review E.15).
+func assertNoCanaryInStoreFiles(t *testing.T, phase, dataHome string, canaries []e2eCanary, requireWAL bool) {
 	t.Helper()
 	for _, f := range []string{"memorai.db", "memorai.db-wal", "memorai.db-shm"} {
 		b, err := os.ReadFile(filepath.Join(dataHome, f))
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("%s: read %s: %v", phase, f, err)
+			if errors.Is(err, os.ErrNotExist) {
+				if requireWAL && f == "memorai.db-wal" {
+					t.Fatalf("%s: %s does not exist: the WAL byte scan would be vacuous", phase, f)
+				}
+				continue
 			}
-			continue
+			t.Fatalf("%s: read %s: %v", phase, f, err)
 		}
 		for _, c := range canaries {
 			for _, s := range c.subs {
@@ -382,6 +388,13 @@ func TestModelDiscipline(t *testing.T) {
 			{Adapter: "claude-code", Root: "~/claude"},
 			{Adapter: "codex", Root: "~/codex"},
 			{Adapter: "qwen-code", Root: "~/qwen"},
+		}
+		// The model block is fully configured and points at the
+		// listening endpoint: the enabled flag alone keeps the
+		// request away, not an incomplete block (Codex review E.15).
+		cfg.Model = store.ModelConfig{
+			Enabled: false, BaseURL: m.srv.URL, Model: "test",
+			TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
 		}
 		writeConfigFile(t, home, cfg)
 		var out, errOut bytes.Buffer
@@ -647,8 +660,14 @@ func TestSecretsNeverReachModel(t *testing.T) {
 
 	// --- the fake model: it records every request body and answers
 	// with a summary that echoes the token canary on purpose ---
+	// The echo keeps the assignment shape of the session's own turn
+	// ("the token: X"): the certain class takes it on the shape, so
+	// the echo's cleaning never depends on the random value's
+	// entropy (the "the token is X" phrasing crossed the
+	// near-keyword entropy floor only sometimes, and the pre-approve
+	// scan below caught the runs it did not).
 	m := newModelServer(t, func(string, string) string {
-		return `{"summary":"They chose the vault for the key because the token failed; the token is ` +
+		return `{"summary":"They chose the vault for the key because the token failed; the token: ` +
 			tokVal + ` and the key must be rotated.","summary_lines":[1,2,3,4],"items":[]}`
 	})
 	cfg.Model = store.ModelConfig{
@@ -724,6 +743,20 @@ func TestSecretsNeverReachModel(t *testing.T) {
 		}
 	}
 
+	// --- the pending output while the proposal is still open ---
+	// The post-approve scan below cannot see a leak that only shows
+	// while the proposal is open (Codex review E.15).
+	if o := run("pending", "--mined"); o != "" {
+		for _, c := range canaries {
+			for _, s := range c.subs {
+				if strings.Contains(o, s) {
+					t.Fatalf("canary %s in the pending output while the proposal is open: %q\n%s",
+						c.name, s, truncateForFailure(o))
+				}
+			}
+		}
+	}
+
 	// --- the user approves the model's summary ---
 	d := openDB(t, dataHome)
 	var itemID int64
@@ -752,13 +785,27 @@ func TestSecretsNeverReachModel(t *testing.T) {
 	d.Close()
 
 	// --- the absence assertion ---
+	// A second handle keeps the WAL live while the scan runs: the
+	// last closed connection checkpoints and deletes the file, which
+	// would make the scan of the WAL bytes vacuous. Two audited
+	// writes land in the WAL without a checkpoint (Codex review
+	// E.15).
+	d2 := openDB(t, dataHome)
+	if err := mining.SetPaused(d2, true); err != nil {
+		t.Fatalf("SetPaused: %v", err)
+	}
+	if err := mining.SetPaused(d2, false); err != nil {
+		t.Fatalf("SetPaused: %v", err)
+	}
 	assertAbsent := func(phase string) {
 		t.Helper()
 		// 1. Every table of the store, including the FTS index's
 		// match terms and the audit (a table like every other).
 		assertNoCanaryInTables(t, phase, dataHome, canaries)
-		// 2. The raw store bytes, WAL and SHM.
-		assertNoCanaryInStoreFiles(t, phase, dataHome, canaries)
+		// 2. The raw store bytes, WAL and SHM; the WAL must exist,
+		// so the scan of its bytes is not vacuous (the second handle
+		// keeps it live).
+		assertNoCanaryInStoreFiles(t, phase, dataHome, canaries, true)
 		// 3. The read commands.
 		for i, o := range []string{run("pending", "--mined"), run("coverage")} {
 			for _, c := range canaries {
@@ -772,6 +819,7 @@ func TestSecretsNeverReachModel(t *testing.T) {
 		}
 	}
 	assertAbsent("after mine and approve")
+	d2.Close()
 
 	// --- the backup, passphrase from the environment ---
 	const pass = "pass2-model-backup-pass"

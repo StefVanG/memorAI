@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -222,9 +223,13 @@ func defaultConfig() Config {
 		// The default file sources (phase 2, task 4): a config that
 		// does not list either key keeps these — the backfill
 		// applies them, so a missing root shows up as a no-match
-		// coverage row, never silently absent.
-		InstructionFiles: DefaultInstructionFiles,
-		MemoryFiles:      DefaultMemoryFiles,
+		// coverage row, never silently absent. Copies, as the
+		// markers list below: the strict decode runs over this
+		// value, and a shorter JSON list reuses the slice's
+		// backing array in place — the shared vars would be
+		// clobbered.
+		InstructionFiles: slices.Clone(DefaultInstructionFiles),
+		MemoryFiles:      slices.Clone(DefaultMemoryFiles),
 		// The default machine kinds (phase 2, task 6, design §8):
 		// the kinds the restore demotes on a new machine. A config
 		// that lists machine_kinds replaces the list.

@@ -476,3 +476,35 @@ func TestLoadConfigReviewMaxAgeDaysDefault(t *testing.T) {
 		t.Errorf("ReviewMaxAgeDays = %d, want 14", cfg.ReviewMaxAgeDays)
 	}
 }
+
+// TestLoadConfigFileSourcesDoNotAliasDefaults (Codex review E.12):
+// the strict decode runs over defaultConfig's value, and a shorter
+// JSON list reuses the slice's backing array in place — without a
+// copy, one load clobbers the package var the next defaultConfig
+// reads.
+func TestLoadConfigFileSourcesDoNotAliasDefaults(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte("{\n  \"instruction_files\": [\"~/one.md\"],\n  \"memory_files\": [\"~/two.md\"]\n}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.InstructionFiles) != 1 || cfg.InstructionFiles[0] != "~/one.md" {
+		t.Errorf("InstructionFiles = %v, want the single ~/one.md entry", cfg.InstructionFiles)
+	}
+	if len(cfg.MemoryFiles) != 1 || cfg.MemoryFiles[0] != "~/two.md" {
+		t.Errorf("MemoryFiles = %v, want the single ~/two.md entry", cfg.MemoryFiles)
+	}
+	// The package vars must survive the load untouched: the next
+	// defaultConfig() reads them, and a shorter decode that reused
+	// their backing array clobbered entry 0 in place.
+	if len(DefaultInstructionFiles) != 3 || DefaultInstructionFiles[0] != "~/.claude/CLAUDE.md" {
+		t.Errorf("DefaultInstructionFiles = %v after the load, want the untouched 3-entry default", DefaultInstructionFiles)
+	}
+	if len(DefaultMemoryFiles) != 6 || DefaultMemoryFiles[0] != "~/.claude/projects/*/memory/*.md" {
+		t.Errorf("DefaultMemoryFiles = %v after the load, want the untouched 6-entry default", DefaultMemoryFiles)
+	}
+}

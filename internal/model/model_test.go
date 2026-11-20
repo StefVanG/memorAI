@@ -20,10 +20,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,5 +393,165 @@ func TestLoadConfigModelDefaultsAndRanges(t *testing.T) {
 	write(home, `{"model":{"enabled":false,"base_url":"nope","timeout_seconds":5}}`)
 	if _, err := store.LoadConfig(home); err != nil {
 		t.Errorf("LoadConfig (disabled, bogus values): %v, want it to load", err)
+	}
+}
+
+// TestCompleteReasonCodes (Codex review E.8): every failure of
+// Complete maps to a fixed diagnostic code — the raw error text,
+// which Go's HTTP parser can fill with fragments of a malformed
+// response, never reaches a stored or printed reason.
+func TestCompleteReasonCodes(t *testing.T) {
+	canary := "synthetic" + "-canary-" + "rc"
+
+	// A malformed status line: Go's error quotes it.
+	malformed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(buf, "HTTP/1.1 %s\r\n\r\n", canary)
+		buf.Flush()
+	}))
+	defer malformed.Close()
+	c := newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: malformed.URL, Model: "m", TimeoutSeconds: 30,
+	})
+	_, err := c.Complete(context.Background(), "s", "u")
+	if err == nil {
+		t.Fatal("Complete succeeded on a malformed status line; want an error")
+	}
+	if strings.Contains(err.Error(), canary) {
+		t.Errorf("the error %q carries the response text", err.Error())
+	}
+	if code := Reason(err); code != "other" {
+		t.Errorf("Reason = %q, want other", code)
+	}
+
+	// A closed port: connection refused.
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	c = newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: closedURL, Model: "m", TimeoutSeconds: 30,
+	})
+	_, err = c.Complete(context.Background(), "s", "u")
+	if err == nil {
+		t.Fatal("Complete succeeded on a closed port; want an error")
+	}
+	if code := Reason(err); code != "connection refused" {
+		t.Errorf("Reason = %q, want connection refused (error %v)", code, err)
+	}
+
+	// Slow past the timeout.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+	}))
+	defer slow.Close()
+	c = newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: slow.URL, Model: "m", TimeoutSeconds: 1,
+	})
+	_, err = c.Complete(context.Background(), "s", "u")
+	if code := Reason(err); code != "timeout" {
+		t.Errorf("Reason = %q, want timeout (error %v)", code, err)
+	}
+
+	// A 500 keeps its status as the code.
+	s500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer s500.Close()
+	c = newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: s500.URL, Model: "m", TimeoutSeconds: 30,
+	})
+	_, err = c.Complete(context.Background(), "s", "u")
+	if code := Reason(err); code != "http 500" {
+		t.Errorf("Reason = %q, want http 500 (error %v)", code, err)
+	}
+
+	// A 2xx answer that is not usable JSON: bad response.
+	weird := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "not json at all")
+	}))
+	defer weird.Close()
+	c = newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: weird.URL, Model: "m", TimeoutSeconds: 30,
+	})
+	_, err = c.Complete(context.Background(), "s", "u")
+	if code := Reason(err); code != "bad response" {
+		t.Errorf("Reason = %q, want bad response (error %v)", code, err)
+	}
+
+	// A body over the cap: too large.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.CopyN(w, bytes.NewReader(make([]byte, 2*1024*1024)), 2*1024*1024)
+	}))
+	defer big.Close()
+	c = newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: big.URL, Model: "m", TimeoutSeconds: 30,
+	})
+	_, err = c.Complete(context.Background(), "s", "u")
+	if code := Reason(err); code != "too large" {
+		t.Errorf("Reason = %q, want too large (error %v)", code, err)
+	}
+}
+
+// TestCompleteLoopbackAtDial (Codex review E.7): with allow_remote
+// off, the check happens at dial time on where the hostname
+// resolves, not on how it is spelled: a resolution to a non-loopback
+// address is refused before any connection is made; a loopback
+// resolution goes through. The resolver is a test hook, not real DNS.
+func TestCompleteLoopbackAtDial(t *testing.T) {
+	cases := []struct {
+		name     string
+		resolved netip.Addr
+		wantOK   bool
+	}{
+		{"non-loopback resolution refused", netip.MustParseAddr("93.184.216.34"), false},
+		{"loopback resolution accepted", netip.MustParseAddr("127.0.0.1"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&hits, 1)
+				respond(t, w, `{"a":1}`)
+			}))
+			defer srv.Close()
+			old := loopbackLookup
+			loopbackLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return []netip.Addr{tc.resolved}, nil
+			}
+			t.Cleanup(func() { loopbackLookup = old })
+
+			c := newClient(t, store.ModelConfig{
+				Enabled: true, BaseURL: srv.URL, Model: "m", TimeoutSeconds: 30,
+			})
+			out, err := c.Complete(context.Background(), "s", "u")
+			switch {
+			case tc.wantOK:
+				if err != nil {
+					t.Fatalf("Complete: %v, want success", err)
+				}
+				if out != `{"a":1}` {
+					t.Errorf("Complete = %q, want the answer", out)
+				}
+				if atomic.LoadInt32(&hits) != 1 {
+					t.Errorf("the endpoint saw %d request(s), want 1", hits)
+				}
+			default:
+				if err == nil {
+					t.Fatal("Complete succeeded to a non-loopback resolution; want a refusal at dial time")
+				}
+				if atomic.LoadInt32(&hits) != 0 {
+					t.Errorf("the endpoint saw %d request(s), want 0 (no connection was made)", hits)
+				}
+				if code := Reason(err); code != "other" {
+					t.Errorf("Reason = %q, want other", code)
+				}
+			}
+		})
 	}
 }

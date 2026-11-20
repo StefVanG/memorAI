@@ -2062,6 +2062,9 @@ func runMine(rest []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "mine: summarized %d\n", rep.Summarized)
 	fmt.Fprintf(stdout, "mine: failed %d\n", rep.Failed)
 	fmt.Fprintf(stdout, "mine: skipped %d\n", rep.Skipped)
+	if rep.Waiting > 0 {
+		fmt.Fprintf(stdout, "mine: waiting for review %d\n", rep.Waiting)
+	}
 	fmt.Fprintf(stdout, "mine: requests %d\n", rep.Requests)
 	fmt.Fprintf(stdout, "mine: candidates %d\n", rep.Candidates)
 	if rep.Invalid > 0 {
@@ -2109,8 +2112,12 @@ func runMinePause(rest []string, stdout, stderr io.Writer) int {
 // proposed, approved, rejected, open — and the confirmed rate, the
 // FLAGGED mark when the batch is flagged. The flag is a fact about
 // the batch, so it shows whether or not the batch is cleared; the
-// cleared flag only lifts the hold on the open items and on new runs.
-// A read-only command: it works with the model block off or on.
+// cleared flag only lifts the hold on the open items and on new
+// runs, so a cleared batch keeps the mark with ", cleared"
+// appended. A batch with no decided item prints "confirmed -": a
+// 0% would read as "everything was rejected" while nothing was
+// decided yet. A read-only command: it works with the model block
+// off or on.
 func runMineReport(rest []string, stdout, stderr io.Writer) int {
 	if len(rest) != 1 {
 		return usageErr(stderr,
@@ -2138,10 +2145,17 @@ func runMineReport(rest []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	for _, b := range batches {
-		line := fmt.Sprintf("batch %d: %d proposed, %d approved, %d rejected, %d open, confirmed %d%%",
-			b.ID, b.Proposed, b.Approved, b.Rejected, b.Open, b.ConfirmedPct())
+		confirmed := fmt.Sprintf("%d%%", b.ConfirmedPct())
+		if b.Approved+b.Rejected == 0 {
+			confirmed = "-"
+		}
+		line := fmt.Sprintf("batch %d: %d proposed, %d approved, %d rejected, %d open, confirmed %s",
+			b.ID, b.Proposed, b.Approved, b.Rejected, b.Open, confirmed)
 		if b.Flagged {
 			line += ", FLAGGED"
+			if b.Cleared {
+				line += ", cleared"
+			}
 		}
 		fmt.Fprintln(stdout, line)
 	}

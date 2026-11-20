@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/model"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
@@ -74,11 +75,18 @@ type MineOptions struct {
 // the run wrote and the requests it sent; a session that is
 // unchanged since the last run (its digest stored, its state
 // summarized or skipped) is left alone and counts under nothing.
+// Waiting counts the grown sessions whose summary still has an open
+// proposal: they are skipped without a request and without a row
+// write (the session stays eligible), so the re-mine after the
+// decision does not spend a request that would be thrown away.
 // Batch is the batch the run's rows belong to: 1 + the highest batch
-// stored, for a run that sent at least one request (fixed at the
-// first request; rows written before it carry 0), 0 for a run that
-// sent none. Stopped names the early stop, when there is one:
-// interrupted, until reached, paused, max sessions reached,
+// stored (the pass2 rows and the review items' batches), for a run
+// that sent at least one request (fixed at the first request; rows
+// written before it carry 0), 0 for a run that sent none. Stopped
+// names the early stop, when there is one: interrupted, until
+// reached, paused, pause unreadable (the pause flag could not be
+// read: the run fails closed), model timeout (a request timed out:
+// the later requests would only time out too), max sessions reached,
 // queue full (the mined queue at its cap: no more model time spent
 // on sessions whose proposals would fit no slot), or
 // model keeps failing: <the last reason>.
@@ -88,6 +96,7 @@ type MineReport struct {
 	Summarized       int
 	Failed           int
 	Skipped          int
+	Waiting          int // summary under review: no request, no row, stays eligible
 	Requests         int
 	Candidates       int
 	Invalid          int
@@ -132,19 +141,28 @@ type pass2Row struct {
 //     no user turns; more windows than max_windows is skipped with
 //     reason too long, counted and shown, never cut silently), one
 //     Complete per window, one merge Complete when there is more
-//     than one window, ParseResult / ParseMerge, then secrets.Clean
-//     on every model string (added to the dropped counts), and the
-//     result turned into review candidates by ProposeTx.
+//     than one window, ParseResult / ParseMerge (which clean every
+//     model string before cutting it, the dropped spans added to
+//     the counts), and the result turned into review candidates by
+//     ProposeTx. A grown session whose summary still has an open
+//     proposal is skipped before its first request, without a row
+//     write (stays eligible, counted under waiting); a session the
+//     re-parse does not give back under the eligible fingerprint is
+//     skipped with reason changed during run.
 //   - Commit per session: the pass2 row is written in the same
 //     db.Write as the session's proposals, so a stop mid-session
 //     leaves nothing behind and the session is re-done.
 //   - Failures: an error from Complete or the parser makes the
-//     session failed with that reason and the job goes on; three
-//     failed sessions in a row stop it with
-//     model keeps failing: <the last reason>.
+//     session failed with the fixed diagnostic code (the model
+//     errors map to a small stable set; the parser's own invalid
+//     codes stay) and the job goes on; a request that times out
+//     stops the run at once with model timeout (the later requests
+//     would only time out too), and three failed sessions in a row
+//     stop it with model keeps failing: <the last reason>.
 //   - Stops: before each request, the job checks the context,
 //     opt.Until and the settings key mine_paused (read from the
-//     database each time); it stops after MaxSessions sessions
+//     database each time; an unreadable key stops the run: pause
+//     unreadable, fail closed); it stops after MaxSessions sessions
 //     (default 20). It also stops before a session's first request
 //     when the mined queue is at its cap, and a session whose
 //     ProposeTx does not fit in the remaining slots rolls its whole
@@ -275,8 +293,16 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 
 		meta, found := winners[cov.Source]
 		if !found {
-			// The file is gone (or a root could not be read): the
-			// session is skipped and counted, never cut silently.
+			// The file is gone (or a root could not be read). A
+			// session already recorded as skipped/source-gone is
+			// left alone — no row write, no count: it must not eat
+			// the run's --max budget on every run, and it is
+			// eligible again when the file comes back.
+			if old, ok := stored[cov.Source]; ok && old.State == "skipped" && old.Reason == "source-gone" {
+				continue
+			}
+			// The session is skipped and counted, never cut
+			// silently.
 			if err := skip(lastDigest(stored, cov), "source-gone"); err != nil {
 				return rep, err
 			}
@@ -292,9 +318,11 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			continue
 		}
 		if old, ok := stored[cov.Source]; ok && old.Digest == meta.digest &&
-			(old.State == "summarized" || old.State == "skipped") {
+			(old.State == "summarized" || (old.State == "skipped" && old.Reason != "source-gone")) {
 			// Unchanged and already in a terminal state: no
-			// request, no write, nothing counted.
+			// request, no write, nothing counted. A skipped row
+			// whose reason is source-gone is not terminal here:
+			// the file is back and the session is eligible again.
 			continue
 		}
 		s, err := meta.adapter.Parse(meta.path)
@@ -303,6 +331,16 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			// re-parse failure means it changed under the run.
 			// Skipped once, like an unparseable file.
 			if err := skip(lastDigest(stored, cov), err.Error()); err != nil {
+				return rep, err
+			}
+			continue
+		}
+		if reason := eligibleMismatch(cov.Source, s); reason != "" {
+			// The re-parse did not give back the eligible
+			// session: the file changed under the run, and the
+			// parsed session is not what the eligibility was
+			// decided for. Skipped with the reason, no request.
+			if err := skip(s.Digest, reason); err != nil {
 				return rep, err
 			}
 			continue
@@ -335,6 +373,29 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			rep.DroppedCertain += row.DroppedCertain
 			rep.DroppedUncertain += row.DroppedUncertain
 			failedInARow = 0
+			continue
+		}
+
+		scope, err := sessionScope(d, s.CWD)
+		if err != nil {
+			return rep, err
+		}
+
+		// A grown session whose summary still has an open proposal:
+		// the proposal step would no-op on it (a pending decision is
+		// not swapped out), while this run would still spend a
+		// request and write the new digest — the new summary lost
+		// until the next growth. Skip without a request and without
+		// touching the pass2 row: the session stays eligible, the
+		// re-mine after the decision does the work.
+		var openSummary int
+		if err := d.SQL().QueryRow(
+			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
+			"note", summaryKey(s), scope).Scan(&openSummary); err != nil {
+			return rep, err
+		}
+		if openSummary > 0 {
+			rep.Waiting++
 			continue
 		}
 
@@ -393,15 +454,26 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			// here on, whatever the answer.
 			fixBatch()
 			if err != nil {
-				stop, werr := fail(err.Error())
+				// The stored reason is the fixed code, never the
+				// raw error (model output may ride in it).
+				stop, werr := fail(model.Reason(err))
 				if werr != nil || stop {
 					return rep, werr
+				}
+				if errors.Is(err, model.ErrTimeout) {
+					// A slow local model will only slow the later
+					// requests too: the run stops after this one
+					// failure.
+					rep.Stopped = "model timeout"
+					return rep, nil
 				}
 				windowFailed = true
 				break
 			}
-			res, inv, err := ParseResult(raw, w)
+			res, inv, drop, err := ParseResult(raw, w)
 			if err != nil {
+				// The parser's own invalid codes stay the reason
+				// (unparseable model output, empty summary, ...).
 				stop, werr := fail(err.Error())
 				if werr != nil || stop {
 					return rep, werr
@@ -409,22 +481,11 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 				windowFailed = true
 				break
 			}
-			// Every model string passes the secret cleaning before
-			// it is stored or proposed (design §8): the model may
-			// echo a span.
-			resSummary, dt := secrets.Clean(res.Summary)
-			res.Summary = resSummary
-			row.DroppedCertain += dt.Certain
-			row.DroppedUncertain += dt.Uncertain
-			for j := range res.Items {
-				it := &res.Items[j]
-				t, dt := secrets.Clean(it.Text)
-				r, dt2 := secrets.Clean(it.Reason)
-				o, dt3 := secrets.Clean(it.Outcome)
-				it.Text, it.Reason, it.Outcome = t, r, o
-				row.DroppedCertain += dt.Certain + dt2.Certain + dt3.Certain
-				row.DroppedUncertain += dt.Uncertain + dt2.Uncertain + dt3.Uncertain
-			}
+			// The parser cleaned every model string before cutting
+			// it (design §8): the model may echo a span, and a cut
+			// must not split the cleaning.
+			row.DroppedCertain += drop.Certain
+			row.DroppedUncertain += drop.Uncertain
 			for k, n := range inv {
 				sessInv[k] += n
 			}
@@ -455,9 +516,13 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			row.Requests = sessReqs
 			fixBatch()
 			if err != nil {
-				stop, werr := fail(err.Error())
+				stop, werr := fail(model.Reason(err))
 				if werr != nil || stop {
 					return rep, werr
+				}
+				if errors.Is(err, model.ErrTimeout) {
+					rep.Stopped = "model timeout"
+					return rep, nil
 				}
 				continue
 			}
@@ -473,7 +538,8 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 					}
 				}
 			}
-			finalSummary, finalLines, err = ParseMerge(raw, allLines)
+			var dropM secrets.Dropped
+			finalSummary, finalLines, dropM, err = ParseMerge(raw, allLines)
 			if err != nil {
 				stop, werr := fail(err.Error())
 				if werr != nil || stop {
@@ -481,19 +547,13 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 				}
 				continue
 			}
-			cleaned, dt := secrets.Clean(finalSummary)
-			finalSummary = cleaned
-			row.DroppedCertain += dt.Certain
-			row.DroppedUncertain += dt.Uncertain
+			row.DroppedCertain += dropM.Certain
+			row.DroppedUncertain += dropM.Uncertain
 		}
 
 		res := Result{Summary: finalSummary, SummaryLines: finalLines}
 		for _, r := range windowResults {
 			res.Items = append(res.Items, r.Items...)
-		}
-		scope, err := sessionScope(d, s.CWD)
-		if err != nil {
-			return rep, err
 		}
 		row.State = "summarized"
 		row.Invalid = sumInvalid(sessInv)
@@ -719,7 +779,10 @@ func flagStop(b Batch) string {
 // request, when there is one: the context (the run was cancelled),
 // the deadline (opt.Until passed), or the pause (the settings key,
 // read from the database each time, so memorai mine pause from
-// another shell stops new requests at once).
+// another shell stops new requests at once). The pause flag is the
+// user's stop control, so an unreadable flag fails the run closed:
+// it stops with pause unreadable, rather than send the next request
+// while the pause cannot be checked.
 func stopped(ctx context.Context, until time.Time, d *db.DB, now func() time.Time) (bool, string) {
 	if ctx.Err() != nil {
 		return true, "interrupted"
@@ -727,10 +790,26 @@ func stopped(ctx context.Context, until time.Time, d *db.DB, now func() time.Tim
 	if !until.IsZero() && !now().Before(until) {
 		return true, "until reached"
 	}
-	if v, err := settingOf(d.SQL(), pausedKey); err == nil && v != "" {
+	v, err := settingOf(d.SQL(), pausedKey)
+	if err != nil {
+		return true, "pause unreadable"
+	}
+	if v != "" {
 		return true, "paused"
 	}
 	return false, ""
+}
+
+// eligibleMismatch is the reason the eligible session and the
+// session the run re-parsed are not the same, when they differ: the
+// re-parse read a file the eligibility was decided for in another
+// form, and the parsed session must not be mined under the eligible
+// row. Empty when they are the same.
+func eligibleMismatch(source string, s history.Session) string {
+	if s.Fingerprint() != source {
+		return "changed during run"
+	}
+	return ""
 }
 
 // mergeInput renders the merge request's user message: each window's
@@ -825,12 +904,23 @@ func readPass2(d *db.DB) (map[string]pass2Row, error) {
 	return out, nil
 }
 
-// maxPass2Batch is the highest batch stored in the pass-2 table, 0
-// for an empty one.
+// maxPass2Batch is the highest stored batch id, 0 for none: the
+// maximum over the pass-2 table and the review items' batches. A
+// pass2 row rewritten by a no-request run carries batch 0, so the
+// pass2 table alone can under-report the ids in use — a batch id is
+// owned by the items it proposed as much as by the run's rows, and
+// reusing one would mix two runs' quality.
 func maxPass2Batch(d *db.DB) (int, error) {
 	var n int
 	if err := d.SQL().QueryRow(`SELECT COALESCE(MAX(batch), 0) FROM pass2`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("memorai: read pass2 batches: %w", err)
+	}
+	var m int
+	if err := d.SQL().QueryRow(`SELECT COALESCE(MAX(batch), 0) FROM review_items`).Scan(&m); err != nil {
+		return 0, fmt.Errorf("memorai: read the review items' batches: %w", err)
+	}
+	if m > n {
+		return m, nil
 	}
 	return n, nil
 }

@@ -2336,7 +2336,21 @@ func TestMineQualityCLI(t *testing.T) {
 		}
 	}
 
-	// The cleared batch holds nothing: mine runs again, no stop.
+	// A session that starts after the clear: pass-1 must backfill it
+	// before mine can see it; its summary opens the next batch (2).
+	body := qualityLine(strings.Repeat("c", 32), "33333333-0000-4000-8000-000000000003",
+		"2026-01-03T09:00:00.000Z", "fix the parser please") + "\n"
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "claude", "qc.jsonl"), []byte(body), 0o644); err != nil {
+		t.Fatalf("write qc.jsonl: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("backfill of the third session exited %d: %s", rc, errOut.String())
+	}
+
+	// The cleared batch is not re-mined: one new request for the new
+	// session, no stop.
 	out.Reset()
 	errOut.Reset()
 	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
@@ -2345,7 +2359,97 @@ func TestMineQualityCLI(t *testing.T) {
 	if strings.Contains(out.String(), "flagged") {
 		t.Errorf("cleared batch still stops mine:\n%s", out.String())
 	}
-	if got := atomic.LoadInt32(&requests); got != sent {
-		t.Errorf("requests = %d, want %d (nothing re-mined)", got, sent)
+	if got := atomic.LoadInt32(&requests); got != sent+1 {
+		t.Errorf("requests = %d, want %d (one new session, the old ones unchanged)", got, sent+1)
+	}
+
+	// The final report: the cleared flagged batch keeps its mark with
+	// "cleared" appended; the new batch has no decided items, so its
+	// confirmed column is "-".
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine", "report"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine report after clear exited %d: %s", rc, errOut.String())
+	}
+	wantFinal := "batch 1: 2 proposed, 1 approved, 1 rejected, 0 open, confirmed 50%, FLAGGED, cleared\n" +
+		"batch 2: 1 proposed, 0 approved, 0 rejected, 1 open, confirmed -\n"
+	if out.String() != wantFinal {
+		t.Errorf("final mine report output = %q, want %q", out.String(), wantFinal)
+	}
+}
+
+// TestMineWaitingPrintsLine: a session that grows while its summary is
+// still open spends no new request; the run reports the waiting
+// counter on stdout instead (Codex review E.10).
+func TestMineWaitingPrintsLine(t *testing.T) {
+	home, now := historySurveyHome(t)
+	entries, err := os.ReadDir(filepath.Join(os.Getenv("HOME"), "claude"))
+	if err != nil {
+		t.Fatalf("read the claude root: %v", err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(os.Getenv("HOME"), "claude", e.Name())); err != nil {
+			t.Fatalf("clear the claude root: %v", err)
+		}
+	}
+	sid := strings.Repeat("a", 32)
+	qualityLine := func(uuid, ts, text string) string {
+		return fmt.Sprintf(
+			`{"type":"user","sessionId":%q,"uuid":%q,"parentUuid":"","timestamp":%q,`+
+				`"cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325",`+
+				`"message":{"role":"user","content":%q}}`, sid, uuid, ts, text)
+	}
+	body := qualityLine("11111111-0000-4000-8000-000000000001", "2026-01-02T09:00:00.000Z",
+		"fix the parser please") + "\n"
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "claude", "qa.jsonl"), []byte(body), 0o644); err != nil {
+		t.Fatalf("write qa.jsonl: %v", err)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	const modelBody = `{"choices":[{"message":{"content":"{\"summary\":\"They wanted a parser fix and chose sqlite\",\"summary_lines\":[1],\"items\":[]}"}}]}`
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, modelBody)
+	}))
+	t.Cleanup(srv.Close)
+	cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+	cfg.Model = store.ModelConfig{
+		Enabled: true, BaseURL: srv.URL, Model: "test",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	writeConfigFile(t, home, cfg)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("backfill exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if got := atomic.LoadInt32(&requests); got != 1 {
+		t.Fatalf("requests = %d, want 1 (the first mine): %s", got, out.String())
+	}
+	// Grow the session while its summary stays open: the re-mine must
+	// not send a request and must report the waiting counter.
+	body += qualityLine("22222222-0000-4000-8000-000000000002", "2026-01-02T10:00:00.000Z",
+		"and now the tests pass") + "\n"
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "claude", "qa.jsonl"), []byte(body), 0o644); err != nil {
+		t.Fatalf("grow qa.jsonl: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine after grow exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if got := atomic.LoadInt32(&requests); got != 1 {
+		t.Errorf("requests = %d, want 1 (the grown session waits for the review)", got)
+	}
+	if !strings.Contains(out.String(), "mine: waiting for review 1") {
+		t.Errorf("mine after grow lacks the waiting line:\n%s", out.String())
 	}
 }

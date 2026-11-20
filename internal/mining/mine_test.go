@@ -24,6 +24,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/model"
+	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -314,6 +315,16 @@ func TestMineSkipsUnchangedAndRedoesGrown(t *testing.T) {
 		t.Errorf("run 2 changed the pass2 table")
 	}
 
+	// Decide a's open summary before the re-mine: a grown session
+	// whose summary is still under review waits for the decision
+	// instead of spending a request that the proposal step would
+	// throw away (Codex review E.10).
+	for _, it := range openReviewItems(t, d) {
+		if err := review.Approve(d, "user", "checked the quotes", it.ID, mineNow); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+	}
+
 	// Grow session a: a new user turn, then the backfill updates its
 	// coverage row.
 	appendSessionLine(t, root, "a.jsonl", strings.Repeat("a", 32),
@@ -599,6 +610,15 @@ func TestMineGrownWithoutBackfill(t *testing.T) {
 	}
 	covBefore := coverageRows(t, d)
 	cfg.Model.BaseURL = m.srv.URL
+
+	// Decide the open summaries before the re-mine: a grown session
+	// whose summary is still under review waits for the decision
+	// instead of spending a request (Codex review E.10).
+	for _, it := range openReviewItems(t, d) {
+		if err := review.Approve(d, "user", "checked the quotes", it.ID, mineNow); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+	}
 
 	appendSessionLine(t, root, "a.jsonl", strings.Repeat("a", 32),
 		"11111111-0000-4000-8000-0000000000bb", "2026-01-02T09:06:00.000Z",

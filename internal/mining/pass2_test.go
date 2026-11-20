@@ -211,7 +211,7 @@ func TestParseResultStrict(t *testing.T) {
   ]}`
 	raw := "Here is what I found:\n```json\n" + obj + "\n```\ndone\n"
 
-	res, inv, err := ParseResult(raw, w)
+	res, inv, _, err := ParseResult(raw, w)
 	if err != nil {
 		t.Fatalf("ParseResult: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestParseResultStrict(t *testing.T) {
 	// A summary that cites no line in the window falls back to the
 	// window's first user line.
 	raw2 := `{"summary": "They chose sqlite", "summary_lines": [9, 8], "items": []}`
-	res, _, err = ParseResult(raw2, w)
+	res, _, _, err = ParseResult(raw2, w)
 	if err != nil {
 		t.Fatalf("ParseResult (fallback): %v", err)
 	}
@@ -253,7 +253,7 @@ func TestParseResultStrict(t *testing.T) {
 
 	// A 800-char summary is cut to 600.
 	longSummary := `{"summary": "` + strings.Repeat("word ", 160) + `", "summary_lines": [1], "items": []}`
-	res, _, err = ParseResult(longSummary, w)
+	res, _, _, err = ParseResult(longSummary, w)
 	if err != nil {
 		t.Fatalf("ParseResult (long summary): %v", err)
 	}
@@ -265,7 +265,7 @@ func TestParseResultStrict(t *testing.T) {
 		"non-JSON": "no json here at all",
 		"unclosed": `{"summary": "x"`,
 	} {
-		_, _, err := ParseResult(raw, w)
+		_, _, _, err := ParseResult(raw, w)
 		if err == nil || err.Error() != "unparseable model output" {
 			t.Errorf("ParseResult(%s) err = %v, want unparseable model output", name, err)
 		}
@@ -275,7 +275,7 @@ func TestParseResultStrict(t *testing.T) {
 		"blank summary": `{"summary": "   ", "summary_lines": [1], "items": []}`,
 		"empty object":  `{}`,
 	} {
-		_, _, err := ParseResult(raw, w)
+		_, _, _, err := ParseResult(raw, w)
 		if err == nil || err.Error() != "empty summary" {
 			t.Errorf("ParseResult(%s) err = %v, want empty summary", name, err)
 		}
@@ -287,7 +287,7 @@ func TestParseResultStrict(t *testing.T) {
 func TestParseMerge(t *testing.T) {
 	allLines := []int{1, 2, 3}
 	raw := "Summary:\n```json\n{\"summary\": \"They tried the cache and chose sqlite\", \"summary_lines\": [1, 9]}\n```\n"
-	s, sl, err := ParseMerge(raw, allLines)
+	s, sl, _, err := ParseMerge(raw, allLines)
 	if err != nil {
 		t.Fatalf("ParseMerge: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestParseMerge(t *testing.T) {
 	}
 
 	// No usable line: the windows' first line.
-	s, sl, err = ParseMerge(`{"summary": "x", "summary_lines": [9]}`, allLines)
+	s, sl, _, err = ParseMerge(`{"summary": "x", "summary_lines": [9]}`, allLines)
 	if err != nil {
 		t.Fatalf("ParseMerge (fallback): %v", err)
 	}
@@ -307,7 +307,7 @@ func TestParseMerge(t *testing.T) {
 		t.Errorf("lines = %v, want %v (the windows' first line)", sl, want)
 	}
 
-	_, _, err = ParseMerge("no json here", allLines)
+	_, _, _, err = ParseMerge("no json here", allLines)
 	if err == nil || err.Error() != "unparseable model output" {
 		t.Errorf("ParseMerge (non-JSON) err = %v, want unparseable model output", err)
 	}
@@ -315,7 +315,7 @@ func TestParseMerge(t *testing.T) {
 		"blank summary": `{"summary": "  ", "summary_lines": [1]}`,
 		"empty object":  `{}`,
 	} {
-		_, _, err := ParseMerge(raw, allLines)
+		_, _, _, err := ParseMerge(raw, allLines)
 		if err == nil || err.Error() != "empty summary" {
 			t.Errorf("ParseMerge(%s) err = %v, want empty summary", name, err)
 		}

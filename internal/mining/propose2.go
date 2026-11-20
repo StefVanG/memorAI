@@ -125,11 +125,51 @@ func ProposeTx(tx *sql.Tx, cfg store.Config, s history.Session, scope string, re
 		cands = append(cands, cand{rec, hash, oc})
 	}
 
+	// In-run dedupe: every candidate was classified before any
+	// insert, so a collision the database checks only see against
+	// the stored state must be resolved here or the second write
+	// hits a unique constraint and aborts the whole session (Codex
+	// review E.11). Two windows that answer with the same item give
+	// the same hash — the first is kept, the later ones are dropped
+	// entirely (the kept one's mined row already covers the hash).
+	// Two different items that land on the same short key (a
+	// six-hex suffix or slug collision) are handled like the
+	// database check in minedCheckIn: the first to the key keeps it,
+	// the next moves to the full-digest key — and a key occupied in
+	// the database, or already taken in this run, is a duplicate.
+	seenHash := map[string]bool{}
+	claimedKey := map[string]bool{}
+	kept := cands[:0]
+	for _, c := range cands {
+		if seenHash[c.hash] {
+			continue
+		}
+		seenHash[c.hash] = true
+		if c.oc == candProposed && claimedKey[c.rec.Key] {
+			fallback := minedKeyFull(c.rec.Key, c.hash)
+			occ, err := keyOccupiedIn(tx, c.rec.Kind, fallback, c.rec.Scope)
+			if err != nil {
+				return 0, nil, err
+			}
+			if occ || claimedKey[fallback] {
+				c.oc = candDuplicate
+			} else {
+				c.rec.Key = fallback
+			}
+		}
+		if c.oc == candProposed {
+			claimedKey[c.rec.Key] = true
+		}
+		kept = append(kept, c)
+	}
+	cands = kept
+
 	// The queue cap, for the whole session: when the candidates do
 	// not all fit in the remaining slots, the caller rolls the
 	// session's transaction back and stops the run. The check runs
 	// on the state the transaction sees, so the inserts it guards
-	// cannot race it.
+	// cannot race it — and it counts the deduped candidates, the
+	// repeated item needs one slot, not one per window that said it.
 	var open int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM mined WHERE state='open'`).Scan(&open); err != nil {
 		return 0, nil, fmt.Errorf("mining: read the mined queue: %w", err)
