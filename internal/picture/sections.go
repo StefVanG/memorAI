@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/resolve"
@@ -21,7 +22,9 @@ import (
 )
 
 // The limits of the shared picture (spec 2026-11-20, §7): they keep
-// reading the picture far cheaper than reading the code.
+// reading the picture far cheaper than reading the code. The lengths
+// count characters (runes), not bytes: accented text must not hit
+// the cap early.
 const (
 	maxSectionTitleLen = 80
 	maxSectionTextLen  = 2000
@@ -230,9 +233,9 @@ func applySection(tx *sql.Tx, repo, writer, head, nowStr string, m RepoMap, top 
 	text, dText := secrets.Clean(s.Text)
 	rep.DroppedCertain += dTitle.Certain + dText.Certain
 	rep.DroppedUncertain += dTitle.Uncertain + dText.Uncertain
-	if len(title) > maxSectionTitleLen {
+	if utf8.RuneCountInString(title) > maxSectionTitleLen {
 		return db.Event{}, fmt.Errorf("memorai: section %q: title is %d characters after cleaning; the cap is %d",
-			title, len(title), maxSectionTitleLen)
+			title, utf8.RuneCountInString(title), maxSectionTitleLen)
 	}
 
 	// The current row is read inside the write transaction, not
@@ -263,9 +266,9 @@ func applySection(tx *sql.Tx, repo, writer, head, nowStr string, m RepoMap, top 
 		}, nil
 	}
 
-	if len(text) > maxSectionTextLen {
+	if utf8.RuneCountInString(text) > maxSectionTextLen {
 		return db.Event{}, fmt.Errorf("memorai: section %q: text is %d characters after cleaning; the cap is %d",
-			title, len(text), maxSectionTextLen)
+			title, utf8.RuneCountInString(text), maxSectionTextLen)
 	}
 	if len(s.Files) == 0 {
 		return db.Event{}, fmt.Errorf("memorai: section %q: a section is bound to at least one file", title)
@@ -462,26 +465,125 @@ func sectionAuditJSON(a sectionAudit) string {
 // backtickRe is one backtick-quoted span of the section text.
 var backtickRe = regexp.MustCompile("`([^`]+)`")
 
-// goIdentRe matches, after a trailing "()" is stripped, a Go
-// identifier or a qualified one (Recv.Method): the shapes the map
-// can check.
-var goIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
+// identRe is one Go identifier (no package prefix).
+var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// unknownIdentifiers returns one warning line per backticked Go
-// identifier in text the checkout's map does not know: a file or
-// symbol the section named that is not in the code (spec §5).
-// Warnings, not errors: the section is stored, the writer is told.
+// fileExtRe is a file-name extension tail: a dot, then 1 to 5
+// lowercase letters or digits (map.go, README.md, a/b.py).
+var fileExtRe = regexp.MustCompile(`\.[a-z0-9]{1,5}$`)
+
+// unknownIdentifiers returns one warning line per backticked span in
+// text the checkout's map can tell is wrong: a file name (a "/" or a
+// .ext tail) the checkout does not track; an X.Y span whose X is a
+// repo package (a directory base name of tracked .go files) or a
+// type the map knows, and whose Y is neither a symbol of that
+// package's directory nor a method of the type; or a single
+// identifier with an uppercase letter and no "_". Spans the map
+// cannot tell about (standard library, lowercase words, ALL_CAPS
+// constants) produce no warning: a writer who hears mostly noise
+// learns to ignore the one signal that catches a slip. Warnings, not
+// errors: the section is stored, the writer is told.
 func unknownIdentifiers(m RepoMap, title, text string) []string {
+	// What the map can tell, built once from the checkout: the
+	// tracked paths, and the base names of the directories that
+	// hold tracked .go files (the repo's packages).
+	tracked := make(map[string]bool, len(m.Files))
+	packages := make(map[string]bool)
+	for _, f := range m.Files {
+		tracked[f.Path] = true
+		if strings.HasSuffix(f.Path, ".go") {
+			packages[filepath.Base(f.Package)] = true
+		}
+	}
+
 	var out []string
 	seen := map[string]bool{}
-	for _, span := range backtickRe.FindAllStringSubmatch(text, -1) {
-		ident := strings.TrimSpace(span[1])
-		ident = strings.TrimSuffix(ident, "()")
-		if !goIdentRe.MatchString(ident) || seen[ident] || m.Knows(ident) {
+	for _, match := range backtickRe.FindAllStringSubmatch(text, -1) {
+		span := strings.TrimSpace(match[1])
+		span = strings.TrimSuffix(span, "()")
+		if seen[span] {
 			continue
 		}
-		seen[ident] = true
-		out = append(out, fmt.Sprintf("section %q: %s is not a Go identifier this checkout's map knows", title, ident))
+		seen[span] = true
+
+		if strings.Contains(span, "/") || fileExtRe.MatchString(span) {
+			// A file name: the checkout must track it, exactly or
+			// under any directory (map.go == picture/map.go).
+			known := tracked[span]
+			for p := range tracked {
+				if strings.HasSuffix(p, "/"+span) {
+					known = true
+					break
+				}
+			}
+			if !known {
+				out = append(out, fmt.Sprintf("section %q: %s is not a file of this checkout", title, span))
+			}
+			continue
+		}
+
+		if i := strings.IndexByte(span, '.'); i > 0 && i < len(span)-1 {
+			// X.Y, both identifier-shaped: checked only if X is a
+			// repo package or a type the map knows — otherwise
+			// (filepath, a local variable) the map cannot tell,
+			// so no warning. Then Y must be a symbol of that
+			// package's directory, or a method of that type.
+			x, y := span[:i], span[i+1:]
+			if !identRe.MatchString(x) || !identRe.MatchString(y) {
+				continue
+			}
+			if !packages[x] && !m.knowsType(x) {
+				continue
+			}
+			known := m.Knows(span) || (packages[x] && m.packageSymbol(x, y))
+			if !known {
+				out = append(out, fmt.Sprintf("section %q: %s is not a Go identifier this checkout's map knows", title, span))
+			}
+			continue
+		}
+
+		// A single identifier: checked only if it contains an
+		// uppercase letter and no "_" — lowercase words (current)
+		// and ALL_CAPS / underscore names (O_NOFOLLOW) are values
+		// and system constants, not code the map indexes.
+		if identRe.MatchString(span) &&
+			strings.ContainsAny(span, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") &&
+			!strings.Contains(span, "_") {
+			if !m.Knows(span) {
+				out = append(out, fmt.Sprintf("section %q: %s is not a Go identifier this checkout's map knows", title, span))
+			}
+		}
 	}
 	return out
+}
+
+// knowsType reports whether the map indexes a top-level type named
+// name: one half of the gate that lets an X.Y span be checked when
+// X is a type (the other being a repo package).
+func (m RepoMap) knowsType(name string) bool {
+	for _, f := range m.Files {
+		for _, s := range f.Symbols {
+			if s.Kind == "type" && s.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// packageSymbol reports whether a file in a directory whose base
+// name is pkg carries a symbol named name (any kind, including
+// methods and consts).
+func (m RepoMap) packageSymbol(pkg, name string) bool {
+	for _, f := range m.Files {
+		if filepath.Base(f.Package) != pkg {
+			continue
+		}
+		for _, s := range f.Symbols {
+			if s.Name == name {
+				return true
+			}
+		}
+	}
+	return false
 }

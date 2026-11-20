@@ -437,6 +437,67 @@ func (c *Counter) Inc() { c.n++ }
 	}
 }
 
+func TestMapKnowsConstsAndVars(t *testing.T) {
+	dir := t.TempDir()
+	src := `package main
+
+const (
+	renderMaxBytes = 24 << 10
+	maxGoFileSize  = 1 << 20
+)
+
+var sharedCounter int
+
+func Add(a, b int) int { return a + b }
+`
+	repo := newRepo(t, dir, map[string]string{"main.go": src})
+
+	m, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap: %v", err)
+	}
+
+	for _, name := range []string{"renderMaxBytes", "maxGoFileSize", "sharedCounter"} {
+		if !m.Knows(name) {
+			t.Errorf("Knows(%s) = false, want true: top-level consts and vars are indexed", name)
+		}
+	}
+
+	var mainEntry *FileEntry
+	for i := range m.Files {
+		if m.Files[i].Path == "main.go" {
+			mainEntry = &m.Files[i]
+		}
+	}
+	if mainEntry == nil {
+		t.Fatal("main.go not in map")
+	}
+	kinds, sigs := map[string]string{}, map[string]string{}
+	for _, s := range mainEntry.Symbols {
+		kinds[s.Name] = s.Kind
+		sigs[s.Name] = s.Signature
+	}
+	if kinds["renderMaxBytes"] != "const" || kinds["sharedCounter"] != "var" {
+		t.Errorf("kinds = %v, want const for renderMaxBytes and var for sharedCounter", kinds)
+	}
+	if sigs["renderMaxBytes"] != "const renderMaxBytes" || sigs["sharedCounter"] != "var sharedCounter" {
+		t.Errorf("signatures = %v, want \"const <name>\" / \"var <name>\"", sigs)
+	}
+
+	// Render prints no const/var line, and the symbol counts
+	// (level 2 "N symbols", level 3 per-package) exclude them: the
+	// map's size stays as measured in fixes H.
+	rendered := m.Render()
+	for _, line := range strings.Split(rendered, "\n") {
+		if strings.Contains(line, "const ") || strings.Contains(line, "var ") {
+			t.Errorf("Render prints a const/var line: %q", line)
+		}
+	}
+	if n := renderedSymbolCount(mainEntry.Symbols); n != 1 {
+		t.Errorf("renderedSymbolCount = %d, want 1 (only Add renders)", n)
+	}
+}
+
 // itoa is a minimal int-to-string for test file names (avoids importing
 // strconv just for this).
 func itoa(i int) string {

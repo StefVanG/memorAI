@@ -152,6 +152,9 @@ func (m RepoMap) Render() string {
 	for _, f := range m.Files {
 		fmt.Fprintf(&b, "%s (%d bytes, %s %s)\n", f.Path, f.Size, f.LastDate, f.LastCommit)
 		for _, s := range f.Symbols {
+			if s.Kind == "const" || s.Kind == "var" {
+				continue
+			}
 			fmt.Fprintf(&b, "  %s %s\n", s.Kind, s.Signature)
 		}
 	}
@@ -160,9 +163,22 @@ func (m RepoMap) Render() string {
 	}
 	b.Reset()
 	for _, f := range m.Files {
-		fmt.Fprintf(&b, "%s (%d bytes, %s %s, %d symbols)\n", f.Path, f.Size, f.LastDate, f.LastCommit, len(f.Symbols))
+		fmt.Fprintf(&b, "%s (%d bytes, %s %s, %d symbols)\n", f.Path, f.Size, f.LastDate, f.LastCommit, renderedSymbolCount(f.Symbols))
 	}
 	return b.String()
+}
+
+// renderedSymbolCount counts the symbols Render prints and counts:
+// consts and vars are indexed for Knows but never rendered, so the
+// map's size stays as measured in fixes H.
+func renderedSymbolCount(syms []Symbol) int {
+	n := 0
+	for _, s := range syms {
+		if s.Kind != "const" && s.Kind != "var" {
+			n++
+		}
+	}
+	return n
 }
 
 // baseReceiver extracts the receiver's base type name from a method
@@ -205,7 +221,7 @@ func renderSummary(b *strings.Builder, files []FileEntry) {
 			dirs[f.Package] = d
 		}
 		d.count++
-		d.symbols += len(f.Symbols)
+		d.symbols += renderedSymbolCount(f.Symbols)
 	}
 	var keys []string
 	for k := range dirs {
@@ -253,8 +269,20 @@ func goSymbols(absPath string) []Symbol {
 			syms = append(syms, Symbol{Kind: kind, Name: d.Name.Name, Signature: sig})
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
-				if ts, ok := spec.(*ast.TypeSpec); ok {
-					syms = append(syms, Symbol{Kind: "type", Name: ts.Name.Name, Signature: "type " + ts.Name.Name})
+				switch sp := spec.(type) {
+				case *ast.TypeSpec:
+					syms = append(syms, Symbol{Kind: "type", Name: sp.Name.Name, Signature: "type " + sp.Name.Name})
+				case *ast.ValueSpec:
+					// Top-level consts and vars are indexed for
+					// Knows but never rendered (see
+					// renderedSymbolCount).
+					kind := "var"
+					if d.Tok == token.CONST {
+						kind = "const"
+					}
+					for _, name := range sp.Names {
+						syms = append(syms, Symbol{Kind: kind, Name: name.Name, Signature: kind + " " + name.Name})
+					}
 				}
 			}
 		}

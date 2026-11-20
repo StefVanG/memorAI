@@ -474,6 +474,91 @@ func TestUpdateWarnsUnknownIdentifiers(t *testing.T) {
 	}
 }
 
+func TestUpdateWarningsAreQuiet(t *testing.T) {
+	repo := newRepo(t, t.TempDir(), map[string]string{
+		"resolve/resolve.go": "package resolve\n\nfunc OpenRegular() {}\n",
+		"picture/map.go": `package picture
+
+type RepoMap struct{}
+func (m RepoMap) Knows() bool { return true }
+const renderMaxBytes = 1
+func BuildMap() {}
+`,
+	})
+	d := store(t)
+
+	text := "The map lives in `picture/map.go` (also `map.go` from a subfolder); " +
+		"`quality.go` does not exist here. `resolve.OpenRegular` guards the bound " +
+		"files while `resolve.Missing` does not; `RepoMap.Knows` is real and " +
+		"`RepoMap.Nope` is not. The size cap is `renderMaxBytes`, `BuildMap()` " +
+		"computes it, and `Unknown`, `filepath.Clean`, `parser.ParseFile`, " +
+		"`O_NOFOLLOW` and `current` round out the trial's false alarms."
+	rep := mustUpdate(t, d, repo, "repo-test", []SectionInput{{
+		Title: "quiet trial", Text: text,
+		Files: []string{"picture/map.go"}, Read: []string{"picture/map.go"},
+	}})
+	if len(rep.Warnings) != 4 {
+		t.Fatalf("Warnings = %v, want exactly 4 (quality.go, resolve.Missing, RepoMap.Nope, Unknown)", rep.Warnings)
+	}
+	joined := strings.Join(rep.Warnings, "\n")
+	for _, want := range []string{"quality.go", "resolve.Missing", "RepoMap.Nope", "Unknown"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings %v miss %q", rep.Warnings, want)
+		}
+	}
+	for _, quiet := range []string{"map.go", "resolve.OpenRegular", "RepoMap.Knows",
+		"renderMaxBytes", "BuildMap", "filepath.Clean", "parser.ParseFile", "O_NOFOLLOW", "current"} {
+		if strings.Contains(joined, quiet) {
+			t.Errorf("warning for a span the map cannot tell: %q in %v", quiet, rep.Warnings)
+		}
+	}
+	if !strings.Contains(joined, "is not a file of this checkout") {
+		t.Errorf("warnings %v must name the missing file as such", rep.Warnings)
+	}
+
+	// The section is stored despite the warnings: they are not errors.
+	if n := currentCount(t, d, "repo-test"); n != 1 {
+		t.Errorf("Current has %d sections, want 1", n)
+	}
+}
+
+func TestUpdateLimitsCountCharacters(t *testing.T) {
+	repo := newRepo(t, t.TempDir(), map[string]string{"a.go": "package main\n"})
+	d := store(t)
+
+	// Text: 2,000 accented characters are 4,000 bytes; the byte count
+	// used to refuse them at half the cap.
+	mustUpdate(t, d, repo, "repo-test", []SectionInput{{
+		Title: "s", Text: strings.Repeat("è", 2000),
+		Files: []string{"a.go"}, Read: []string{"a.go"},
+	}})
+
+	// 2,001 characters are refused, naming the count.
+	_, err := Update(d, repo, "repo-test", "test", []SectionInput{{
+		Title: "s", Text: strings.Repeat("è", 2001),
+		Files: []string{"a.go"}, Read: []string{"a.go"},
+	}}, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "2001") {
+		t.Fatalf("2001-character text: error = %v, want refusal naming the count", err)
+	}
+
+	// Title: 80 characters (160 bytes) are accepted, 81 refused.
+	mustUpdate(t, d, repo, "repo-test", []SectionInput{{
+		Title: strings.Repeat("è", 80), Text: "t",
+		Files: []string{"a.go"}, Read: []string{"a.go"},
+	}})
+	_, err = Update(d, repo, "repo-test", "test", []SectionInput{{
+		Title: strings.Repeat("è", 81), Text: "t",
+		Files: []string{"a.go"}, Read: []string{"a.go"},
+	}}, time.Now())
+	if err == nil {
+		t.Fatal("an 81-character title was accepted; it must be refused")
+	}
+	if n := currentCount(t, d, "repo-test"); n != 2 {
+		t.Errorf("Current has %d sections, want 2 (the two accepted)", n)
+	}
+}
+
 func TestFilesGone(t *testing.T) {
 	repo := newRepo(t, t.TempDir(), map[string]string{"a.go": "package main\n"})
 	d := store(t)
