@@ -2508,3 +2508,25 @@ func TestPictureCLI(t *testing.T) {
 		t.Fatalf("picture outside a repo error = %q, want the not-in-a-repo error", errOut.String())
 	}
 }
+
+// TestPictureUpdateOneObjectOnly: one JSON object per invocation — a
+// script that pipes two update objects into one invocation is
+// refused, and neither object is stored.
+func TestPictureUpdateOneObjectOnly(t *testing.T) {
+	_, repoPath, now := mainEnv(t)
+	obj := `{"sections":[{"title":"the app","text":"the app serves notes","files":["notes.txt"],"read":["notes.txt"]}]}`
+	withStdin(t, obj+obj)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"picture", "update", "--repo", repoPath}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("picture update with two objects on stdin exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	// Nothing was stored: the first object was not committed either.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"picture", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("picture exited %d: %s", rc, errOut.String())
+	}
+	if strings.Contains(out.String(), "## the app") {
+		t.Fatalf("a section was stored from a two-object stdin:\n%s", out.String())
+	}
+}

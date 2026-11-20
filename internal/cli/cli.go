@@ -864,7 +864,9 @@ func pictureDir(repo string) (string, error) {
 
 // pictureRepo resolves the identity of the checkout at dir: refused
 // with the per-repo error when dir is not inside a git checkout
-// (the picture is per repo), otherwise the root commit identity
+// (the picture is per repo), refused with the no-commit error when
+// the identity is empty (fail closed: an empty identity is one
+// several checkouts would share), otherwise the root commit identity
 // (plus the configured name, like every repo identity).
 func pictureRepo(dir string) (string, error) {
 	if !picture.InRepo(dir) {
@@ -874,7 +876,14 @@ func pictureRepo(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return repos.Identity(dir, names)
+	id, err := repos.Identity(dir, names)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", picture.ErrNoCommit
+	}
+	return id, nil
 }
 
 // runPicture dispatches the picture command group: the read
@@ -943,9 +952,18 @@ func runPictureUpdate(rest []string, stdout, stderr io.Writer, now time.Time) in
 	if err != nil {
 		return fail(err, stderr)
 	}
+	dec := json.NewDecoder(os.Stdin)
 	var in picture.UpdateInput
-	if err := json.NewDecoder(os.Stdin).Decode(&in); err != nil {
+	if err := dec.Decode(&in); err != nil {
 		return fail(fmt.Errorf("picture update: read the sections from stdin: %w", err), stderr)
+	}
+	// One JSON object per invocation: trailing input is refused
+	// before the store is opened, not committed half and dropped
+	// half (a script that piped two updates into one invocation
+	// would otherwise lose the second silently).
+	var trailing struct{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fail(errors.New("picture update: one JSON object on stdin; the trailing input is refused"), stderr)
 	}
 	d, err := openDB(store.Home())
 	if err != nil {

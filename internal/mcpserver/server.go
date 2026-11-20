@@ -818,6 +818,9 @@ func pictureHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerFor[pic
 		if !picture.InRepo(workdir) {
 			return nil, nil, picture.ErrNotInRepo
 		}
+		if serverRepo == "" {
+			return nil, nil, picture.ErrNoCommit
+		}
 		text, err := picture.RenderPicture(d, workdir, serverRepo, in.Paths)
 		if err != nil {
 			return nil, nil, err
@@ -842,6 +845,9 @@ func pictureUpdateHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerF
 	return func(ctx context.Context, req *mcp.CallToolRequest, in pictureUpdateIn) (*mcp.CallToolResult, any, error) {
 		if !picture.InRepo(workdir) {
 			return nil, nil, picture.ErrNotInRepo
+		}
+		if serverRepo == "" {
+			return nil, nil, picture.ErrNoCommit
 		}
 		rep, err := picture.Update(d, workdir, serverRepo, clientName(req), in.Sections, time.Now())
 		if err != nil {

@@ -1405,3 +1405,40 @@ func TestPictureTools(t *testing.T) {
 		}
 	}
 }
+
+// TestPictureToolsWithoutCommit: a server started in a freshly
+// initialized checkout with no commit yet — no root commit, no repo
+// identity — refuses both picture tools instead of serving or
+// writing an empty identity two sessions would share.
+func TestPictureToolsWithoutCommit(t *testing.T) {
+	setTestIdentity(t)
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	d, err := db.Open(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	empty := t.TempDir()
+	runGit(t, empty, "init", "-b", "main")
+
+	cs, ctx := connectAs(t, home, empty, "test", d)
+	if text, isErr := callTool(t, ctx, cs, "memorai_picture", nil); !isErr {
+		t.Fatalf("picture in a repo without a commit succeeded: %s", text)
+	} else if !strings.Contains(text, "no commit yet") {
+		t.Fatalf("picture in a repo without a commit = %q, want the no-commit error", text)
+	}
+	sections := map[string]any{
+		"sections": []map[string]any{{
+			"title": "s", "text": "t", "files": []string{"a.txt"}, "read": []string{"a.txt"},
+		}},
+	}
+	if text, isErr := callTool(t, ctx, cs, "memorai_picture_update", sections); !isErr {
+		t.Fatalf("picture update in a repo without a commit succeeded: %s", text)
+	} else if !strings.Contains(text, "no commit yet") {
+		t.Fatalf("picture update in a repo without a commit = %q, want the no-commit error", text)
+	}
+}

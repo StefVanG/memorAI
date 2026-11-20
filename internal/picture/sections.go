@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -193,7 +194,7 @@ func Check(dir string, s Section) Freshness {
 	missing := 0
 	var changed []string
 	for _, f := range s.Files {
-		h, err := hashFile(filepath.Join(top, f.Path))
+		h, err := hashFile(top, f.Path)
 		if err != nil {
 			missing++
 			changed = append(changed, f.Path)
@@ -255,21 +256,28 @@ func applySection(tx *sql.Tx, repo, writer, head, nowStr string, m RepoMap, top 
 	}
 
 	if s.Retire {
-		if strings.TrimSpace(s.Reason) == "" {
-			return db.Event{}, fmt.Errorf("memorai: section %q: retiring needs a reason", s.Title)
+		// The reason is agent text like the title and the text: it
+		// passes the secret filter before it is validated, stored or
+		// audited (a reason that quotes the credential being removed
+		// would otherwise keep it).
+		reason, dReason := secrets.Clean(s.Reason)
+		rep.DroppedCertain += dReason.Certain
+		rep.DroppedUncertain += dReason.Uncertain
+		if strings.TrimSpace(reason) == "" {
+			return db.Event{}, fmt.Errorf("memorai: section %q: retiring needs a reason", title)
 		}
 		if cur.ID == 0 {
-			return db.Event{}, fmt.Errorf("memorai: section %q: there is no current section to retire", s.Title)
+			return db.Event{}, fmt.Errorf("memorai: section %q: there is no current section to retire", title)
 		}
 		if _, err := tx.Exec(`UPDATE picture_sections SET state='retired', reason=? WHERE id=?`,
-			s.Reason, cur.ID); err != nil {
+			reason, cur.ID); err != nil {
 			return db.Event{}, err
 		}
 		return db.Event{
 			Actor: writer, Op: "retire", Table: "picture_sections",
 			RecordID: strconv.FormatInt(cur.ID, 10),
 			Before:   sectionAuditJSON(sectionAudit{ID: cur.ID, Repo: repo, Title: cur.Title, Files: cur.Files, Text: cur.Text, Writer: cur.Writer, WrittenAt: cur.WrittenAt, Head: cur.Head, State: "current", Supersedes: cur.Supersedes}),
-			After:    sectionAuditJSON(sectionAudit{ID: cur.ID, Repo: repo, Title: cur.Title, Files: cur.Files, Text: cur.Text, Writer: cur.Writer, WrittenAt: cur.WrittenAt, Head: cur.Head, State: "retired", Supersedes: cur.Supersedes, Reason: s.Reason}),
+			After:    sectionAuditJSON(sectionAudit{ID: cur.ID, Repo: repo, Title: cur.Title, Files: cur.Files, Text: cur.Text, Writer: cur.Writer, WrittenAt: cur.WrittenAt, Head: cur.Head, State: "retired", Supersedes: cur.Supersedes, Reason: reason}),
 		}, nil
 	}
 
@@ -300,7 +308,7 @@ func applySection(tx *sql.Tx, repo, writer, head, nowStr string, m RepoMap, top 
 		}
 		switch {
 		case read[cleaned]:
-			h, err := hashFile(filepath.Join(top, cleaned))
+			h, err := hashFile(top, cleaned)
 			if err != nil {
 				return db.Event{}, fmt.Errorf("memorai: section %q: hashing %s: %w", title, cleaned, err)
 			}
@@ -393,7 +401,7 @@ func checkBoundPath(m RepoMap, top, p string) (string, error) {
 	if !m.Has(cleaned) {
 		return "", fmt.Errorf("memorai: bound path %s is not a tracked file of this checkout", p)
 	}
-	f, err := resolve.OpenRegular(filepath.Join(top, cleaned))
+	f, err := openInRepo(top, cleaned)
 	if err != nil {
 		return "", fmt.Errorf("memorai: bound path %s is not a regular file inside the repo (symlinks are not followed): %v", p, err)
 	}
@@ -403,11 +411,39 @@ func checkBoundPath(m RepoMap, top, p string) (string, error) {
 	return cleaned, nil
 }
 
-// hashFile sha256-hashes the file at abs (hex), opening it the way
-// every bound file is opened: no symlink following, regular files
-// only.
-func hashFile(abs string) (string, error) {
-	f, err := resolve.OpenRegular(abs)
+// openInRepo opens the cleaned repo-relative file rel inside the
+// checkout at top without ever following a symlink: every parent
+// component of rel under top is lstatted and refused if it is a
+// symlink or not a directory — O_NOFOLLOW alone guards only the last
+// component, so a tracked pkg/a.go kept in the index while pkg is
+// replaced by a symlink to another folder would otherwise be parsed
+// and hashed outside the checkout — then the file itself is opened
+// with resolve.OpenRegular (no symlink, regular file only).
+func openInRepo(top, rel string) (*os.File, error) {
+	dir := top
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(dir, part)
+		st, err := os.Lstat(next)
+		if err != nil {
+			return nil, err
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return nil, fmt.Errorf("%s is a symlink or not a directory inside the repo", part)
+		}
+		dir = next
+	}
+	return resolve.OpenRegular(filepath.Join(top, rel))
+}
+
+// hashFile sha256-hashes the repo-relative file rel inside the
+// checkout at top (hex), opening it the way every bound file is
+// opened: no symlink in any component, regular file only.
+func hashFile(top, rel string) (string, error) {
+	f, err := openInRepo(top, rel)
 	if err != nil {
 		return "", err
 	}

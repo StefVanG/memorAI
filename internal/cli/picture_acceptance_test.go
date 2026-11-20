@@ -144,6 +144,11 @@ func TestPictureSecrets(t *testing.T) {
 				text += tc.Text
 			}
 		}
+		// A tool error is a failed test: an empty or error answer
+		// must not hold the canary-absence checks below vacuously.
+		if res.IsError {
+			t.Fatalf("mcp %s returned an error: %s", name, text)
+		}
 		return text
 	}
 
@@ -189,8 +194,17 @@ func TestPictureSecrets(t *testing.T) {
 		// 2. The raw store bytes, WAL and SHM; the WAL must exist,
 		// so the scan of its bytes is not vacuous.
 		assertNoCanaryInStoreFiles(t, phase, dataHome, canaries, true)
-		// 3. The picture output: what the agent reads.
+		// 3. The picture output: what the agent reads. The output
+		// must carry the section's known clean text first — an error
+		// or a map-only answer would hold the canary absence below
+		// vacuously.
 		pic := callMCP("memorai_picture", nil)
+		for _, want := range []string{"## the deploy ", "The app uploads to the registry."} {
+			if !strings.Contains(pic, want) {
+				t.Fatalf("%s: the picture output does not carry the section's clean text %q:\n%s",
+					phase, want, truncateForFailure(pic))
+			}
+		}
 		for _, c := range canaries {
 			for _, s := range c.subs {
 				if strings.Contains(pic, s) {

@@ -6,7 +6,7 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: phase 4 of [`docs/design.md`](docs/design.md)** — the
+**Status: phase 3 of [`docs/design.md`](docs/design.md)** — the
 store is SQLite with a transactional audit, the read-only history
 adapters report on agent sessions (docs/history-formats.md), records
 — notes, decisions, lessons and rules — are written from the CLI and
@@ -30,12 +30,12 @@ time, off by default, pausable from any shell — and the answer
 becomes review candidates: one summary per session plus the implicit
 decisions, lessons and notes, each with memorAI's own quote of the
 cited lines, and a batch whose rejections run high waits for you
-(**Model (optional)** and **Batch quality** below). And the code
-itself has a picture: `memorai_picture` serves, per repo, the map
-computed from the checkout plus the understanding sections the
-agents write about it — served fresh or stale against the bound
-files, cleaned of secrets before storage, and kept out of the recall
-answers (the **Shared picture** below).
+(**Model (optional)** and **Batch quality** below). Beyond the
+design's phases, the code itself has a picture: `memorai_picture`
+serves, per repo, the map computed from the checkout plus the
+understanding sections the agents write about it — served fresh or
+stale against the bound files, cleaned of secrets before storage,
+and kept out of the recall answers (the **Shared picture** below).
 
 ## Principles
 

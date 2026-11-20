@@ -17,7 +17,6 @@ import (
 	"strings"
 
 	"github.com/StefVanG/memorai/internal/repos"
-	"github.com/StefVanG/memorai/internal/resolve"
 )
 
 // Symbol is one Go symbol in a file.
@@ -91,7 +90,7 @@ func BuildMap(dir string, paths []string) (RepoMap, error) {
 			Size:       info.Size(),
 		}
 		if strings.HasSuffix(p, ".go") && info.Size() <= maxGoFileSize {
-			entry.Symbols = goSymbols(abs)
+			entry.Symbols = goSymbols(top, p)
 		}
 		files = append(files, entry)
 	}
@@ -239,18 +238,19 @@ func renderSummary(b *strings.Builder, files []FileEntry) {
 }
 
 // goSymbols parses a Go file and extracts top-level symbols. The file
-// is opened without following symlinks (bound files stay inside the
-// repo): a tracked link gets no symbols, so its target — possibly
-// outside the repo — is never read.
-func goSymbols(absPath string) []Symbol {
-	f, err := resolve.OpenRegular(absPath)
+// is opened without following a symlink in any component (bound
+// files stay inside the repo): a tracked file behind a link — or
+// behind a symlinked parent directory — gets no symbols, so its
+// target, possibly outside the repo, is never read.
+func goSymbols(top, rel string) []Symbol {
+	f, err := openInRepo(top, rel)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
 
 	fset := token.NewFileSet()
-	node, err := parser.ParseFile(fset, absPath, f, parser.SkipObjectResolution)
+	node, err := parser.ParseFile(fset, filepath.Join(top, rel), f, parser.SkipObjectResolution)
 	if err != nil {
 		return nil
 	}

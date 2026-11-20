@@ -64,6 +64,32 @@ func newRepo(t *testing.T, dir string, files map[string]string) string {
 	return git(t, dir, "rev-parse", "HEAD")
 }
 
+func TestIdentityIgnoresGitDir(t *testing.T) {
+	// Two repos with different root commits, so a git run that looks
+	// into the wrong git directory resolves a different identity.
+	aDir := t.TempDir()
+	idA := newRepo(t, aDir, map[string]string{"a.txt": "a"})
+	bDir := t.TempDir()
+	idB := newRepo(t, bDir, map[string]string{"b.txt": "b"})
+	if idA == idB {
+		t.Fatal("the two test repos share a root commit; the test needs different identities")
+	}
+	want, err := Identity(aDir, nil)
+	if err != nil {
+		t.Fatalf("Identity(a): %v", err)
+	}
+	// An inherited GIT_DIR points at the other repo's git directory;
+	// the identity must still be the one of the checkout named.
+	t.Setenv("GIT_DIR", filepath.Join(bDir, ".git"))
+	got, err := Identity(aDir, nil)
+	if err != nil {
+		t.Fatalf("Identity(a) with GIT_DIR set: %v", err)
+	}
+	if got != want {
+		t.Errorf("Identity(a) with GIT_DIR set = %q, want %q: the git run must not inherit the caller's environment", got, want)
+	}
+}
+
 func TestScanFindsReposAndSkipsSymlinks(t *testing.T) {
 	root := t.TempDir()
 	idA := newRepo(t, filepath.Join(root, "a"), map[string]string{"a.txt": "a"})

@@ -460,13 +460,16 @@ func GitEnv() []string {
 	}
 }
 
-// gitOutput runs a read-only git command in dir with the system config
-// disabled and returns its trimmed output. The error carries only the
-// first line of git's output: a scan reports one line per problem,
-// and git's follow-up hints are not the point.
+// gitOutput runs a read-only git command in dir and returns its
+// trimmed output. The error carries only the first line of git's
+// output: a scan reports one line per problem, and git's follow-up
+// hints are not the point. The run gets GitEnv(), the same restricted
+// environment the picture's git runs use: an inherited GIT_DIR would
+// point the identity at another repo, and an inherited file-valued
+// GIT_TRACE would make the run write a file.
 func gitOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = GitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))

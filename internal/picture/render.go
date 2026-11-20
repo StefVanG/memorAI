@@ -14,6 +14,12 @@ import (
 // there is nothing to read or write outside one.
 var ErrNotInRepo = errors.New("memorai: not in a repo: the picture is per repo")
 
+// ErrNoCommit is what the picture tools return when the checkout has
+// no commit yet: with no root commit there is no repo identity, and
+// the picture is per repo, so the call fails closed instead of
+// serving or writing an empty identity several sessions would share.
+var ErrNoCommit = errors.New("memorai: this repo has no commit yet: the picture needs one")
+
 // UpdateInput is the JSON shape of the picture update: the MCP tool
 // argument and the CLI stdin share it, so the orchestrator's scripts
 // and the agents send the same object.

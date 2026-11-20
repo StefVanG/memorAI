@@ -559,6 +559,119 @@ func TestUpdateLimitsCountCharacters(t *testing.T) {
 	}
 }
 
+func TestPictureRefusesSymlinkedParent(t *testing.T) {
+	repo := newRepo(t, t.TempDir(), map[string]string{
+		"pkg/a.go": "package pkg\n\nfunc Inside() {}\n",
+	})
+	d := store(t)
+
+	// A section bound to pkg/a.go while the file is real: fresh.
+	mustUpdate(t, d, repo, "repo-test", []SectionInput{{
+		Title: "s", Text: "t", Files: []string{"pkg/a.go"}, Read: []string{"pkg/a.go"},
+	}})
+	cur, err := Current(d, "repo-test")
+	if err != nil {
+		t.Fatalf("Current: %v", err)
+	}
+	if fr := Check(repo, cur[0]); fr.State != "fresh" {
+		t.Fatalf("Check = %+v, want fresh before the swap", fr)
+	}
+
+	// Replace the pkg directory with a symlink to another folder
+	// that holds its own a.go; pkg/a.go stays in the index.
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "a.go"), []byte("package pkg\n\nfunc Outside() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(repo, "pkg")
+	if err := os.Remove(filepath.Join(pkgDir, "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(pkgDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, pkgDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// The map does not read the file through the symlinked parent:
+	// the outside file's symbol is not indexed.
+	m, err := BuildMap(repo, nil)
+	if err != nil {
+		t.Fatalf("BuildMap: %v", err)
+	}
+	if m.Knows("Outside") {
+		t.Error("the map indexes a symbol of the file outside the checkout: a symlinked parent was followed")
+	}
+
+	// Binding pkg/a.go refuses, naming the path.
+	_, err = Update(d, repo, "repo-test", "test", []SectionInput{{
+		Title: "bound", Text: "t", Files: []string{"pkg/a.go"}, Read: []string{"pkg/a.go"},
+	}}, time.Now())
+	if err == nil {
+		t.Fatal("binding pkg/a.go behind a symlinked parent was accepted; it must be refused")
+	}
+	if !strings.Contains(err.Error(), "pkg/a.go") {
+		t.Errorf("error %q does not name pkg/a.go", err)
+	}
+
+	// The section written before the swap is no longer fresh: its
+	// bound file cannot be opened inside the checkout any more.
+	cur, err = Current(d, "repo-test")
+	if err != nil {
+		t.Fatalf("Current: %v", err)
+	}
+	if fr := Check(repo, cur[0]); fr.State == "fresh" {
+		t.Errorf("Check = %+v, the section with a bound file behind a symlinked parent must not be fresh", fr)
+	}
+}
+
+func TestRetireCleansReason(t *testing.T) {
+	repo := newRepo(t, t.TempDir(), map[string]string{"a.go": "package main\n"})
+	d := store(t)
+	mustUpdate(t, d, repo, "repo-test", []SectionInput{{
+		Title: "s", Text: "t", Files: []string{"a.go"}, Read: []string{"a.go"},
+	}})
+
+	// A token canary built at runtime: the openai_style_key pattern.
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-" + hex.EncodeToString(b)
+
+	rep := mustUpdate(t, d, repo, "repo-test", []SectionInput{{
+		Title: "s", Retire: true, Reason: "the token " + secret + " was rotated",
+	}})
+	if rep.DroppedCertain < 1 {
+		t.Errorf("DroppedCertain = %d, want at least 1 (the token in the reason)", rep.DroppedCertain)
+	}
+	rows := sectionRows(t, d, "repo-test")
+	if len(rows) != 1 || rows[0].state != "retired" {
+		t.Fatalf("rows = %+v, want one retired row", rows)
+	}
+	if strings.Contains(rows[0].reason, secret) {
+		t.Errorf("stored reason carries the secret: %q", rows[0].reason)
+	}
+	for _, r := range mustAudit(t, d) {
+		if strings.Contains(r.Before+""+r.After, secret) {
+			t.Errorf("audit row %d carries the secret from the retire reason", r.ID)
+		}
+	}
+
+	// A canary in the title of a missing section: the refusal does
+	// not echo it.
+	_, err := Update(d, repo, "repo-test", "test", []SectionInput{{
+		Title: "gone: " + secret, Retire: true, Reason: "the code is gone",
+	}}, time.Now())
+	if err == nil {
+		t.Fatal("retiring a missing section succeeded; it must be refused")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error %q carries the secret from the raw title", err)
+	}
+}
+
 func TestFilesGone(t *testing.T) {
 	repo := newRepo(t, t.TempDir(), map[string]string{"a.go": "package main\n"})
 	d := store(t)
