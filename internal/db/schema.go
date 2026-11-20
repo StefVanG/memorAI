@@ -221,6 +221,31 @@ CREATE TABLE pass2(
 	`
 ALTER TABLE review_items ADD COLUMN batch INTEGER NOT NULL DEFAULT 0;
 `,
+	// Migration 9: the shared picture's understanding sections
+	// (phase 4, task 2). A section is bound to the files it
+	// describes: files holds one {path, hash} per bound file, the
+	// hash being the content's sha256 (hex) when the writer last
+	// read it. Sections are superseded, never deleted: the old row
+	// keeps state='superseded' (or 'retired' with its reason) and
+	// the new row links it through supersedes. Working notes only —
+	// no FTS, no recall index: they never enter rules, brief or
+	// recall (design 2026-11-20, §3.2).
+	`
+CREATE TABLE picture_sections(
+	id INTEGER PRIMARY KEY,
+	repo TEXT NOT NULL,
+	title TEXT NOT NULL,
+	files TEXT NOT NULL,
+	text TEXT NOT NULL,
+	writer TEXT NOT NULL,
+	written_at TEXT NOT NULL,
+	head TEXT NOT NULL,
+	state TEXT NOT NULL CHECK(state IN ('current','superseded','retired')),
+	supersedes INTEGER,
+	reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX picture_sections_idx ON picture_sections(repo, state, title);
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

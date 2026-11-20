@@ -1,0 +1,487 @@
+package picture
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/resolve"
+	"github.com/StefVanG/memorai/internal/secrets"
+)
+
+// The limits of the shared picture (spec 2026-11-20, §7): they keep
+// reading the picture far cheaper than reading the code.
+const (
+	maxSectionTitleLen = 80
+	maxSectionTextLen  = 2000
+	maxCurrentSections = 60
+)
+
+// BoundFile is one file a section is bound to, and the sha256 (hex)
+// of its content when the writer last read it.
+type BoundFile struct{ Path, Hash string }
+
+// Section is one understanding section, the shared picture's second
+// layer (spec §3.2): the files it describes, the agent's account of
+// them, and the provenance of that account. State is current,
+// superseded or retired; only current sections are served, the rest
+// stay in the store, never deleted.
+type Section struct {
+	ID                                                int64
+	Repo, Title, Text, Writer, WrittenAt, Head, State string // State: current, superseded, retired
+	Files                                             []BoundFile
+}
+
+// SectionInput is one section a writer writes, updates or retires.
+// Files is the full binding after this update; Read is the bound
+// files the writer read in this session — the only ones whose hash
+// may be refreshed (spec §3.2).
+type SectionInput struct {
+	Title, Text string
+	Files       []string
+	Read        []string
+	Retire      bool
+	Reason      string // required when Retire
+}
+
+// UpdateReport is what Update did and saw: the sections it wrote and
+// retired, the secret spans the cleaning dropped (never kept), and
+// one line per backticked Go identifier the checkout's map does not
+// know (a warning, not an error).
+type UpdateReport struct {
+	Written, Retired                 int
+	DroppedCertain, DroppedUncertain int
+	Warnings                         []string
+}
+
+// Freshness is a section checked against the checkout at dir
+// (spec §5): fresh (every bound file unchanged), stale (one or more
+// bound files changed or removed; the section is still served, with
+// those files listed in Changed), or files-gone (every bound file is
+// gone).
+type Freshness struct {
+	State   string // fresh, stale, files-gone
+	Changed []string
+}
+
+// Update writes, updates and retires sections in one all-or-nothing
+// write (spec §3.2, §7): the map is computed from the checkout at
+// dir, every input is validated against it (title and text cleaned,
+// limits after cleaning, bound paths staying inside the repo and
+// tracked, honest hashes), then everything applies in a single
+// db.Write, one audit event per written or retired section. Any
+// refusal rolls the whole call back: nothing is stored. A repo that
+// would end up over its current-section cap is refused the same
+// way. Unknown Go identifiers in backticks are reported as warnings;
+// the section is still stored.
+func Update(d *db.DB, dir, repo, writer string, in []SectionInput, now time.Time) (UpdateReport, error) {
+	m, err := BuildMap(dir, nil)
+	if err != nil {
+		return UpdateReport{}, err
+	}
+	// The repo's HEAD at write time: the provenance a stale section
+	// is shown with ("changed since <date>, <commit>", spec §5).
+	head, err := gitOutput(m.Top, "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return UpdateReport{}, fmt.Errorf("memorai: picture update: %w", err)
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	var rep UpdateReport
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var events []db.Event
+		for _, s := range in {
+			ev, err := applySection(tx, repo, writer, head, nowStr, m, m.Top, s, &rep)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, ev)
+			if s.Retire {
+				rep.Retired++
+			} else {
+				rep.Written++
+			}
+		}
+		var n int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM picture_sections WHERE repo=? AND state='current'`, repo).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n > maxCurrentSections {
+			return nil, fmt.Errorf("memorai: repo %s has %d current sections after this update; the cap is %d — condense or retire instead of piling up",
+				repo, n, maxCurrentSections)
+		}
+		return events, nil
+	})
+	if err != nil {
+		return UpdateReport{}, err
+	}
+	return rep, nil
+}
+
+// Current returns the repo's current sections ordered by title: the
+// picture the next task starts from. Superseded and retired rows
+// stay in the store, never returned here.
+func Current(d *db.DB, repo string) ([]Section, error) {
+	rows, err := d.SQL().Query(
+		`SELECT id, repo, title, files, text, writer, written_at, head, state
+		 FROM picture_sections WHERE repo=? AND state='current' ORDER BY title`, repo)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: current sections: %w", err)
+	}
+	defer rows.Close()
+	var out []Section
+	for rows.Next() {
+		var s Section
+		var files string
+		if err := rows.Scan(&s.ID, &s.Repo, &s.Title, &files, &s.Text, &s.Writer, &s.WrittenAt, &s.Head, &s.State); err != nil {
+			return nil, err
+		}
+		s.Files, err = parseFilesJSON(files)
+		if err != nil {
+			return nil, fmt.Errorf("memorai: section %q: %w", s.Title, err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// Check compares each bound file's current content at the checkout
+// dir against the hash the writer recorded (spec §5): fresh while
+// every bound file is unchanged, stale with the changed or removed
+// paths once one or more differ, files-gone once every bound file is
+// gone. The hashes come from the checkout the caller works in,
+// uncommitted edits included — a worktree on an older commit reads
+// the sections it does not match as stale, which is correct for what
+// it is reading.
+func Check(dir string, s Section) Freshness {
+	if len(s.Files) == 0 {
+		return Freshness{State: "fresh"}
+	}
+	top, err := gitOutput(dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		// The checkout is not a repo (moved, not cloned yet): no
+		// bound file is in it. The tools serving sections refuse to
+		// run outside a repo, so this is the defensive arm.
+		changed := make([]string, len(s.Files))
+		for i, f := range s.Files {
+			changed[i] = f.Path
+		}
+		return Freshness{State: "files-gone", Changed: changed}
+	}
+	missing := 0
+	var changed []string
+	for _, f := range s.Files {
+		h, err := hashFile(filepath.Join(top, f.Path))
+		if err != nil {
+			missing++
+			changed = append(changed, f.Path)
+			continue
+		}
+		if h != f.Hash {
+			changed = append(changed, f.Path)
+		}
+	}
+	switch {
+	case len(changed) == 0:
+		return Freshness{State: "fresh"}
+	case missing == len(s.Files):
+		return Freshness{State: "files-gone", Changed: changed}
+	default:
+		return Freshness{State: "stale", Changed: changed}
+	}
+}
+
+// storedSection is a picture_sections row read inside the write
+// transaction.
+type storedSection struct {
+	ID         int64
+	Title      string
+	Files      []BoundFile
+	Text       string
+	Writer     string
+	WrittenAt  string
+	Head       string
+	Supersedes int64
+}
+
+// applySection validates and applies one input inside the open write
+// transaction and returns its audit event — one per written or
+// retired section, never more. It accumulates the cleaning's dropped
+// spans and the identifier warnings into rep.
+func applySection(tx *sql.Tx, repo, writer, head, nowStr string, m RepoMap, top string, s SectionInput, rep *UpdateReport) (db.Event, error) {
+	if strings.TrimSpace(s.Title) == "" {
+		return db.Event{}, fmt.Errorf("memorai: a section needs a title")
+	}
+	// Agent text passes the secret filter before it is stored: the
+	// dropped spans are counted and reported, never kept.
+	title, dTitle := secrets.Clean(s.Title)
+	text, dText := secrets.Clean(s.Text)
+	rep.DroppedCertain += dTitle.Certain + dText.Certain
+	rep.DroppedUncertain += dTitle.Uncertain + dText.Uncertain
+	if len(title) > maxSectionTitleLen {
+		return db.Event{}, fmt.Errorf("memorai: section %q: title is %d characters after cleaning; the cap is %d",
+			title, len(title), maxSectionTitleLen)
+	}
+
+	// The current row is read inside the write transaction, not
+	// before it: Write begins IMMEDIATE, so concurrent updates of
+	// the same title serialize on the write lock and each sees the
+	// row the previous one committed (the records pattern).
+	cur, err := currentStored(tx, repo, title)
+	if err != nil {
+		return db.Event{}, err
+	}
+
+	if s.Retire {
+		if strings.TrimSpace(s.Reason) == "" {
+			return db.Event{}, fmt.Errorf("memorai: section %q: retiring needs a reason", s.Title)
+		}
+		if cur.ID == 0 {
+			return db.Event{}, fmt.Errorf("memorai: section %q: there is no current section to retire", s.Title)
+		}
+		if _, err := tx.Exec(`UPDATE picture_sections SET state='retired', reason=? WHERE id=?`,
+			s.Reason, cur.ID); err != nil {
+			return db.Event{}, err
+		}
+		return db.Event{
+			Actor: writer, Op: "retire", Table: "picture_sections",
+			RecordID: strconv.FormatInt(cur.ID, 10),
+			Before:   sectionAuditJSON(sectionAudit{ID: cur.ID, Repo: repo, Title: cur.Title, Files: cur.Files, Text: cur.Text, Writer: cur.Writer, WrittenAt: cur.WrittenAt, Head: cur.Head, State: "current", Supersedes: cur.Supersedes}),
+			After:    sectionAuditJSON(sectionAudit{ID: cur.ID, Repo: repo, Title: cur.Title, Files: cur.Files, Text: cur.Text, Writer: cur.Writer, WrittenAt: cur.WrittenAt, Head: cur.Head, State: "retired", Supersedes: cur.Supersedes, Reason: s.Reason}),
+		}, nil
+	}
+
+	if len(text) > maxSectionTextLen {
+		return db.Event{}, fmt.Errorf("memorai: section %q: text is %d characters after cleaning; the cap is %d",
+			title, len(text), maxSectionTextLen)
+	}
+	if len(s.Files) == 0 {
+		return db.Event{}, fmt.Errorf("memorai: section %q: a section is bound to at least one file", title)
+	}
+
+	// The bound files the writer read in this session; only they
+	// may carry a refreshed hash (spec §3.2).
+	read := make(map[string]bool, len(s.Read))
+	for _, p := range s.Read {
+		read[filepath.Clean(p)] = true
+	}
+	oldHash := make(map[string]string, len(cur.Files))
+	for _, f := range cur.Files {
+		oldHash[f.Path] = f.Hash
+	}
+
+	var files []BoundFile
+	for _, p := range s.Files {
+		cleaned, err := checkBoundPath(m, top, p)
+		if err != nil {
+			return db.Event{}, err
+		}
+		switch {
+		case read[cleaned]:
+			h, err := hashFile(filepath.Join(top, cleaned))
+			if err != nil {
+				return db.Event{}, fmt.Errorf("memorai: section %q: hashing %s: %w", title, cleaned, err)
+			}
+			files = append(files, BoundFile{Path: cleaned, Hash: h})
+		case cur.ID != 0:
+			// A bound file the writer did not read keeps its stored
+			// hash: re-hashing it would make an unread change look
+			// checked — a stale part shown as fresh.
+			files = append(files, BoundFile{Path: cleaned, Hash: oldHash[cleaned]})
+		default:
+			return db.Event{}, fmt.Errorf("memorai: section %q: %s is newly bound but was not read in this session; nothing to hash honestly", title, p)
+		}
+	}
+
+	for _, w := range unknownIdentifiers(m, title, text) {
+		rep.Warnings = append(rep.Warnings, w)
+	}
+
+	// The old row is superseded, never deleted; the new row points
+	// at it.
+	op, before, supersedes := "write", "", any(nil) // NULL for a first row
+	if cur.ID != 0 {
+		op = "update"
+		before = sectionAuditJSON(sectionAudit{ID: cur.ID, Repo: repo, Title: cur.Title, Files: cur.Files, Text: cur.Text, Writer: cur.Writer, WrittenAt: cur.WrittenAt, Head: cur.Head, State: "current", Supersedes: cur.Supersedes})
+		if _, err := tx.Exec(`UPDATE picture_sections SET state='superseded' WHERE id=?`, cur.ID); err != nil {
+			return db.Event{}, err
+		}
+		supersedes = cur.ID
+	}
+	filesJSON, err := filesToJSON(files)
+	if err != nil {
+		return db.Event{}, err
+	}
+	res, err := tx.Exec(
+		`INSERT INTO picture_sections(repo, title, files, text, writer, written_at, head, state, supersedes)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 'current', ?)`,
+		repo, title, filesJSON, text, writer, nowStr, head, supersedes)
+	if err != nil {
+		return db.Event{}, err
+	}
+	newID, err := res.LastInsertId()
+	if err != nil {
+		return db.Event{}, err
+	}
+	return db.Event{
+		Actor: writer, Op: op, Table: "picture_sections",
+		RecordID: strconv.FormatInt(newID, 10),
+		Before:   before,
+		After:    sectionAuditJSON(sectionAudit{ID: newID, Repo: repo, Title: title, Files: files, Text: text, Writer: writer, WrittenAt: nowStr, Head: head, State: "current", Supersedes: cur.ID}),
+	}, nil
+}
+
+// currentStored reads the current row of (repo, title) from inside
+// the write transaction; a zero row means the title is new.
+func currentStored(tx *sql.Tx, repo, title string) (storedSection, error) {
+	var s storedSection
+	var files string
+	var sup sql.NullInt64
+	err := tx.QueryRow(
+		`SELECT id, title, files, text, writer, written_at, head, supersedes
+		 FROM picture_sections WHERE repo=? AND state='current' AND title=?`,
+		repo, title).Scan(&s.ID, &s.Title, &files, &s.Text, &s.Writer, &s.WrittenAt, &s.Head, &sup)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedSection{}, nil
+	}
+	if err != nil {
+		return storedSection{}, err
+	}
+	s.Supersedes = sup.Int64
+	s.Files, err = parseFilesJSON(files)
+	if err != nil {
+		return storedSection{}, fmt.Errorf("memorai: section %q: %w", title, err)
+	}
+	return s, nil
+}
+
+// checkBoundPath validates a bound path against the Global
+// Constraints and returns it cleaned: repo-relative, no "..", a
+// tracked file of this checkout, openable without following
+// symlinks (O_NOFOLLOW, regular file only). Every error names the
+// path as given.
+func checkBoundPath(m RepoMap, top, p string) (string, error) {
+	cleaned := filepath.Clean(p)
+	switch {
+	case filepath.IsAbs(cleaned):
+		return "", fmt.Errorf("memorai: bound path %s is absolute; bound paths are repo-relative", p)
+	case cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)):
+		return "", fmt.Errorf("memorai: bound path %s escapes the repo", p)
+	}
+	if !m.Has(cleaned) {
+		return "", fmt.Errorf("memorai: bound path %s is not a tracked file of this checkout", p)
+	}
+	f, err := resolve.OpenRegular(filepath.Join(top, cleaned))
+	if err != nil {
+		return "", fmt.Errorf("memorai: bound path %s is not a regular file inside the repo (symlinks are not followed): %v", p, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return cleaned, nil
+}
+
+// hashFile sha256-hashes the file at abs (hex), opening it the way
+// every bound file is opened: no symlink following, regular files
+// only.
+func hashFile(abs string) (string, error) {
+	f, err := resolve.OpenRegular(abs)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// boundFileJSON is the files column's JSON shape, one entry per
+// bound file.
+type boundFileJSON struct {
+	Path string `json:"path"`
+	Hash string `json:"hash"`
+}
+
+func filesToJSON(files []BoundFile) (string, error) {
+	out := make([]boundFileJSON, len(files))
+	for i, f := range files {
+		out[i] = boundFileJSON{Path: f.Path, Hash: f.Hash}
+	}
+	b, err := json.Marshal(out)
+	return string(b), err
+}
+
+func parseFilesJSON(s string) ([]BoundFile, error) {
+	var out []boundFileJSON
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, err
+	}
+	files := make([]BoundFile, len(out))
+	for i, f := range out {
+		files[i] = BoundFile{Path: f.Path, Hash: f.Hash}
+	}
+	return files, nil
+}
+
+// sectionAudit is the audit Before/After JSON of one
+// picture_sections row: enough to reconstruct what the row said,
+// since the tool never deletes a superseded one.
+type sectionAudit struct {
+	ID         int64       `json:"id"`
+	Repo       string      `json:"repo"`
+	Title      string      `json:"title"`
+	Files      []BoundFile `json:"files"`
+	Text       string      `json:"text"`
+	Writer     string      `json:"writer"`
+	WrittenAt  string      `json:"written_at"`
+	Head       string      `json:"head"`
+	State      string      `json:"state"`
+	Supersedes int64       `json:"supersedes,omitempty"`
+	Reason     string      `json:"reason,omitempty"`
+}
+
+func sectionAuditJSON(a sectionAudit) string {
+	b, _ := json.Marshal(a)
+	return string(b)
+}
+
+// backtickRe is one backtick-quoted span of the section text.
+var backtickRe = regexp.MustCompile("`([^`]+)`")
+
+// goIdentRe matches, after a trailing "()" is stripped, a Go
+// identifier or a qualified one (Recv.Method): the shapes the map
+// can check.
+var goIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
+
+// unknownIdentifiers returns one warning line per backticked Go
+// identifier in text the checkout's map does not know: a file or
+// symbol the section named that is not in the code (spec §5).
+// Warnings, not errors: the section is stored, the writer is told.
+func unknownIdentifiers(m RepoMap, title, text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, span := range backtickRe.FindAllStringSubmatch(text, -1) {
+		ident := strings.TrimSpace(span[1])
+		ident = strings.TrimSuffix(ident, "()")
+		if !goIdentRe.MatchString(ident) || seen[ident] || m.Knows(ident) {
+			continue
+		}
+		seen[ident] = true
+		out = append(out, fmt.Sprintf("section %q: %s is not a Go identifier this checkout's map knows", title, ident))
+	}
+	return out
+}
