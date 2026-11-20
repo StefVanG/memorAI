@@ -709,6 +709,13 @@ func TestSecretsNeverReachModel(t *testing.T) {
 	if n := mustParseCount(t, run("backfill"), "backfill: candidates "); n != 0 {
 		t.Fatalf("backfill saw %d candidate(s), want 0 (the turns carry no phase-2 marker)", n)
 	}
+	// A connection that outlives the run: without it, the last
+	// connection each CLI call closes checkpoints and deletes the
+	// WAL, and the byte scan below could hold without checking any
+	// of the WAL pages the run wrote along the way. Held open from
+	// before the first model write, the WAL scan covers the whole
+	// run, through approval (Codex fix F.4).
+	keeper := openDB(t, dataHome)
 	mineOut := run("mine")
 	if n := mineCounter(t, mineOut, "requests"); n != 1 {
 		t.Fatalf("mine sent %d requests, want 1 (one window):\n%s", n, mineOut)
@@ -743,21 +750,9 @@ func TestSecretsNeverReachModel(t *testing.T) {
 		}
 	}
 
-	// --- the pending output while the proposal is still open ---
-	// The post-approve scan below cannot see a leak that only shows
-	// while the proposal is open (Codex review E.15).
-	if o := run("pending", "--mined"); o != "" {
-		for _, c := range canaries {
-			for _, s := range c.subs {
-				if strings.Contains(o, s) {
-					t.Fatalf("canary %s in the pending output while the proposal is open: %q\n%s",
-						c.name, s, truncateForFailure(o))
-				}
-			}
-		}
-	}
-
-	// --- the user approves the model's summary ---
+	// --- the open summary's proposal id: the pending output must
+	// list it, or the canary scan below would pass on empty output
+	// (Codex fix F.5) ---
 	d := openDB(t, dataHome)
 	var itemID int64
 	if err := d.SQL().QueryRow(
@@ -766,6 +761,25 @@ func TestSecretsNeverReachModel(t *testing.T) {
 		t.Fatalf("the model's summary is not open for review: %v", err)
 	}
 	d.Close()
+
+	// --- the pending output while the proposal is still open ---
+	// The post-approve scan below cannot see a leak that only shows
+	// while the proposal is open (Codex review E.15).
+	o := run("pending", "--mined")
+	if !strings.Contains(o, fmt.Sprintf("note-%d ", itemID)) {
+		t.Fatalf("pending --mined does not list the open summary note-%d: the canary scan would pass vacuously\n%s",
+			itemID, o)
+	}
+	for _, c := range canaries {
+		for _, s := range c.subs {
+			if strings.Contains(o, s) {
+				t.Fatalf("canary %s in the pending output while the proposal is open: %q\n%s",
+					c.name, s, truncateForFailure(o))
+			}
+		}
+	}
+
+	// --- the user approves the model's summary ---
 	run("approve", fmt.Sprintf("note-%d", itemID))
 
 	// --- the summary is stored: the absence below is not vacuous ---
@@ -785,26 +799,14 @@ func TestSecretsNeverReachModel(t *testing.T) {
 	d.Close()
 
 	// --- the absence assertion ---
-	// A second handle keeps the WAL live while the scan runs: the
-	// last closed connection checkpoints and deletes the file, which
-	// would make the scan of the WAL bytes vacuous. Two audited
-	// writes land in the WAL without a checkpoint (Codex review
-	// E.15).
-	d2 := openDB(t, dataHome)
-	if err := mining.SetPaused(d2, true); err != nil {
-		t.Fatalf("SetPaused: %v", err)
-	}
-	if err := mining.SetPaused(d2, false); err != nil {
-		t.Fatalf("SetPaused: %v", err)
-	}
 	assertAbsent := func(phase string) {
 		t.Helper()
 		// 1. Every table of the store, including the FTS index's
 		// match terms and the audit (a table like every other).
 		assertNoCanaryInTables(t, phase, dataHome, canaries)
 		// 2. The raw store bytes, WAL and SHM; the WAL must exist,
-		// so the scan of its bytes is not vacuous (the second handle
-		// keeps it live).
+		// so the scan of its bytes is not vacuous (the keeper, open
+		// since before the run, keeps it live).
 		assertNoCanaryInStoreFiles(t, phase, dataHome, canaries, true)
 		// 3. The read commands.
 		for i, o := range []string{run("pending", "--mined"), run("coverage")} {
@@ -819,7 +821,10 @@ func TestSecretsNeverReachModel(t *testing.T) {
 		}
 	}
 	assertAbsent("after mine and approve")
-	d2.Close()
+	// The keeper is closed before the backup: the last close
+	// checkpoints and deletes the WAL, so the backup reads a
+	// consistent single-file store.
+	keeper.Close()
 
 	// --- the backup, passphrase from the environment ---
 	const pass = "pass2-model-backup-pass"

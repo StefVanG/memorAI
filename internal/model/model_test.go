@@ -241,6 +241,37 @@ func TestCompleteCapsAndTimeouts(t *testing.T) {
 	}
 }
 
+// TestCompleteBodyReadTimeoutIsTimeout (Codex fix F.2): the endpoint
+// sends the headers, then the body stalls past the client's own
+// timeout while the model's context is still live: the body read's
+// timeout is a timeout, mapped like the request's — never other, so
+// the mining job stops the run on it.
+func TestCompleteBodyReadTimeoutIsTimeout(t *testing.T) {
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.(http.Flusher).Flush()
+		time.Sleep(2 * time.Second)
+		// The client has timed out long before this: the write is
+		// expected to fail, and its outcome is irrelevant.
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer stall.Close()
+	c, err := New(store.ModelConfig{
+		Enabled: true, BaseURL: stall.URL, Model: "m", TimeoutSeconds: 30,
+	}, &http.Client{Timeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.Complete(context.Background(), "s", "u")
+	if err == nil {
+		t.Fatal("Complete succeeded on a stalled body; want a timeout")
+	}
+	if code := Reason(err); code != "timeout" {
+		t.Errorf("Reason = %q, want timeout (error %v)", code, err)
+	}
+}
+
 // TestCompleteRefusesRedirect: a redirect from the endpoint is refused
 // (never followed), so a local endpoint cannot forward chat text to
 // another host; the redirect target sees zero requests.
@@ -495,6 +526,38 @@ func TestCompleteReasonCodes(t *testing.T) {
 	_, err = c.Complete(context.Background(), "s", "u")
 	if code := Reason(err); code != "too large" {
 		t.Errorf("Reason = %q, want too large (error %v)", code, err)
+	}
+}
+
+// TestCompleteLoopbackTriesEveryAddress (Codex fix F.1): the dialer
+// validates every resolved address, then dials the first one that
+// connects: a resolution that puts ::1 first must not stop there
+// when the endpoint listens on IPv4 only.
+func TestCompleteLoopbackTriesEveryAddress(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		respond(t, w, `{"a":1}`)
+	}))
+	defer srv.Close()
+	old := loopbackLookup
+	loopbackLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	t.Cleanup(func() { loopbackLookup = old })
+
+	c := newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: srv.URL, Model: "m", TimeoutSeconds: 30,
+	})
+	out, err := c.Complete(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("Complete: %v, want success (the second loopback address connects)", err)
+	}
+	if out != `{"a":1}` {
+		t.Errorf("Complete = %q, want the answer", out)
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Errorf("the endpoint saw %d request(s), want 1", hits)
 	}
 }
 

@@ -150,6 +150,10 @@ var loopbackLookup = func(ctx context.Context, host string) ([]netip.Addr, error
 // every resolved address is loopback. A failure to resolve, or any
 // non-loopback address, is a refusal (errNotLoopback) before a
 // connection is made — fail closed, naming nothing from the response.
+// A name that resolves to several loopback addresses (localhost:
+// ::1 and 127.0.0.1) is tried in order until one connects: the
+// endpoint may listen on one family only, and a refusal on the first
+// address must not end the request (Codex fix F.1).
 func loopbackDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -164,7 +168,16 @@ func loopbackDialContext(ctx context.Context, network, addr string) (net.Conn, e
 			return nil, errNotLoopback
 		}
 	}
-	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+	d := &net.Dialer{}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // Client is a chat client bound to one configured endpoint. It is
@@ -264,13 +277,9 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 		switch {
 		case errors.Is(err, errRedirect):
 			return "", errRedirect
-		case ctx.Err() == context.DeadlineExceeded:
+		case isTimeout(ctx, err):
 			return "", ErrTimeout
 		default:
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				return "", ErrTimeout
-			}
 			switch {
 			case errors.Is(err, syscall.ECONNREFUSED):
 				return "", errConnRefused
@@ -290,7 +299,11 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		// The client's own timeout (http.Client.Timeout) can fire
+		// while reading the body with the model's context still
+		// live: the read's timeout is a timeout, mapped like the
+		// request's (Codex fix F.2).
+		if isTimeout(ctx, err) {
 			return "", ErrTimeout
 		}
 		return "", errTransport
@@ -308,6 +321,18 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 		return "", errNoChoices
 	}
 	return stripThink(out.Choices[0].Message.Content), nil
+}
+
+// isTimeout reports whether err is a timeout of the model request:
+// the context deadline expired, or the transport timed out (the
+// client's own http.Client.Timeout may fire with the context still
+// live, e.g. while the body is read).
+func isTimeout(ctx context.Context, err error) bool {
+	if ctx.Err() == context.DeadlineExceeded {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // stripThink removes every reasoning block from s and trims the

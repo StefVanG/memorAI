@@ -145,8 +145,9 @@ type pass2Row struct {
 //     model string before cutting it, the dropped spans added to
 //     the counts), and the result turned into review candidates by
 //     ProposeTx. A grown session whose summary still has an open
-//     proposal is skipped before its first request, without a row
-//     write (stays eligible, counted under waiting); a session the
+//     proposal is skipped before any skip writes its row, without
+//     a request and without a row write (stays eligible, counted
+//     under waiting); a session the
 //     re-parse does not give back under the eligible fingerprint is
 //     skipped with reason changed during run.
 //   - Commit per session: the pass2 row is written in the same
@@ -346,6 +347,33 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			continue
 		}
 
+		scope, err := sessionScope(d, s.CWD)
+		if err != nil {
+			return rep, err
+		}
+
+		// A grown session whose summary still has an open proposal:
+		// the proposal step would no-op on it (a pending decision is
+		// not swapped out), while this run would still spend a
+		// request and write the new digest — the new summary lost
+		// until the next growth. Skip without a request and without
+		// touching the pass2 row: the session stays eligible, the
+		// re-mine after the decision does the work. The check runs
+		// before every skip that writes the row: a grown session
+		// over max_windows skipped with the new digest while its
+		// summary is open would sit marked skipped after the
+		// approval (Codex fix F.3).
+		var openSummary int
+		if err := d.SQL().QueryRow(
+			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
+			"note", summaryKey(s), scope).Scan(&openSummary); err != nil {
+			return rep, err
+		}
+		if openSummary > 0 {
+			rep.Waiting++
+			continue
+		}
+
 		ws, dropW := BuildWindows(s, cfg.Pass2AgentMarkers, cfg.Model.WindowChars)
 		row := pass2Row{
 			Source: s.Fingerprint(), Digest: s.Digest, Windows: len(ws),
@@ -373,29 +401,6 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			rep.DroppedCertain += row.DroppedCertain
 			rep.DroppedUncertain += row.DroppedUncertain
 			failedInARow = 0
-			continue
-		}
-
-		scope, err := sessionScope(d, s.CWD)
-		if err != nil {
-			return rep, err
-		}
-
-		// A grown session whose summary still has an open proposal:
-		// the proposal step would no-op on it (a pending decision is
-		// not swapped out), while this run would still spend a
-		// request and write the new digest — the new summary lost
-		// until the next growth. Skip without a request and without
-		// touching the pass2 row: the session stays eligible, the
-		// re-mine after the decision does the work.
-		var openSummary int
-		if err := d.SQL().QueryRow(
-			`SELECT COUNT(*) FROM review_items WHERE target=? AND fact_key=? AND scope=? AND state='open'`,
-			"note", summaryKey(s), scope).Scan(&openSummary); err != nil {
-			return rep, err
-		}
-		if openSummary > 0 {
-			rep.Waiting++
 			continue
 		}
 
@@ -454,18 +459,23 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			// here on, whatever the answer.
 			fixBatch()
 			if err != nil {
+				if errors.Is(err, model.ErrTimeout) {
+					// A slow local model will only slow the later
+					// requests too: the run stops after this one
+					// failure, with the timeout as the reason —
+					// whatever the failure count, the three-in-a-
+					// row message must not swallow it.
+					if _, werr := fail(model.Reason(err)); werr != nil {
+						return rep, werr
+					}
+					rep.Stopped = "model timeout"
+					return rep, nil
+				}
 				// The stored reason is the fixed code, never the
 				// raw error (model output may ride in it).
 				stop, werr := fail(model.Reason(err))
 				if werr != nil || stop {
 					return rep, werr
-				}
-				if errors.Is(err, model.ErrTimeout) {
-					// A slow local model will only slow the later
-					// requests too: the run stops after this one
-					// failure.
-					rep.Stopped = "model timeout"
-					return rep, nil
 				}
 				windowFailed = true
 				break
@@ -516,13 +526,19 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			row.Requests = sessReqs
 			fixBatch()
 			if err != nil {
+				if errors.Is(err, model.ErrTimeout) {
+					// Like a window timeout: the run stops with the
+					// timeout as the reason, whatever the failure
+					// count.
+					if _, werr := fail(model.Reason(err)); werr != nil {
+						return rep, werr
+					}
+					rep.Stopped = "model timeout"
+					return rep, nil
+				}
 				stop, werr := fail(model.Reason(err))
 				if werr != nil || stop {
 					return rep, werr
-				}
-				if errors.Is(err, model.ErrTimeout) {
-					rep.Stopped = "model timeout"
-					return rep, nil
 				}
 				continue
 			}

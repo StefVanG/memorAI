@@ -364,7 +364,11 @@ func Init(home string) error {
 	if err := ensureConfig(home); err != nil {
 		return err
 	}
-	if _, err := db.Open(filepath.Join(home, "memorai.db")); err != nil {
+	diag, err := db.Open(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		return fmt.Errorf("memorai: open memorai.db: %w", err)
+	}
+	if err := diag.Close(); err != nil {
 		return fmt.Errorf("memorai: open memorai.db: %w", err)
 	}
 	return nil
