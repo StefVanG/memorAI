@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -216,21 +217,112 @@ func cutTo(s string, n int) string {
 	return cut + cutMark
 }
 
-// parsedResult is the shape the model is told to answer with.
+// lineList is a list of line numbers the model answers with.
+// Qwen3.8 instruct answered a real chat with summary_lines written
+// as strings instead of numbers ("12", "L5", "[L7]"), and the typed
+// decode lost the whole answer (phase 3, fixes G): every element
+// that names a whole line is accepted — a whole JSON number, a string
+// holding a whole number, a string in the L<n> or [L<n>] tag form
+// (surrounding spaces allowed) — and every other element (a
+// non-whole number, other text, null, an object) is dropped, never
+// an error for the whole answer. A field that is not an array at
+// all is one element; null is empty. The citation checks run as
+// before on what is left.
+type lineList []int
+
+// UnmarshalJSON decodes l from the model's line list: an array of
+// elements, a single element, or null. No element is an error: the
+// ones that name no whole line are dropped.
+func (l *lineList) UnmarshalJSON(data []byte) error {
+	var elems []json.RawMessage
+	if err := json.Unmarshal(data, &elems); err != nil {
+		// Not an array (a single number or string): one element.
+		// null decoded to nil elems above.
+		elems = []json.RawMessage{data}
+	}
+	for _, e := range elems {
+		if n, ok := lineElement(e); ok {
+			*l = append(*l, n)
+		}
+	}
+	return nil
+}
+
+// lineElement decodes one line-list element. ok is false for a
+// non-whole number, other text, null, an object or a nested array.
+func lineElement(raw json.RawMessage) (int, bool) {
+	switch raw[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, false
+		}
+		return lineString(s)
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		var n json.Number
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return 0, false
+		}
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+		// A whole value in a non-integer literal form (12.0, 1e2);
+		// the range check keeps the float64 round-trip exact.
+		f, err := n.Float64()
+		if err != nil || f != math.Trunc(f) || f < math.MinInt32 || f > math.MaxInt32 {
+			return 0, false
+		}
+		return int(f), true
+	default:
+		// null, true, false, an object or an array: dropped.
+		return 0, false
+	}
+}
+
+// lineString parses a string element: a whole number, or the tag
+// form L<n> or [L<n>] (surrounding spaces allowed). [12] is other
+// text: the bracketed form is only the tag.
+func lineString(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	if s[0] == '[' {
+		if len(s) < 3 || s[len(s)-1] != ']' {
+			return 0, false
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+		if !strings.HasPrefix(s, "L") {
+			return 0, false
+		}
+	}
+	if strings.HasPrefix(s, "L") {
+		s = s[1:]
+	}
+	i, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return i, true
+}
+
+// parsedResult is the shape the model is told to answer with. The
+// line lists decode through lineList; the other fields keep their
+// strict types, and a wrong type there still fails the decode.
 type parsedResult struct {
 	Summary      string       `json:"summary"`
-	SummaryLines []int        `json:"summary_lines"`
+	SummaryLines lineList     `json:"summary_lines"`
 	Items        []parsedItem `json:"items"`
 }
 
 // parsedItem is one of the model's items, as answered.
 type parsedItem struct {
-	Kind         string `json:"kind"`
-	Text         string `json:"text"`
-	Reason       string `json:"reason"`
-	ReasonStated bool   `json:"reason_stated"`
-	Outcome      string `json:"outcome"`
-	Lines        []int  `json:"lines"`
+	Kind         string   `json:"kind"`
+	Text         string   `json:"text"`
+	Reason       string   `json:"reason"`
+	ReasonStated bool     `json:"reason_stated"`
+	Outcome      string   `json:"outcome"`
+	Lines        lineList `json:"lines"`
 }
 
 // ParseResult decodes one window's model answer into a Result

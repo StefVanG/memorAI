@@ -322,6 +322,98 @@ func TestParseMerge(t *testing.T) {
 	}
 }
 
+// TestParseResultStringLineNumbers (phase 3, fixes G): Qwen3.8
+// instruct answered a real chat with summary_lines written as
+// strings instead of numbers, and the typed decode lost the whole
+// answer. Every element that names a whole line is accepted — a
+// whole JSON number, a string holding a whole number, a string in
+// the L<n> or [L<n>] tag form — the rest is dropped, never an error;
+// a field that is not an array is one element.
+func TestParseResultStringLineNumbers(t *testing.T) {
+	w := Window{
+		Lines: []int{1, 3, 5, 7},
+		Text:  "[L1] user: alpha\n\n[L3] user: beta\n\n[L5] agent: gamma\n\n[L7] user: delta",
+	}
+	raw := `{"summary": "They chose sqlite", "summary_lines": ["3", "L5", "[L7]"],
+ "items": [{"kind": "decision", "text": "keep sqlite", "lines": ["5"]}]}`
+	res, inv, _, err := ParseResult(raw, w)
+	if err != nil {
+		t.Fatalf("ParseResult: %v", err)
+	}
+	if want := []int{3, 5, 7}; !reflect.DeepEqual(res.SummaryLines, want) {
+		t.Errorf("SummaryLines = %v, want %v (strings and tags resolved)", res.SummaryLines, want)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("Items = %d, want 1: %+v", len(res.Items), res.Items)
+	}
+	if want := []int{5}; !reflect.DeepEqual(res.Items[0].Lines, want) {
+		t.Errorf("item lines = %v, want %v (a string element kept)", res.Items[0].Lines, want)
+	}
+	if len(inv) != 0 {
+		t.Errorf("Invalid = %v, want empty (every line resolved)", inv)
+	}
+
+	// Mixed elements: the ones that name no whole line are dropped,
+	// never an error — the answer survives.
+	pw := promptWindow()
+	res, inv, _, err = ParseResult(
+		`{"summary": "They chose sqlite", "summary_lines": [3, "x", 4.5, null, "L4"], "items": []}`, pw)
+	if err != nil {
+		t.Fatalf("ParseResult (mixed): %v", err)
+	}
+	if want := []int{3, 4}; !reflect.DeepEqual(res.SummaryLines, want) {
+		t.Errorf("SummaryLines = %v, want %v (x, 4.5 and null dropped)", res.SummaryLines, want)
+	}
+	if len(inv) != 0 {
+		t.Errorf("Invalid = %v, want empty", inv)
+	}
+
+	// A field that is not an array is one element.
+	res, inv, _, err = ParseResult(
+		`{"summary": "They chose sqlite", "summary_lines": [1], "items": [{"kind": "note", "text": "prefers sqlite", "lines": "L5"}]}`, w)
+	if err != nil {
+		t.Fatalf("ParseResult (non-array): %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("Items = %d, want 1: %+v", len(res.Items), res.Items)
+	}
+	if want := []int{5}; !reflect.DeepEqual(res.Items[0].Lines, want) {
+		t.Errorf("item lines = %v, want %v (a bare tag is one element)", res.Items[0].Lines, want)
+	}
+	if len(inv) != 0 {
+		t.Errorf("Invalid = %v, want empty", inv)
+	}
+
+	// Nothing else is loosened: the other fields keep their types,
+	// and a wrong type there still fails the decode.
+	for name, raw := range map[string]string{
+		"number kind":   `{"summary": "x", "summary_lines": [1], "items": [{"kind": 3, "text": "t", "lines": [1]}]}`,
+		"string stated": `{"summary": "x", "summary_lines": [1], "items": [{"kind": "note", "text": "t", "reason_stated": "yes", "lines": [1]}]}`,
+	} {
+		_, _, _, err := ParseResult(raw, pw)
+		if err == nil || err.Error() != "unparseable model output" {
+			t.Errorf("ParseResult(%s) err = %v, want unparseable model output", name, err)
+		}
+	}
+}
+
+// TestParseMergeStringLineNumbers (phase 3, fixes G): the merge
+// answer resolves string line numbers with the same rules.
+func TestParseMergeStringLineNumbers(t *testing.T) {
+	allLines := []int{1, 2, 3}
+	raw := `{"summary": "They chose sqlite", "summary_lines": ["1", "L2", "x", 2.5]}`
+	s, sl, _, err := ParseMerge(raw, allLines)
+	if err != nil {
+		t.Fatalf("ParseMerge: %v", err)
+	}
+	if want := "They chose sqlite"; s != want {
+		t.Errorf("summary = %q, want %q", s, want)
+	}
+	if want := []int{1, 2}; !reflect.DeepEqual(sl, want) {
+		t.Errorf("lines = %v, want %v (x and 2.5 dropped)", sl, want)
+	}
+}
+
 // TestPromptsExact (phase 3, task 1 note): the prompts are the brief's
 // exact text, with the [L<n>] tags intact. The expected strings are
 // built independently of the constants, the angle brackets by
