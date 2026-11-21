@@ -28,6 +28,18 @@
 // copy sits under a different root: `picture` there serves the
 // section with the same text, fresh — the bound file's hash matches
 // the copy's content.
+//
+// Phase-5 scope: A also carries verified edges of all three
+// relations (a user-stated setting edge, a parser-approved image
+// edge, a user-stated whole-repo template edge) and a
+// subject-linked lesson. On A the impact of the base image's
+// Dockerfile returns all three relations, and the impact of the
+// service's Dockerfile carries the subject-linked lesson; both
+// equal B's after the restore. A repo left out of B's checkout
+// shows its edge end unresolved, is listed by restore --check, and
+// the check lists nothing once the repo is back under the root.
+// On a disposable restored copy, retracting one edge changes the
+// impact: the answer is computed from the store, never fixed.
 package cli_test
 
 import (
@@ -35,6 +47,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +69,20 @@ func TestPortability(t *testing.T) {
 	repoA := filepath.Join(codeA, "demo")
 	newRepo(t, repoA, map[string]string{
 		"src/main.go": "package main\n\nfunc main() {}\n",
+		"Dockerfile":  "FROM reg.example/base:1.2\n",
+	})
+	repoHost := filepath.Join(codeA, "host")
+	newRepo(t, repoHost, map[string]string{
+		"hosts/web.env": "BASE_TAG=2026.11\n",
+	})
+	repoBase := filepath.Join(codeA, "base")
+	newRepo(t, repoBase, map[string]string{
+		"Dockerfile":   "ARG BASE_TAG=2026.11\nFROM reg.example/base:${BASE_TAG}\n",
+		"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+	})
+	repoTmpl := filepath.Join(codeA, "tmpl")
+	newRepo(t, repoTmpl, map[string]string{
+		"Dockerfile": "FROM reg.example/other:1.2\n",
 	})
 	if err := store.Init(homeA); err != nil {
 		t.Fatalf("init A: %v", err)
@@ -91,6 +118,62 @@ func TestPortability(t *testing.T) {
 	}
 
 	run("repos", "scan")
+
+	// Phase-5 scope: verified edges of all three relations and a
+	// subject-linked lesson (design tests 3 and 9). The impact of
+	// the base image's Dockerfile must return all three relations,
+	// and it rides the backup like every other memory.
+	hostID, err := repos.Identity(repoHost, nil)
+	if err != nil {
+		t.Fatalf("host id: %v", err)
+	}
+	baseID, err := repos.Identity(repoBase, nil)
+	if err != nil {
+		t.Fatalf("base id: %v", err)
+	}
+	run("edge", "add", "host:hosts/web.env#BASE_TAG", "base:Dockerfile#BASE_TAG",
+		"--relation", "setting", "--note", "the base image's tag comes from the host config")
+	if got := run("edge", "suggest"); !strings.Contains(got, "proposed 1, already open 0, previously rejected 0, already verified 0") {
+		t.Fatalf("edge suggest printed %q, want one candidate (base produces, demo builds)", got)
+	}
+	dSug := openDB(t, homeA)
+	var edgeItemID int64
+	if err := dSug.SQL().QueryRow(
+		`SELECT id FROM review_items WHERE target='edge' AND state='open' AND proposer=?`,
+		review.ParserProposer).Scan(&edgeItemID); err != nil {
+		t.Fatalf("the parser's edge item is not open: %v", err)
+	}
+	dSug.Close()
+	if got := run("approve", fmt.Sprintf("edge-%d", edgeItemID)); !strings.Contains(got, "approved") {
+		t.Fatalf("approve the parser's edge: %s", got)
+	}
+	run("edge", "add", "base:", "tmpl:", "--relation", "template",
+		"--note", "tmpl is a copy of the base repo")
+	run("lesson", "cache-clear", "--repo", repoA,
+		"--tried", "cleared the cache before the deploy",
+		"--outcome", "deploys are clean",
+		"--subject", "demo:Dockerfile")
+
+	impactBaseA := run("impact", "base:Dockerfile")
+	for _, want := range []string{
+		"(setting)", "(image)", "(template)",
+		"demo:Dockerfile:1", "tmpl:Dockerfile:1", "host:hosts/web.env:1#BASE_TAG",
+	} {
+		if !strings.Contains(impactBaseA, want) {
+			t.Fatalf("impact of the base Dockerfile on A lacks %q:\n%s", want, impactBaseA)
+		}
+	}
+	impactDemoA := run("impact", "demo:Dockerfile")
+	for _, want := range []string{
+		"base:Dockerfile",
+		"lessons:",
+		"lesson cache-clear: cleared the cache before the deploy → deploys are clean",
+	} {
+		if !strings.Contains(impactDemoA, want) {
+			t.Fatalf("impact of demo on A lacks %q:\n%s", want, impactDemoA)
+		}
+	}
+
 	// A picture section bound to a repo file (phase-4 scope): it
 	// rides the backup like every other memory, and on B — where
 	// the repo copy sits under a different root — the picture must
@@ -227,6 +310,14 @@ func TestPortability(t *testing.T) {
 	codeB := filepath.Join(B, "code")
 	repoB := filepath.Join(codeB, "demo")
 	copyTree(t, repoA, repoB)
+	repoHostB := filepath.Join(codeB, "host")
+	copyTree(t, repoHost, repoHostB)
+	copyTree(t, repoBase, filepath.Join(codeB, "base"))
+	copyTree(t, repoTmpl, filepath.Join(codeB, "tmpl"))
+	// A copy of host kept outside B's root: the unconfigured-repo
+	// step removes it from the checkout and puts it back.
+	hostStash := filepath.Join(base, "host-stash")
+	copyTree(t, repoHost, hostStash)
 	t.Setenv("HOME", B)
 	if err := os.MkdirAll(homeB, 0o700); err != nil {
 		t.Fatalf("mkdir B: %v", err)
@@ -264,6 +355,51 @@ func TestPortability(t *testing.T) {
 	// fresh there, with the same text as on A.
 	if got := run("picture", "--repo", repoB); got != pictureA {
 		t.Fatalf("picture differs between A and B:\nA:\n%s\nB:\n%s", pictureA, got)
+	}
+
+	// The edges and the subject-linked lesson (phase-5 scope): the
+	// impact on B equals A's — the walks and the render use the
+	// repos' logical names, and every edge end resolves at the new
+	// paths.
+	if got := run("impact", "base:Dockerfile"); got != impactBaseA {
+		t.Fatalf("impact of the base Dockerfile differs between A and B:\nA:\n%s\nB:\n%s", impactBaseA, got)
+	}
+	if got := run("impact", "demo:Dockerfile"); got != impactDemoA {
+		t.Fatalf("impact of demo differs between A and B:\nA:\n%s\nB:\n%s", impactDemoA, got)
+	}
+
+	// A repo left out of the checkout shows its edge end
+	// unresolved, restore --check lists the repo and the evidence,
+	// and the repo back under the root (re-scanned) clears it.
+	if err := os.RemoveAll(repoHostB); err != nil {
+		t.Fatal(err)
+	}
+	out, rc = runRaw("restore", "--check")
+	if rc != 1 {
+		t.Fatalf("restore --check: exit %d, want 1 (a repo is missing):\n%s", rc, out)
+	}
+	if !strings.Contains(out, "repo missing: host (id "+hostID) {
+		t.Fatalf("restore --check does not list the missing repo:\n%s", out)
+	}
+	if !strings.Contains(out, "unresolved: edge "+hostID+"|hosts/web.env|BASE_TAG|"+baseID+"|Dockerfile|BASE_TAG|setting hosts/web.env") {
+		t.Fatalf("restore --check does not list the edge evidence as unresolved:\n%s", out)
+	}
+	if got := run("impact", "base:Dockerfile"); got == impactBaseA || !strings.Contains(got, "unresolved: repo not found") {
+		t.Fatalf("the impact does not flag the missing repo's edge end:\n%s", got)
+	}
+	// The config edit: the repo is back under the root and
+	// re-scanned; the check lists nothing.
+	copyTree(t, hostStash, repoHostB)
+	run("repos", "scan")
+	out, rc = runRaw("restore", "--check")
+	if rc != 0 {
+		t.Fatalf("restore --check after the config edit: exit %d, want 0:\n%s", rc, out)
+	}
+	if strings.Contains(out, "unresolved") || strings.Contains(out, "repo missing") {
+		t.Fatalf("restore --check lists findings after the config edit:\n%s", out)
+	}
+	if got := run("impact", "base:Dockerfile"); got != impactBaseA {
+		t.Fatalf("impact differs after the config edit:\nA:\n%s\nB:\n%s", impactBaseA, got)
 	}
 
 	// The session-derived records on B: the session is not on this
@@ -316,5 +452,37 @@ func TestPortability(t *testing.T) {
 	}
 	if !strings.Contains(out, "repo missing:") {
 		t.Fatalf("restore --check does not list the missing repo:\n%s", out)
+	}
+
+	// Phase-5 scope, negative control: on a disposable restored
+	// copy, retracting one edge changes the impact — the answer is
+	// computed from the store, never fixed.
+	C := filepath.Join(base, "C")
+	homeC := filepath.Join(C, "home")
+	codeC := filepath.Join(C, "code")
+	if err := os.MkdirAll(homeC, 0o700); err != nil {
+		t.Fatalf("mkdir C: %v", err)
+	}
+	copyTree(t, repoA, filepath.Join(codeC, "demo"))
+	copyTree(t, hostStash, filepath.Join(codeC, "host"))
+	copyTree(t, repoBase, filepath.Join(codeC, "base"))
+	copyTree(t, repoTmpl, filepath.Join(codeC, "tmpl"))
+	writeConfigFile(t, homeC, store.Config{Roots: []string{codeC}})
+	t.Setenv("MEMORAI_HOME", homeC)
+	t.Setenv("MEMORAI_PASSPHRASE", "portability-backup-pass")
+	out, rc = runRaw("restore", backupPath)
+	if rc != 0 {
+		t.Fatalf("restore into C: exit %d: %s", rc, out)
+	}
+	dC := openDB(t, homeC)
+	var settingRow int64
+	if err := dC.SQL().QueryRow(
+		`SELECT row FROM edges WHERE relation='setting' AND status='verified'`).Scan(&settingRow); err != nil {
+		t.Fatalf("the setting edge is not verified on C: %v", err)
+	}
+	dC.Close()
+	run("edge", "retract", strconv.FormatInt(settingRow, 10), "--reason", "negative control")
+	if got := run("impact", "base:Dockerfile"); got == impactBaseA || strings.Contains(got, "(setting)") {
+		t.Fatalf("retracting the edge did not change the impact:\n%s", got)
 	}
 }

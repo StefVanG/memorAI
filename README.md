@@ -6,9 +6,13 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: phase 3 of [`docs/design.md`](docs/design.md)** — the
-store is SQLite with a transactional audit, the read-only history
-adapters report on agent sessions (docs/history-formats.md), records
+**Status: design phases 0–3 of [`docs/design.md`](docs/design.md)
+complete** (the model mining from phase 5 ships with them — the
+**Model (optional)** and **Batch quality** below — and, from this
+phase 5, awareness of the code: the **Awareness (`impact`)** below;
+phase 4 is next) — the store is SQLite with a transactional audit,
+the read-only history adapters report on agent sessions
+(docs/history-formats.md), records
 — notes, decisions, lessons and rules — are written from the CLI and
 the MCP server, with review: an agent's own idea is queued and waits
 for you (or, while you are away, for the reviewer agent), never
@@ -36,6 +40,13 @@ serves, per repo, the map computed from the checkout plus the
 understanding sections the agents write about it — served fresh or
 stale against the bound files, cleaned of secrets before storage,
 and kept out of the recall answers (the **Shared picture** below).
+The memory is aware of the code it is about, too: `edge` states the
+verified relationships between repo files — image, template and
+setting — each with memorAI's own secret-cleaned evidence on both
+ends, and `impact` walks them before a change is planned: what a
+file affects downstream, what it inherits upstream, the unknown
+boundaries and the lessons about the files at hand (the
+**Awareness (`impact`)** below).
 
 ## Principles
 
@@ -159,7 +170,7 @@ memorai check
 memorai verify [<fact key>]
 memorai note <key> <text> [--repo <path>] [--evidence <text>]
 memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [--repo <path>] [--evidence <text>]
-memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
+memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--subject <end>] [--evidence <text>]
 memorai rule <key> <text> [--repo <path>] [--evidence <text>]
 memorai record history <kind> <key> [--repo <path>]
 memorai pending [--mined]
@@ -186,6 +197,11 @@ memorai mine resume
 memorai mine report
 memorai mine clear <id>
 memorai doctor
+memorai edge add <up> <down> --relation R [--note N]
+memorai edge list
+memorai edge retract <row> --reason <text>
+memorai edge suggest
+memorai impact <path[#SETTING]|repo:path[:line][#SETTING]|repo>
 memorai backup <file>
 memorai restore <file> [--force]
 memorai restore --check
@@ -201,9 +217,13 @@ memorai restore --check
 - `note`, `decision`, `lesson` and `rule` store a record as you,
   directly (S1). `--repo <path>` scopes the record to that repo's
   root commit (without it: global). A decision or lesson that
-  replaces an earlier one needs `--why-changed`. `record history`
-  prints the record's chain, newest first: one line
-  `<valid_from> <status> <text>` per row.
+  replaces an earlier one needs `--why-changed`. `lesson` takes
+  `--subject <end>` (repeatable) — the files and settings the lesson
+  is about, `<repo>:<path>[:<line>][#SETTING]` or `<repo>:` for the
+  whole repo, each stored canonical (an unknown repo or an untracked
+  file is refused) — so `impact` reaches the lesson from the files
+  it applies to. `record history` prints the record's chain, newest
+  first: one line `<valid_from> <status> <text>` per row.
 - `check` prints every drifted copy and every lost pattern; exit 1
   while anything needs attention.
 - `verify [<fact key>]` runs the allowlisted probes of the config's
@@ -230,13 +250,15 @@ memorai restore --check
   (`probe <key>: <exec> not found on this machine`); exit 1 when
   any probe could not run or no probe is configured for the given
   key.
-- `pending` lists the fact and record proposals queued for a
-  decision; `--mined` lists the mined candidates instead — the items
-  the backfill proposed (proposer `memorai-mining`) that wait for the
-  configured reviewer agent. `show`, `approve` and `reject` take the
-  item's id —
-  `fact-<n>`, `note-<n>`, `decision-<n>`, `lesson-<n>` or
-  `rule-<n>` — and an id with the wrong prefix is refused. `show`
+- `pending` lists the fact, record and edge proposals an agent
+  queued for a decision; `--mined` lists the machine candidates
+  instead — the items the backfill, the model mining, the probes and
+  the image parser proposed that wait for the configured reviewer
+  agent. A repo-scoped item — a record, a fact or an edge proposal —
+  names its repos by their logical names: you review names, not
+  identities. `show`, `approve` and `reject` take the item's id —
+  `fact-<n>`, `edge-<n>`, `note-<n>`, `decision-<n>`, `lesson-<n>`
+  or `rule-<n>` — and an id with the wrong prefix is refused. `show`
   prints the item's full detail: the header line, every field of the
   proposal, every evidence entry, and the current version it would
   replace rendered the same way (or `replaces: nothing (new)`); the
@@ -483,6 +505,65 @@ memorai restore --check
   run's time and scrub count are stored in settings, and
   `memorai summary` prints `doctor: last run <date>, <n> secret
   spans removed` (or `doctor: never run`).
+- `edge add <up> <down> --relation R [--note N]` states an edge as
+  you (S1, stored verified now): two ends, `<repo>:<path>[:<line>][#SETTING]`,
+  or `<repo>:` for a whole repo — a template edge only, a note
+  required — and the relation: `image` (down builds from or runs an
+  image up produces), `template` (down copies up and should follow
+  it) or `setting` (down uses a setting up defines). memorAI takes
+  its own evidence on both ends before the row is written: for a
+  line or a setting, the line as it stands at statement time,
+  secret-cleaned, with the whole file's fingerprint; for a whole
+  repo, the cleaned note. Prints `stored: edge <up> -> <down>
+  (<relation>)`.
+- `edge list` prints every verified edge, one line each:
+  `#<row> <up> -> <down> (<relation>) [<source class>]` — the row
+  number is the id `edge retract` takes.
+- `edge retract <row> --reason <text>` takes an edge back with the
+  reason on the row (supersede style): it leaves the walk, not the
+  store.
+- `edge suggest` runs the image parser over the tracked repos: a
+  compose service that both builds and names an image in one repo,
+  with the same image name consumed in another, becomes a review
+  item (proposer `memorai-parser`, S2 on approval — approved only
+  while the lines memorAI quoted at proposal time still hold, and
+  never by the proposer). The report counts the run: `proposed <n>,
+  already open <n>, previously rejected <n>, already verified <n>`.
+  It finds nothing when no tracked compose service both builds and
+  names an image — an image built in CI is not produced in any
+  tracked repo — and the chain is then stated by hand with `edge
+  add`: `template` between the repos that build the same image,
+  `setting` for the values the image consumes.
+- `impact <target>` answers "what does a change to this affect?"
+  before it is planned: the target is a path in the current checkout
+  (optionally `path#SETTING`), an end in the `<repo>:` form, or a
+  tracked repo name (or identity, or unique id prefix) for the whole
+  repo. It walks only the verified edges, in two pure directions:
+  **downstream** — what a change to the target reaches — and
+  **upstream** — what the target inherits — at most 8 hops deep. A
+  node the upstream walk reached is never expanded downstream, so
+  two services that share a base image are not each other's
+  downstream, and a file two verified edges reach shows both hops.
+  Every hop is `<depth>: <up> -> <down> (<relation>)`, with the
+  destination repo's role when it is known and each end's evidence
+  state when it is not ok — `stale: evidence changed since <date>,
+  re-check`, `unresolved: repo not found`, `source-gone`; under an
+  upstream hop into a Dockerfile, the parent's `ARG`/`ENV` lines as
+  `inherits: <file>:<line>: <text>`. The answer also lists the
+  unknown boundaries: every open edge proposal that touches a
+  reached node (`proposed, not followed: <up> -> <down>
+  (<relation>)` — proposals are shown, never followed), and, when
+  nothing is reachable at all, `no known edges: unknown, not 'no
+  impact'` — a missing edge is unknown, never "no impact". Under
+  `lessons:` it lists the current lessons about the files at hand —
+  matched by their subjects (the `--subject` ends, setting-aware) or
+  by their `repo_file`/`repo_commit` evidence — as `lesson <key>:
+  <tried> → <outcome>; why: <reason>[; conditions: <c>]; evidence:
+  <summary> (<state>)`, with an unrecorded reason printed as
+  `not recorded`, never an invented one. Repos render by their
+  logical names, the whole answer passes the secret redaction like
+  every other output, and the MCP tool `memorai_impact` returns the
+  same text.
 - `backup <file>` writes the whole data home (store and config) to
   `<file>` as an age-encrypted archive — the one write memorAI makes
   outside the home. The file is mode `0600` and is never overwritten.
@@ -594,6 +675,80 @@ inside one.
 
 Every line these surfaces print goes through the secret redaction:
 a hand-edited store cannot leak through them.
+
+## Awareness (`impact`)
+
+Recall answers "what do we know?"; awareness answers "what does a
+change affect?" before the change is planned. The unit is the
+**edge**: a verified relationship between two files, the two ends
+of an `<repo>:<path>[:<line>][#SETTING]` (a whole-repo end is
+`<repo>:`), and one of the three fixed relations — `image` (down
+builds from or runs an image up produces), `template` (down copies
+up and should follow it) or `setting` (down uses a setting up
+defines).
+
+**Only verified edges are ever followed.** An edge comes into the
+walk three ways, and every way ends in a decision you can see:
+
+- **You state it** — `memorai edge add` or the MCP tool
+  `memorai_edge` with `said_by "user"` — and it is stored verified
+  now (S1).
+- **The image parser proposes it** — `memorai edge suggest` runs
+  over the tracked Dockerfiles and compose files and queues its
+  candidates through the review queue (S2 on approval). Approval is
+  re-checked against the code: an edge is approved only while the
+  lines memorAI quoted at proposal time still hold, and never by
+  the proposer.
+- **An agent proposes it** — `memorai_edge` with `said_by
+  "agent"` — and it waits in the queue like every other S3
+  proposal, the same rules as the record tools.
+
+Every edge carries memorAI's own evidence on **both ends**, taken
+when the edge is written: for a line or a setting end, the line as
+it stands then, secret-cleaned, with the whole file's fingerprint;
+for a whole-repo end, the cleaned note. Nothing the agent says
+about the line is stored — the quote is memorAI's. The evidence
+states re-resolve at read time: `ok`, `stale` (the evidence
+changed since the observation the edge names — re-check),
+`unresolved` (the repo is not in the current roots — it re-appears
+when the repo is back) and `source-gone`.
+
+`memorai impact <target>` (and the MCP `memorai_impact`, which
+returns the same text) walks the verified edges from the target —
+a path in the current checkout, optionally `#SETTING`, an end in
+the `<repo>:` form, or a tracked repo name — in two pure
+directions, at most 8 hops deep:
+
+- **downstream** — what a change to the target reaches. A node the
+  upstream walk reached is never expanded downstream: two services
+  that share a base image are siblings, not each other's impact,
+  and a file two verified edges reach shows both hops.
+- **upstream** — what the target inherits, with the parent
+  Dockerfile's `ARG`/`ENV` lines under the hop as
+  `inherits: <file>:<line>: <text>` — the settings a change to the
+  parent moves into this file.
+
+The answer is never empty and never guesses: a section with
+nothing to show reads `(none)`; the **unknown boundaries** list
+every open edge proposal that touches a reached node (`proposed,
+not followed: <up> -> <down> (<relation>)` — proposals are shown,
+never followed), and a target nothing is connected to answers
+`no known edges: unknown, not 'no impact'` — a missing edge is
+unknown, never "no impact".
+
+Under `lessons:` the answer lists the current lessons **about the
+files at hand** — matched by the record's subjects (the
+`lesson --subject <end>` ends, setting-aware: a subject with a
+setting matches a node reached by a hop that carried that setting
+on its arriving end; a whole-repo subject matches every node of
+its repo) or by its `repo_file`/`repo_commit` evidence — each as
+`lesson <key>: <tried> → <outcome>; why: <reason>; evidence:
+<summary> (<state>)`, redacted like every other line. A superseded
+lesson leaves the impact the moment it is superseded; `memorai
+query` keeps its chain.
+
+The recall preamble says when to call it: the MCP `instructions`
+end with *Call memorai_impact before planning a change.*
 
 ## Shared picture
 
@@ -866,15 +1021,22 @@ Every agent-facing and CLI surface hides matching text as
 
 ## MCP server
 
-The server speaks MCP on stdin/stdout and exposes eighteen tools:
+The server speaks MCP on stdin/stdout and exposes twenty tools:
 `memorai_session_start`, `memorai_fact_get`, `memorai_fact_search`,
 `memorai_fact_propose`, `memorai_find`, `memorai_pending`, the four
-record tools `memorai_note`, `memorai_decision`, `memorai_lesson`,
+record tools `memorai_note`, `memorai_decision`, `memorai_lesson`
+(with `subjects`, the lesson's files, repeatable) and
 `memorai_rule`, the four review tools `memorai_review_approve`,
 `memorai_review_reject`, `memorai_review_show`,
 `memorai_review_next`, the two recall tools `memorai_query` and
-`memorai_brief`, and the two picture tools `memorai_picture` and
-`memorai_picture_update` (the **Shared picture**, above).
+`memorai_brief`, the two picture tools `memorai_picture` and
+`memorai_picture_update` (the **Shared picture**, above), and the
+two awareness tools `memorai_edge` and `memorai_impact` (the
+**Awareness (`impact`)**, above): `memorai_edge` takes `up`,
+`down`, `relation` and an optional `note` with `said_by` — user
+stores the edge verified now, agent queues it for review — and
+`memorai_impact` takes `target` in the same three forms the CLI
+takes and returns the same rendered answer.
 `memorai_review_show`
 prints a queued change in full — every field of the proposal, its
 evidence, and the current version it would replace — read-only, open
