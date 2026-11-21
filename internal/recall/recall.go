@@ -25,6 +25,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
@@ -394,9 +395,15 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 		}
 		minedLines := review.MinedDecisionLines(decided)
 		if len(listed) > 0 || len(minedLines) > 0 {
+			// The ends of a decided edge item render with the
+			// repos' logical names, like every other review line.
+			rs, err := repos.Load(d)
+			if err != nil {
+				return "", err
+			}
 			all = append(all, "Decided for you by the reviewer agent:")
 			for i := range listed {
-				all = append(all, review.DecidedLine(listed[i]))
+				all = append(all, review.DecidedLine(listed[i], rs))
 			}
 			all = append(all, minedLines...)
 		}

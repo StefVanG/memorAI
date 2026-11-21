@@ -24,6 +24,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
@@ -2772,5 +2773,80 @@ func TestImpactCLI(t *testing.T) {
 	so5, eo5, rc := run("impact", "nowhere:nothing.txt:1")
 	if rc != 1 || !strings.Contains(eo5, "nowhere") {
 		t.Fatalf("impact of an unknown repo = %d, stderr %q%s, want an error naming it", rc, eo5, so5)
+	}
+}
+
+// TestPendingShowsRepoNames: memorai pending and memorai show edge-N
+// print an edge proposal's ends with the repos' logical names
+// (name:path:line), not the 40-hex repo identity: the human
+// reviewing the queue reads names; the identity is how the store
+// keeps repos apart, not how it shows them. Ends that do not resolve
+// keep the identity.
+func TestPendingShowsRepoNames(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	newRepo(t, filepath.Join(root, "base"), map[string]string{"Dockerfile": "# base\nARG BASE=1.2\n"})
+	newRepo(t, filepath.Join(root, "app"), map[string]string{"Dockerfile": "FROM reg.example/base:1.2\n"})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+	// An agent's edge proposal between the two named repos: the
+	// proposer is not a machine proposer, so the item waits in the
+	// user's pending queue.
+	d := openDB(t, home)
+	rs, err := repos.Load(d)
+	if err != nil {
+		t.Fatalf("repos.Load: %v", err)
+	}
+	up, err := edges.ParseEnd("base:Dockerfile:2", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up: %v", err)
+	}
+	down, err := edges.ParseEnd("app:Dockerfile:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down: %v", err)
+	}
+	if _, err := review.ProposeEdge(d, rs, "executor", edges.Edge{
+		Up: up, Down: down, Relation: "image", Note: "app builds from the base image",
+	}, now); err != nil {
+		t.Fatalf("ProposeEdge: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"pending"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("pending exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	so := out.String()
+	if !strings.Contains(so, "base:Dockerfile:2 -> app:Dockerfile:1 (image)") {
+		t.Fatalf("pending = %q, want the ends by repo name (name:path:line)", so)
+	}
+	for _, r := range rs {
+		if strings.Contains(so, r.ID) {
+			t.Fatalf("pending prints the 40-hex identity %s instead of the repo name:\n%s", r.ID, so)
+		}
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"show", "edge-1"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show edge-1 exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	so2 := out.String()
+	for _, want := range []string{"up: base:Dockerfile:2", "down: app:Dockerfile:1"} {
+		if !strings.Contains(so2, want) {
+			t.Fatalf("show edge-1 lacks %q:\n%s", want, so2)
+		}
 	}
 }

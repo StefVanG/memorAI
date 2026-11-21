@@ -1217,10 +1217,11 @@ func minedDecisionEvent(tx *sql.Tx, actor string, itemID int64, state string) (*
 // up -> down (relation); record items carry the proposer's client
 // name and the scope, which the decider needs to know (design §6).
 // The text, the value, the proposer and the summary go through
-// secrets.Redact: the line is shown to agents. The ends render with
-// the full repo identity (Line has no repo map to resolve names
-// against; the CLI's edge list shows the logical names).
-func Line(it Item) string {
+// secrets.Redact: the line is shown to agents. An edge item's ends
+// render with the repos' logical names from rs (the caller's
+// repos.Load) — the human reviewing the queue reads names, not the
+// 40-hex identity; ends that do not resolve keep it.
+func Line(it Item, rs map[string]repos.Repo) string {
 	if it.Target == "fact" {
 		summary := ""
 		if len(it.Proposal.Evidence) > 0 {
@@ -1234,7 +1235,7 @@ func Line(it Item) string {
 			return fmt.Sprintf("edge-%d (no edge proposal stored)", it.ID)
 		}
 		return fmt.Sprintf("edge-%d %s -> %s (%s) (proposed by %s)",
-			it.ID, it.Edge.Up.String(nil), it.Edge.Down.String(nil),
+			it.ID, it.Edge.Up.String(rs), it.Edge.Down.String(rs),
 			it.Edge.Relation, secrets.Redact(it.Proposer))
 	}
 	summary := ""
@@ -1281,14 +1282,14 @@ func DecidedByOthers(d *db.DB, since time.Time) ([]Item, error) {
 // the verb, the decider, the stored decision time, the item's own
 // line, and the checked note. Every field goes through
 // secrets.Redact (the store can be edited by hand).
-func DecidedLine(it Item) string {
+func DecidedLine(it Item, rs map[string]repos.Repo) string {
 	verb := "approved"
 	if it.State == "rejected" {
 		verb = "rejected"
 	}
 	return fmt.Sprintf("%s-%d %s by %s at %s: %s — checked: %s",
 		it.Target, it.ID, verb, secrets.Redact(it.DecidedBy), secrets.Redact(it.DecidedAt),
-		Line(it), secrets.Redact(it.Checked))
+		Line(it, rs), secrets.Redact(it.Checked))
 }
 
 // Detail renders the review item in full: the Line header, every
@@ -1301,9 +1302,9 @@ func DecidedLine(it Item) string {
 // behind the decider's back. Every field goes through
 // secrets.Redact: the store can be edited by hand, and this text
 // is shown to agents and in terminals.
-func Detail(d *db.DB, it Item) (string, error) {
+func Detail(d *db.DB, it Item, rs map[string]repos.Repo) (string, error) {
 	var b strings.Builder
-	b.WriteString(Line(it))
+	b.WriteString(Line(it, rs))
 	b.WriteString("\n")
 	if it.Target == "fact" {
 		detailField(&b, "", "kind", it.Proposal.Kind)
@@ -1327,7 +1328,7 @@ func Detail(d *db.DB, it Item) (string, error) {
 		if it.Edge == nil {
 			return "", fmt.Errorf("memorai: review item %d has no edge proposal", it.ID)
 		}
-		edgeDetailFields(&b, "", it.Edge)
+		edgeDetailFields(&b, "", it.Edge, rs)
 		// The current verified edge of the same key, rendered the
 		// same way: the approval supersedes it, and the reviewer
 		// must see what they replace.
@@ -1347,7 +1348,7 @@ func Detail(d *db.DB, it Item) (string, error) {
 			return b.String(), nil
 		}
 		b.WriteString("replaces:\n")
-		edgeDetailFields(&b, "  ", cur)
+		edgeDetailFields(&b, "  ", cur, rs)
 		return b.String(), nil
 	}
 	recordDetailFields(&b, "", it.Record)
@@ -1386,11 +1387,11 @@ func recordDetailFields(b *strings.Builder, indent string, r records.Record) {
 // in a fixed order — and its evidence entries (the up end's row
 // first, then the down end's row), redacted, with the given indent
 // (the replaces: block is indented).
-func edgeDetailFields(b *strings.Builder, indent string, e *edges.Edge) {
+func edgeDetailFields(b *strings.Builder, indent string, e *edges.Edge, rs map[string]repos.Repo) {
 	detailField(b, indent, "relation", e.Relation)
 	detailField(b, indent, "note", e.Note)
-	detailField(b, indent, "up", e.Up.String(nil))
-	detailField(b, indent, "down", e.Down.String(nil))
+	detailField(b, indent, "up", e.Up.String(rs))
+	detailField(b, indent, "down", e.Down.String(rs))
 	detailField(b, indent, "up_via", e.UpVia)
 	detailField(b, indent, "source_class", e.SourceClass)
 	for i := range e.Evidence {

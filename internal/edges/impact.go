@@ -1,18 +1,36 @@
 // impact (phase 5, task 4, design §5): what a change to a target
 // touches, computed at read time by walking the verified edges from
-// it — downstream (what it affects) and upstream (what it inherits).
-// A node is a (repo, path) pair; the walk is breadth-first, each node
-// once, depth <= 8. An edge leaves a node downstream when its up end
-// — or the Dockerfile its compose service builds (UpVia) — is that
-// node; upstream when its down end is that node. A hop that would
-// arrive at a node already visited is not emitted: the result is a
-// tree, and a cycle of verified edges terminates. The target's
-// setting narrows the first hop to edges whose leaving end carries
-// that setting or none; later hops go by file. A whole-repo template
-// edge maps a file node to the same path in the other repo when it
-// is tracked there (the copy's line 1). Arriving upstream across an
-// image edge goes to the Dockerfile the producing service builds
-// (UpVia), so the walk reaches the settings the image inherits.
+// it — twice, once per direction. A node is a (repo, path) pair. The
+// downstream walk follows only edges leaving a node downstream (its
+// up end is the node, or — for an image edge — the Dockerfile its
+// compose service builds, UpVia, is the node; a whole-repo template
+// edge whose up repo is the node's repo maps the node to the same
+// path in the down repo when tracked there). The upstream walk
+// follows only edges whose down end is the node (a whole-repo
+// template edge whose down repo is the node's repo maps the node to
+// the same path in the up repo; arriving across an image edge goes to
+// the Dockerfile the producing service builds, UpVia, so the walk
+// reaches the settings the image inherits).
+//
+// Each walk is breadth-first, each node expanded once, depth <= 8,
+// with its own visited set — the target in both — and a node reached
+// by one walk is never expanded by the other: a node reached upstream
+// is not then walked downstream, so a change in a repo does not list
+// its siblings (the other copies of its template). Every verified
+// edge that leaves an expanded node in the walk's direction is
+// emitted as a hop — also when its destination was already reached at
+// the same or a greater depth, so parallel edges between the same
+// files (a template, a setting, an image) all show, the precise ones
+// not hidden behind the first-seen — and no edge is emitted twice in
+// one walk (an image edge leaves both its compose file and its
+// UpVia Dockerfile). A hop is not emitted when its destination is
+// the target, was reached at a smaller depth of the same walk (a
+// cycle's back-edge), or was reached by the other walk. The walks run
+// one after the other, downstream first, so the second suppresses its
+// hops into the first's nodes: a two-node cycle shows its forward
+// edge, not the back one. The target's setting narrows only the
+// first hop to edges whose leaving end carries that setting or none;
+// later hops go by file.
 //
 // Every hop carries the resolved state of both ends — a followed edge
 // is never silently trusted: stale (re-check) and unresolved (repo
@@ -73,26 +91,69 @@ type Impact struct {
 	Lessons    []string
 }
 
-// ImpactOf walks the verified edges of d from target, both ways:
-// downstream what a change to target affects, upstream what it
-// inherits. rs names the repos (the render shows their logical names,
-// never the 40-hex identity), res resolves the state of every end it
-// passes, and open holds the open edge proposals — listed as unknown
-// boundaries when they touch a reached node, never followed (only
-// verified edges are walked, design §4).
+// ImpactOf walks the verified edges of d from target, twice — the
+// downstream walk (what a change to target affects) and the upstream
+// walk (what it inherits), each pure in its direction; the file
+// comment says when a hop is emitted and when not. rs names the repos
+// (the render shows their logical names, never the 40-hex identity),
+// res resolves the state of every end it passes, and open holds the
+// open edge proposals — listed as unknown boundaries when they touch
+// a reached node, never followed (only verified edges are walked,
+// design §4).
 func ImpactOf(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, target End, open []Edge) (Impact, error) {
 	es, err := Current(d)
 	if err != nil {
 		return Impact{}, err
 	}
 	im := Impact{Target: target}
-	visited := map[string]bool{nodeKey(target.Repo, target.Path): true}
-	type step struct {
-		repo, path string
-		from       End
-		depth      int
+	targetKey := nodeKey(target.Repo, target.Path)
+	// The walks run one after the other, downstream first: the
+	// second walk sees the first's reached nodes and suppresses the
+	// hops into them (a cycle's back-edge the other way).
+	downHops, downVisited := walkDirection(es, rs, res, target, true, map[string]bool{targetKey: true})
+	im.Downstream = downHops
+	upOther := map[string]bool{targetKey: true}
+	for k := range downVisited {
+		upOther[k] = true
 	}
-	queue := []step{{repo: target.Repo, path: target.Path, from: target, depth: 0}}
+	upHops, upVisited := walkDirection(es, rs, res, target, false, upOther)
+	im.Upstream = upHops
+	if len(im.Downstream) == 0 && len(im.Upstream) == 0 {
+		// A missing edge is unknown, never "no impact" (design §4).
+		im.Unknown = append(im.Unknown, "no known edges: unknown, not 'no impact'")
+	}
+	for _, o := range open {
+		upKey := nodeKey(o.Up.Repo, o.Up.Path)
+		downKey := nodeKey(o.Down.Repo, o.Down.Path)
+		if downVisited[upKey] || downVisited[downKey] || upVisited[upKey] || upVisited[downKey] {
+			im.Unknown = append(im.Unknown,
+				fmt.Sprintf("proposed, not followed: %s -> %s (%s)", o.Up.String(rs), o.Down.String(rs), o.Relation))
+		}
+	}
+	return im, nil
+}
+
+// walkDirection runs one walk of the verified edges es from target in
+// one direction: breadth-first, each node expanded once, depth <=
+// maxImpactDepth. other holds the nodes the other walk reached — a
+// hop into one is not emitted, and the node is never expanded here
+// (a node reached by one walk is never expanded by the other). Every
+// edge that leaves an expanded node in this direction is emitted as a
+// hop, once per edge, also when its destination was already reached
+// at the same or a greater depth; a hop is not emitted when its
+// destination is the target or was reached at a smaller depth (a
+// cycle's back-edge). It returns the hops and the walk's reached
+// nodes (the target among them).
+func walkDirection(es []Edge, rs map[string]repos.Repo, res resolve.Resolver, target End, downstream bool, other map[string]bool) ([]Hop, map[string]bool) {
+	targetKey := nodeKey(target.Repo, target.Path)
+	depth := map[string]int{targetKey: 0}
+	emitted := map[string]bool{}
+	type step struct {
+		from  End
+		depth int
+	}
+	queue := []step{{from: target, depth: 0}}
+	var hops []Hop
 	for len(queue) > 0 {
 		s := queue[0]
 		queue = queue[1:]
@@ -100,84 +161,96 @@ func ImpactOf(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, target E
 			continue
 		}
 		for _, e := range es {
-			// Downstream: the edge leaves when its up end is
-			// this node, or the Dockerfile its compose service
-			// builds is. A repo node matches any end in the repo.
-			var matchUp bool
-			if s.path == "" {
-				matchUp = e.Up.Repo == s.repo
-			} else {
-				matchUp = (e.Up.Repo == s.repo && e.Up.Path == s.path) ||
-					(e.UpVia != "" && e.Up.Repo == s.repo && e.UpVia == s.path)
+			to, ok := leaves(e, s.from, downstream, rs)
+			if !ok || !firstHopOK(target, s.depth, leavingSetting(e, downstream)) {
+				continue
 			}
-			if matchUp && firstHopOK(target, s.depth, e.Up.Setting) {
-				if k := nodeKey(e.Down.Repo, e.Down.Path); !visited[k] {
-					visited[k] = true
-					queue = append(queue, step{repo: e.Down.Repo, path: e.Down.Path, from: End{Repo: e.Down.Repo, Path: e.Down.Path}, depth: s.depth + 1})
-					im.Downstream = append(im.Downstream, hop(e, s.from, e.Down, s.depth+1, rs, res))
-				}
+			k := nodeKey(to.Repo, to.Path)
+			if k == targetKey {
+				continue // the destination is the target: a cycle closing
 			}
-			// A whole-repo template edge maps a file node to the
-			// same path in the other repo, when it is tracked
-			// there (the copy's line 1) — both directions.
-			if s.path != "" && e.Relation == "template" && e.Up.Path == "" && e.Down.Path == "" {
-				var other string
-				switch {
-				case e.Up.Repo == s.repo:
-					other = e.Down.Repo
-				case e.Down.Repo == s.repo:
-					other = e.Up.Repo
-				default:
-					other = ""
-				}
-				if other != "" && trackedIn(rs, other, s.path) {
-					to := End{Repo: other, Path: s.path, Line: 1}
-					if k := nodeKey(other, s.path); !visited[k] {
-						visited[k] = true
-						queue = append(queue, step{repo: other, path: s.path, from: End{Repo: other, Path: s.path}, depth: s.depth + 1})
-						h := hop(e, s.from, to, s.depth+1, rs, res)
-						if e.Down.Repo == s.repo {
-							im.Upstream = append(im.Upstream, h)
-						} else {
-							im.Downstream = append(im.Downstream, h)
-						}
-					}
-				}
+			seenDepth, seen := depth[k]
+			if seen && seenDepth < s.depth+1 {
+				continue // a back-edge to a shallower node of this walk
 			}
-			// Upstream: the edge leaves when its down end is this
-			// node. Arriving across an image edge continues from
-			// the Dockerfile the producing service builds (UpVia),
-			// so the walk reaches the settings the image inherits.
-			var matchDown bool
-			if s.path == "" {
-				matchDown = e.Down.Repo == s.repo
-			} else {
-				matchDown = e.Down.Repo == s.repo && e.Down.Path == s.path
+			if other[k] {
+				continue // reached by the other walk: claimed once
 			}
-			if matchDown && firstHopOK(target, s.depth, e.Down.Setting) {
-				to := e.Up
-				if e.Relation == "image" && e.UpVia != "" {
-					to = End{Repo: e.Up.Repo, Path: e.UpVia}
-				}
-				if k := nodeKey(to.Repo, to.Path); !visited[k] {
-					visited[k] = true
-					queue = append(queue, step{repo: to.Repo, path: to.Path, from: End{Repo: to.Repo, Path: to.Path}, depth: s.depth + 1})
-					im.Upstream = append(im.Upstream, hop(e, s.from, to, s.depth+1, rs, res))
-				}
+			if emitted[e.Key()] {
+				continue // the edge already left another node of this walk
+			}
+			emitted[e.Key()] = true
+			hops = append(hops, hop(e, s.from, to, s.depth+1, rs, res))
+			if !seen {
+				depth[k] = s.depth + 1
+				queue = append(queue, step{from: End{Repo: to.Repo, Path: to.Path}, depth: s.depth + 1})
 			}
 		}
 	}
-	if len(im.Downstream) == 0 && len(im.Upstream) == 0 {
-		// A missing edge is unknown, never "no impact" (design §4).
-		im.Unknown = append(im.Unknown, "no known edges: unknown, not 'no impact'")
+	visited := make(map[string]bool, len(depth))
+	for k := range depth {
+		visited[k] = true
 	}
-	for _, o := range open {
-		if visited[nodeKey(o.Up.Repo, o.Up.Path)] || visited[nodeKey(o.Down.Repo, o.Down.Path)] {
-			im.Unknown = append(im.Unknown,
-				fmt.Sprintf("proposed, not followed: %s -> %s (%s)", o.Up.String(rs), o.Down.String(rs), o.Relation))
+	return hops, visited
+}
+
+// leaves reports whether the verified edge e leaves the node from in
+// the walk's direction, and the end the hop points at. Downstream the
+// edge leaves when its up end is the node, or — for an image edge —
+// the Dockerfile its compose service builds (UpVia) is the node; the
+// hop arrives at the down end. Upstream the edge leaves when its down
+// end is the node; the hop arrives at the up end — or, for an image
+// edge, at the Dockerfile the producing service builds (UpVia), so
+// the walk reaches the settings the image inherits. A file of a
+// whole-repo template edge maps to the same path in the other repo
+// (the copy's line 1) when it is tracked there, in the walk's
+// direction; a repo node matches any end in its repo.
+func leaves(e Edge, from End, downstream bool, rs map[string]repos.Repo) (End, bool) {
+	leaving, arriving := e.Up, e.Down
+	if !downstream {
+		leaving, arriving = e.Down, e.Up
+		if e.Relation == "image" && e.UpVia != "" {
+			arriving = End{Repo: e.Up.Repo, Path: e.UpVia}
 		}
 	}
-	return im, nil
+	if from.Path == "" {
+		// The whole repo: the edge leaves when its leaving end is
+		// any end in the repo.
+		if leaving.Repo != from.Repo {
+			return End{}, false
+		}
+		return arriving, true
+	}
+	if e.Relation == "template" && e.Up.Path == "" && e.Down.Path == "" {
+		// A file of a whole-repo template edge: the copy at the
+		// same path in the other repo, when tracked there.
+		switch {
+		case downstream && e.Up.Repo == from.Repo && trackedIn(rs, e.Down.Repo, from.Path):
+			return End{Repo: e.Down.Repo, Path: from.Path, Line: 1}, true
+		case !downstream && e.Down.Repo == from.Repo && trackedIn(rs, e.Up.Repo, from.Path):
+			return End{Repo: e.Up.Repo, Path: from.Path, Line: 1}, true
+		}
+		return End{}, false
+	}
+	if leaving.Repo == from.Repo && leaving.Path == from.Path {
+		return arriving, true
+	}
+	// The UpVia join, downstream only: the image edge also leaves
+	// from the Dockerfile the producing service builds.
+	if downstream && e.UpVia != "" && e.Up.Repo == from.Repo && e.UpVia == from.Path {
+		return e.Down, true
+	}
+	return End{}, false
+}
+
+// leavingSetting is the setting of the end the edge leaves the node
+// from in the walk's direction — the first hop's narrowing is
+// checked against it, not the other end.
+func leavingSetting(e Edge, downstream bool) string {
+	if downstream {
+		return e.Up.Setting
+	}
+	return e.Down.Setting
 }
 
 // firstHopOK applies the target's setting to the first hop only: the
@@ -273,15 +346,21 @@ func inheritedOf(e Edge, rs map[string]repos.Repo) []string {
 	return out
 }
 
-// Render is the text the CLI and the MCP tool return: the target,
-// then the hops each way (depth, both ends by logical repo name, the
-// relation, the other repo's role on a cross-repo hop, each end's
-// state when it is not ok, and the inherited lines under the hop),
-// then the unknown boundaries. An empty section reads "(none)" —
-// the answer is never empty, and "unknown" is never "no impact".
+// Render is the text the CLI and the MCP tool return: the target
+// (a whole-repo target with exactly one colon: impact of a:), then
+// the hops each way (depth, both ends by logical repo name, the
+// relation, the other repo's role on a cross-repo hop — printed only
+// when it is known, an unknown role is not a fact — each end's state
+// when it is not ok, and the inherited lines under the hop), then the
+// unknown boundaries. An empty section reads "(none)" — the answer is
+// never empty, and "unknown" is never "no impact".
 func (im Impact) Render(rs map[string]repos.Repo) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "impact of %s:\n", im.Target.String(rs))
+	target := im.Target.String(rs)
+	if !strings.HasSuffix(target, ":") {
+		target += ":"
+	}
+	fmt.Fprintf(&b, "impact of %s\n", target)
 	renderHops(&b, "downstream", im.Downstream, rs)
 	renderHops(&b, "upstream", im.Upstream, rs)
 	b.WriteString("unknown:\n")
@@ -312,8 +391,10 @@ func renderHops(b *strings.Builder, title string, hops []Hop, rs map[string]repo
 	for _, h := range hops {
 		fmt.Fprintf(b, "  %d: %s -> %s (%s)", h.Depth, h.From.String(rs), h.To.String(rs), h.Edge.Relation)
 		if h.To.Repo != h.From.Repo {
-			if r, ok := rs[h.To.Repo]; ok {
-				fmt.Fprintf(b, " [to: %s]", r.Role)
+			// The destination repo's role, only when it is known:
+			// "unknown" is the default, not a fact worth printing.
+			if r, ok := rs[h.To.Repo]; ok && r.Role != "unknown" {
+				fmt.Fprintf(b, " [role: %s]", r.Role)
 			}
 		}
 		if h.UpState != string(resolve.OK) {

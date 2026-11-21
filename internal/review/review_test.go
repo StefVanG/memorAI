@@ -629,7 +629,7 @@ func TestDetailShowsTheWholeProposal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
-	text, err := Detail(d, it)
+	text, err := Detail(d, it, nil)
 	if err != nil {
 		t.Fatalf("Detail: %v", err)
 	}
@@ -725,7 +725,7 @@ func TestDetailFactItem(t *testing.T) {
 		t.Fatalf("facts.Set: %v", err)
 	}
 	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
-	text, err := Detail(d, it)
+	text, err := Detail(d, it, nil)
 	if err != nil {
 		t.Fatalf("Detail: %v", err)
 	}
@@ -742,7 +742,7 @@ func TestDetailFactItem(t *testing.T) {
 	}
 	// A new fact has nothing to replace.
 	fresh := mustPropose(t, d, "mcp", proposedFact("other.port", "1", "guessed"), now)
-	text2, err := Detail(d, fresh)
+	text2, err := Detail(d, fresh, nil)
 	if err != nil {
 		t.Fatalf("Detail: %v", err)
 	}
@@ -885,9 +885,14 @@ func TestProposeEdgeQueued(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("edges has %d rows, want none (a proposal is not a verified edge)", n)
 	}
-	// Line shows the change in one line: up -> down (relation).
-	line := Line(it)
-	want := it.Edge.Up.String(nil) + " -> " + it.Edge.Down.String(nil) + " (image)"
+	// Line shows the change in one line: up -> down (relation), the
+	// ends by the repos' logical names (the fixture's "a" and "b"),
+	// not the 40-hex identity.
+	line := Line(it, rs)
+	want := it.Edge.Up.String(rs) + " -> " + it.Edge.Down.String(rs) + " (image)"
+	if want != "a:Dockerfile:3 -> b:Dockerfile:1 (image)" {
+		t.Fatalf("the fixture's ends resolve to %q, want the named a/b ends", want)
+	}
 	if !strings.Contains(line, want) {
 		t.Fatalf("Line %q does not show %q", line, want)
 	}

@@ -259,7 +259,7 @@ func TestProposeSummarySupersedesOnGrowth(t *testing.T) {
 	}
 	// The review detail shows the old version the approval would
 	// replace.
-	detail, err := review.Detail(d, it2)
+	detail, err := review.Detail(d, it2, nil)
 	if err != nil {
 		t.Fatalf("Detail: %v", err)
 	}

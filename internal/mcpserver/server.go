@@ -475,13 +475,19 @@ func findHandler(home string) mcp.ToolHandlerFor[findIn, any] {
 // decides through the CLI.
 func pendingHandler(d *db.DB) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+		// The ends of an edge item render with the repos' logical
+		// names: the human reviewing the queue reads names.
+		rs, err := repos.Load(d)
+		if err != nil {
+			return nil, nil, err
+		}
 		items, err := review.Open(d)
 		if err != nil {
 			return nil, nil, err
 		}
 		var lines []string
 		for _, it := range items {
-			lines = append(lines, review.Line(it))
+			lines = append(lines, review.Line(it, rs))
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "no pending proposals")
@@ -687,11 +693,15 @@ func reviewShowHandler(d *db.DB) mcp.ToolHandlerFor[reviewShowIn, any] {
 		if in.ID == "" {
 			return nil, nil, errors.New("memorai: show: id is required")
 		}
+		rs, err := repos.Load(d)
+		if err != nil {
+			return nil, nil, err
+		}
 		it, err := review.GetByID(d, in.ID)
 		if err != nil {
 			return nil, nil, err
 		}
-		text, err := review.Detail(d, it)
+		text, err := review.Detail(d, it, rs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -728,6 +738,12 @@ func reviewNextHandler(d *db.DB, home string) mcp.ToolHandlerFor[reviewNextIn, a
 		if err != nil {
 			return nil, nil, err
 		}
+		// The ends of an edge item render with the repos' logical
+		// names: the reviewer reads names, not identities.
+		rs, err := repos.Load(d)
+		if err != nil {
+			return nil, nil, err
+		}
 		decider := clientName(req)
 		items, err := review.Open(d)
 		if err != nil {
@@ -744,7 +760,7 @@ func reviewNextHandler(d *db.DB, home string) mcp.ToolHandlerFor[reviewNextIn, a
 			if err := review.MayDecide(d, cfg, it, decider, now); err != nil {
 				continue
 			}
-			text, err := review.Detail(d, it)
+			text, err := review.Detail(d, it, rs)
 			if err != nil {
 				return nil, nil, err
 			}

@@ -205,7 +205,8 @@ func TestImpactDownstream(t *testing.T) {
 // image's ARG lines as the settings the consumer inherits, then the
 // host's web.env (depth 2, the setting edge): a service change lists
 // what it inherits (design test 3). Downstream the same target
-// reaches the site (depth 1) and svc-b (depth 2, through the image).
+// reaches only the site (depth 1): svc-b is a sibling of svc-a
+// through the shared base image, not a downstream of it.
 func TestImpactUpstreamInherits(t *testing.T) {
 	d := newDB(t)
 	ids := impactFixture(t, d)
@@ -242,16 +243,17 @@ func TestImpactUpstreamInherits(t *testing.T) {
 	if h1.Edge.Relation != "setting" {
 		t.Fatalf("second upstream hop edge = %+v, want the setting edge", h1.Edge)
 	}
-	// Downstream the same target reaches the site (depth 1) and
-	// svc-b (depth 2, through the image).
-	if len(im.Downstream) != 2 {
-		t.Fatalf("downstream = %d hops, want 2:\n%+v", len(im.Downstream), im.Downstream)
+	// Downstream the same target reaches only the site (depth 1):
+	// svc-b is a sibling of svc-a — both build from the same base
+	// image — so a change in svc-a's Dockerfile does not affect
+	// svc-b. A node reached upstream (the image's Dockerfile) is
+	// never expanded downstream, so the walk does not hop from the
+	// base back down to the sibling.
+	if len(im.Downstream) != 1 {
+		t.Fatalf("downstream = %d hops, want 1 (only the site):\n%+v", len(im.Downstream), im.Downstream)
 	}
 	if im.Downstream[0].To.Repo != ids["site"] || im.Downstream[0].To.Path != "compose.yaml" || im.Downstream[0].To.Line != 3 || im.Downstream[0].Depth != 1 {
 		t.Fatalf("downstream hop 0 = %+v depth %d, want site:compose.yaml:3 depth 1", im.Downstream[0].To, im.Downstream[0].Depth)
-	}
-	if im.Downstream[1].To.Repo != ids["svcb"] || im.Downstream[1].To.Path != "Dockerfile" || im.Downstream[1].Depth != 2 {
-		t.Fatalf("downstream hop 1 = %+v depth %d, want svc-b:Dockerfile depth 2", im.Downstream[1].To, im.Downstream[1].Depth)
 	}
 }
 
@@ -531,5 +533,247 @@ func TestImpactFlagsEvidenceState(t *testing.T) {
 	}
 	if out := im3.Render(rs); !strings.Contains(out, "unresolved: repo not found") {
 		t.Fatalf("render after the drop lacks the unresolved flag:\n%s", out)
+	}
+}
+
+// TestImpactNoSiblings: a change in a copy of a template does not
+// affect its siblings — the other copies of the same template — and
+// a sibling never appears anywhere in the answer, as a hop or in the
+// unknown lines. The sibling leak was the single-queue walk: a node
+// reached upstream (the template) was then expanded downstream,
+// walking to the siblings. The walks are now pure in their
+// direction: a node reached by one walk is never expanded by the
+// other. From the template, both copies are downstream; from a
+// copy, only the template is upstream.
+func TestImpactNoSiblings(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// The contents differ: two repos committing identical content in
+	// the same second share their root commit — and with it their
+	// repo id, and Save keeps the first name stored.
+	idT := addRepo(t, d, root, "nb-tmpl", "nb-tmpl", map[string]string{"X": "the template\n"})
+	idA := addRepo(t, d, root, "nb-a", "nb-a", map[string]string{"X": "copy a\n"})
+	idB := addRepo(t, d, root, "nb-b", "nb-b", map[string]string{"X": "copy b\n"})
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "nb-tmpl:", "nb-a:", "template", "a copies the template and should follow it"); err != nil {
+		t.Fatalf("template edge a: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "nb-tmpl:", "nb-b:", "template", "b copies the template and should follow it"); err != nil {
+		t.Fatalf("template edge b: %v", err)
+	}
+	res := freshResolver(t, d)
+
+	// Impact of a:X: upstream exactly one hop to the template's
+	// same-path file (line 1), downstream none — a change in a does
+	// not affect b — and no "no known edges" line (upstream exists).
+	im, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idA, Path: "X"}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Upstream) != 1 {
+		t.Fatalf("upstream = %d hops, want exactly 1 (the template's same-path file):\n%+v", len(im.Upstream), im.Upstream)
+	}
+	h := im.Upstream[0]
+	if h.From.Repo != idA || h.From.Path != "X" || h.To.Repo != idT || h.To.Path != "X" || h.To.Line != 1 || h.Depth != 1 || h.Edge.Relation != "template" {
+		t.Fatalf("upstream hop = %+v, want a:X -> nb-tmpl:X:1 (template) depth 1", h)
+	}
+	if len(im.Downstream) != 0 {
+		t.Fatalf("downstream = %+v, want none (a change in a does not affect its siblings)", im.Downstream)
+	}
+	if len(im.Unknown) != 0 {
+		t.Fatalf("unknown = %v, want none (upstream exists, so no no-known-edges line)", im.Unknown)
+	}
+
+	// Impact of the whole repo a: only the template, nothing about
+	// b anywhere.
+	im2, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idA}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (repo a): %v", err)
+	}
+	if len(im2.Upstream) != 1 || im2.Upstream[0].To.Repo != idT || im2.Upstream[0].To.Path != "" {
+		t.Fatalf("upstream of repo a = %+v, want the one template hop to nb-tmpl:", im2.Upstream)
+	}
+	if len(im2.Downstream) != 0 {
+		t.Fatalf("downstream of repo a = %+v, want none", im2.Downstream)
+	}
+	for _, hh := range im2.Upstream {
+		if hh.From.Repo == idB || hh.To.Repo == idB {
+			t.Fatalf("the impact of a mentions sibling b: %+v", hh)
+		}
+	}
+
+	// Impact of tmpl:X: downstream both copies (the same path,
+	// line 1), upstream none.
+	im3, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idT, Path: "X"}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (tmpl X): %v", err)
+	}
+	if len(im3.Downstream) != 2 || len(im3.Upstream) != 0 {
+		t.Fatalf("impact of tmpl:X = %d downstream, %d upstream hops, want 2 and 0:\n%+v", len(im3.Downstream), len(im3.Upstream), im3)
+	}
+	seen := map[string]bool{}
+	for _, hh := range im3.Downstream {
+		if hh.To.Path != "X" || hh.To.Line != 1 || hh.Depth != 1 || hh.Edge.Relation != "template" {
+			t.Fatalf("downstream hop = %+v, want a same-path copy (line 1) at depth 1", hh)
+		}
+		seen[hh.To.Repo] = true
+	}
+	if !seen[idA] || !seen[idB] {
+		t.Fatalf("downstream hops = %+v, want both copies a:X:1 and b:X:1", im3.Downstream)
+	}
+}
+
+// TestImpactParallelEdges: several verified edges between the same
+// pair of files — a whole-repo template, a setting, an image — all
+// show in the impact, in both directions: the parallel edges are the
+// most precise ones (the exact lines), and hiding them behind the
+// first-seen edge drops what the user bothered to state. A hop is
+// emitted per edge, not per destination node: a hop is emitted also
+// when its destination was already reached at the same or a greater
+// depth, and no edge is emitted twice in one walk.
+func TestImpactParallelEdges(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idT := addRepo(t, d, root, "pe-tmpl", "pe-tmpl", map[string]string{
+		"Dockerfile": "ARG V=1.0\nFROM reg.example/base:1.2\n",
+	})
+	idS := addRepo(t, d, root, "pe-site", "pe-site", map[string]string{
+		"Dockerfile": "ARG V=1.0\nFROM reg.example/site-base:1.2\n",
+	})
+	rs := loadRS(t, d)
+	// The three edges between the same two Dockerfiles: the
+	// whole-repo template, the setting (line 1), the image (line 2).
+	if _, err := addEnds(t, d, rs, "pe-tmpl:", "pe-site:", "template", "site copies the starter template and should follow it"); err != nil {
+		t.Fatalf("template edge: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "pe-tmpl:Dockerfile:1#V", "pe-site:Dockerfile:1#V", "setting", "site's V comes from the template"); err != nil {
+		t.Fatalf("setting edge: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "pe-tmpl:Dockerfile:2", "pe-site:Dockerfile:2", "image", "site builds from the template's image"); err != nil {
+		t.Fatalf("image edge: %v", err)
+	}
+	res := freshResolver(t, d)
+	wantRelations := []string{"template", "setting", "image"}
+	checkHops := func(im edges.Impact, dir string, fromRepo, toRepo string) {
+		hops := im.Downstream
+		if dir == "upstream" {
+			hops = im.Upstream
+		}
+		if len(hops) != 3 {
+			t.Fatalf("%s = %d hops, want 3 (every edge between the pair, not just the first):\n%+v", dir, len(hops), hops)
+		}
+		relations := map[string]bool{}
+		for _, h := range hops {
+			if h.From.Repo != fromRepo || h.From.Path != "Dockerfile" || h.To.Repo != toRepo || h.To.Path != "Dockerfile" || h.Depth != 1 {
+				t.Fatalf("%s hop = %+v, want a Dockerfile-to-Dockerfile hop at depth 1", dir, h)
+			}
+			relations[h.Edge.Relation] = true
+		}
+		for _, r := range wantRelations {
+			if !relations[r] {
+				t.Fatalf("%s hops = %+v, want the %s edge among them", dir, hops, r)
+			}
+		}
+	}
+
+	// Impact of tmpl:Dockerfile: downstream all three hops to
+	// site:Dockerfile (template line 1, setting line 1#V, image
+	// line 2), upstream none.
+	im, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idT, Path: "Dockerfile"}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Upstream) != 0 {
+		t.Fatalf("upstream = %+v, want none", im.Upstream)
+	}
+	checkHops(im, "downstream", idT, idS)
+
+	// The same for the target carrying the setting: the first-hop
+	// rule keeps edges whose leaving end carries that setting or
+	// none — the template and the image edges carry none, and all
+	// three still show.
+	targetV, err := edges.ParseEnd("pe-tmpl:Dockerfile#V", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd (#V): %v", err)
+	}
+	im2, err := edges.ImpactOf(d, rs, res, targetV, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (#V): %v", err)
+	}
+	if len(im2.Upstream) != 0 {
+		t.Fatalf("upstream = %+v, want none", im2.Upstream)
+	}
+	checkHops(im2, "downstream", idT, idS)
+
+	// Impact of site:Dockerfile: upstream the same three edges,
+	// reversed.
+	im3, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idS, Path: "Dockerfile"}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (site): %v", err)
+	}
+	if len(im3.Downstream) != 0 {
+		t.Fatalf("downstream = %+v, want none", im3.Downstream)
+	}
+	checkHops(im3, "upstream", idS, idT)
+}
+
+// TestImpactRenderRoleAndTarget: the render shows a cross-repo
+// hop's destination role as [role: <role>] only when the role is
+// known — an "unknown" role is not a fact worth printing — and names
+// a whole-repo target with exactly one colon (impact of a:, not
+// a::).
+func TestImpactRenderRoleAndTarget(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// rr-b gets a role; rr-c keeps the default "unknown".
+	idA := addRepo(t, d, root, "rr-a", "rr-a", map[string]string{"f.txt": "A=1\n"})
+	addRepo(t, d, root, "rr-b", "rr-b", map[string]string{"f.txt": "A=2\n"})
+	addRepo(t, d, root, "rr-c", "rr-c", map[string]string{"g.txt": "C=1\n"})
+	if err := repos.SetRole(d, "test", filepath.Join(root, "rr-b"), "service"); err != nil {
+		t.Fatalf("SetRole: %v", err)
+	}
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "rr-a:f.txt#A", "rr-b:f.txt#A", "setting", "b uses a's setting"); err != nil {
+		t.Fatalf("edge to b: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "rr-a:f.txt#A", "rr-c:g.txt#C", "setting", "c uses a's setting"); err != nil {
+		t.Fatalf("edge to c: %v", err)
+	}
+	res := freshResolver(t, d)
+	target, err := edges.ParseEnd("rr-a:f.txt#A", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	out := im.Render(rs)
+	foundB, foundC := false, false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "rr-b:") {
+			foundB = true
+			if !strings.Contains(line, "[role: service]") {
+				t.Fatalf("the hop to the known-role repo lacks its role tag:\n%s", out)
+			}
+		}
+		if strings.Contains(line, "rr-c:") {
+			foundC = true
+			if strings.Contains(line, "[role:") || strings.Contains(line, "[to:") {
+				t.Fatalf("the hop to the unknown-role repo carries a role tag:\n%s", out)
+			}
+		}
+	}
+	if !foundB || !foundC {
+		t.Fatalf("render lacks a hop to rr-b (found %v) or rr-c (found %v):\n%s", foundB, foundC, out)
+	}
+	// A whole-repo target renders with exactly one colon.
+	im2, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idA}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (repo): %v", err)
+	}
+	out2 := im2.Render(rs)
+	if !strings.HasPrefix(out2, "impact of rr-a:\n") {
+		t.Fatalf("render for a repo target = %q, want the prefix \"impact of rr-a:\\n\" (exactly one colon)", out2)
 	}
 }

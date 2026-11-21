@@ -1257,6 +1257,10 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
 	items, err := review.Open(d)
 	if err != nil {
 		return fail(err, stderr)
@@ -1265,7 +1269,9 @@ func runPending(rest []string, stdout, stderr io.Writer) int {
 		if review.IsMachineProposer(it.Proposer) != *mined {
 			continue
 		}
-		fmt.Fprintln(stdout, review.Line(it))
+		// The ends render with the repos' logical names: the
+		// human reviewing the queue reads names, not identities.
+		fmt.Fprintln(stdout, review.Line(it, rs))
 	}
 	return 0
 }
@@ -1288,11 +1294,15 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
 	it, err := review.GetByID(d, pos[0])
 	if err != nil {
 		return fail(err, stderr)
 	}
-	text, err := review.Detail(d, it)
+	text, err := review.Detail(d, it, rs)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -1629,6 +1639,10 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
 	cfg, err := store.LoadConfig(home)
 	if err != nil {
 		return fail(err, stderr)
@@ -1684,7 +1698,7 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 			shown = shown[:decidedCap]
 		}
 		for i := range shown {
-			fmt.Fprintln(stdout, review.DecidedLine(shown[i]))
+			fmt.Fprintln(stdout, review.DecidedLine(shown[i], rs))
 		}
 		if !*all && len(listed) > decidedCap {
 			fmt.Fprintf(stdout, "… %d more (memorai summary --all)\n", len(listed)-decidedCap)
@@ -1734,7 +1748,7 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 			fmt.Fprintln(stdout, l)
 		}
 		for i := range old {
-			fmt.Fprintln(stdout, review.Line(old[i]))
+			fmt.Fprintln(stdout, review.Line(old[i], rs))
 		}
 	}
 	// The doctor's line: when the store was last rescanned with the
