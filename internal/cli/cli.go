@@ -244,6 +244,7 @@ Usage:
   memorai edge add <up> <down> --relation R [--note N]
   memorai edge list
   memorai edge retract <row> --reason <text>
+  memorai edge suggest
   memorai summary [--days N] [--all]
   memorai unattended [until <HH:MM> | off]
   memorai session-start
@@ -1390,13 +1391,13 @@ func runRetract(rest []string, stdout, stderr io.Writer, now time.Time) int {
 
 // --- edge ---
 
-// runEdge dispatches memorai edge add|list|retract: the edges the
-// user states (S1, verified) with memorAI's own evidence on both
-// ends. Agents and the parsers propose edges through the review
-// queue instead (phase 5, task 2).
+// runEdge dispatches memorai edge add|list|retract|suggest: the
+// edges the user states (S1, verified) with memorAI's own evidence
+// on both ends, and the image parser's suggest, which queues its
+// candidates through the review queue (phase 5, tasks 2–3).
 func runEdge(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if len(rest) == 0 {
-		return usageErr(stderr, "usage: memorai edge add <up> <down> --relation R [--note N] | memorai edge list | memorai edge retract <row> --reason <text>")
+		return usageErr(stderr, "usage: memorai edge add <up> <down> --relation R [--note N] | memorai edge list | memorai edge retract <row> --reason <text> | memorai edge suggest")
 	}
 	switch rest[0] {
 	case "add":
@@ -1405,8 +1406,10 @@ func runEdge(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		return runEdgeList(rest[1:], stdout, stderr)
 	case "retract":
 		return runEdgeRetract(rest[1:], stdout, stderr, now)
+	case "suggest":
+		return runEdgeSuggest(rest[1:], stdout, stderr, now)
 	default:
-		return usageErr(stderr, "unknown edge command %q (want add, list or retract)", rest[0])
+		return usageErr(stderr, "unknown edge command %q (want add, list, retract or suggest)", rest[0])
 	}
 }
 
@@ -1504,6 +1507,39 @@ func runEdgeRetract(rest []string, stdout, stderr io.Writer, now time.Time) int 
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "retracted: edge #%d\n", row)
+	return 0
+}
+
+// runEdgeSuggest runs the image parser over the tracked repos: its
+// candidates (the same image name produced in one repo, consumed in
+// another) are queued through the review queue as the parser's
+// proposals (S2 on approval, one write for the whole run), and the
+// report counts go to stdout.
+func runEdgeSuggest(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("edge suggest", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai edge suggest")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	rep, err := review.ProposeEdges(d, rs, review.ParserProposer, cands, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "proposed %d, already open %d, previously rejected %d, already verified %d\n",
+		rep.Proposed, rep.AlreadyOpen, rep.PreviouslyRejected, rep.AlreadyVerified)
 	return 0
 }
 

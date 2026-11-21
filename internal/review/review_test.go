@@ -1188,3 +1188,86 @@ func TestProposeEdgeRefusesWholeRepoEnd(t *testing.T) {
 		t.Fatalf("review_items has %d rows, want none", n)
 	}
 }
+
+// TestSuggestIdempotent: re-running the image parser proposes nothing
+// it already queued (a pending decision is not swapped under the
+// user), a rejected proposal is not proposed again, and an approved
+// one is not either — its key already holds a verified edge. The
+// approved parser proposal lands S2 (observed in a file).
+func TestSuggestIdempotent(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	root := t.TempDir()
+	fixtureRepo(t, d, root, "base", "base", map[string]string{
+		"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+		"Dockerfile":   "FROM scratch\n",
+	})
+	fixtureRepo(t, d, root, "svc", "svc", map[string]string{
+		"Dockerfile":   "ARG REG=reg.example\nFROM ${REG}/base:1.2\n",
+		"compose.yaml": "services:\n  svc:\n    build: .\n    image: reg.example/svc\n",
+	})
+	fixtureRepo(t, d, root, "site", "site", map[string]string{
+		"compose.yaml": "services:\n  site:\n    image: reg.example/svc:latest\n",
+	})
+	rs := loadRS(t, d)
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 2 {
+		t.Fatalf("candidates = %d (%+v), want 2", len(cands), cands)
+	}
+
+	rep, err := ProposeEdges(d, rs, ParserProposer, cands, now)
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	if rep != (SuggestReport{Proposed: 2}) {
+		t.Fatalf("first run = %+v, want Proposed 2", rep)
+	}
+
+	rep, err = ProposeEdges(d, rs, ParserProposer, cands, now)
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if rep != (SuggestReport{AlreadyOpen: 2}) {
+		t.Fatalf("second run = %+v, want Proposed 0, AlreadyOpen 2", rep)
+	}
+
+	open, err := Open(d)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if len(open) != 2 {
+		t.Fatalf("open items = %d, want 2", len(open))
+	}
+	if err := Reject(d, "user", "not an edge", open[0].ID, now); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+	rep, err = ProposeEdges(d, rs, ParserProposer, cands, now)
+	if err != nil {
+		t.Fatalf("third run: %v", err)
+	}
+	if rep != (SuggestReport{AlreadyOpen: 1, PreviouslyRejected: 1}) {
+		t.Fatalf("third run = %+v, want AlreadyOpen 1, PreviouslyRejected 1", rep)
+	}
+
+	if err := Approve(d, "user", "checked both ends", open[1].ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	rep, err = ProposeEdges(d, rs, ParserProposer, cands, now)
+	if err != nil {
+		t.Fatalf("fourth run: %v", err)
+	}
+	if rep != (SuggestReport{PreviouslyRejected: 1, AlreadyVerified: 1}) {
+		t.Fatalf("fourth run = %+v, want PreviouslyRejected 1, AlreadyVerified 1", rep)
+	}
+
+	es, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 || es[0].SourceClass != "S2" || es[0].Relation != "image" {
+		t.Fatalf("edges.Current = %+v, want one verified S2 image edge", es)
+	}
+}

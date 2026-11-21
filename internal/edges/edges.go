@@ -222,13 +222,29 @@ func isIdentByte(c byte) bool {
 		c >= '0' && c <= '9' || c == '_' || c == '$'
 }
 
+// argLine reports whether line's first word (after leading spaces)
+// is ARG, case-insensitive. A stage re-declares a global arg with a
+// bare "ARG X" (no =) to bring the value into the stage: that line
+// names X, it does not set it.
+func argLine(line string) bool {
+	t := strings.TrimLeft(line, " \t")
+	i := 0
+	for i < len(t) && ((t[i] >= 'A' && t[i] <= 'Z') || (t[i] >= 'a' && t[i] <= 'z')) {
+		i++
+	}
+	return i > 0 && strings.EqualFold(t[:i], "ARG")
+}
+
 // setOnLine reports whether line sets setting as an exact key:
 // bounded by non-identifier bytes or the line's ends, so NGINX_VERSION
 // matches "ARG NGINX_VERSION=1.25" and "NGINX_VERSION=1.25" but not
 // NGINX_VERSIONS, XNGINX_VERSION or a reference like
 // "$NGINX_VERSION" or "${NGINX_VERSION}" — the evidence is where the
-// setting is set, not where it is used.
+// setting is set, not where it is used. On an ARG line the key must
+// be followed by "=": the bare re-declaration is not a set, so an end
+// #X resolves to the "ARG X=default" line, not both.
 func setOnLine(line, setting string) bool {
+	arg := argLine(line)
 	from := 0
 	for {
 		i := strings.Index(line[from:], setting)
@@ -240,7 +256,9 @@ func setOnLine(line, setting string) bool {
 		j := i + len(setting)
 		postOK := j == len(line) || !isIdentByte(line[j])
 		if preOK && postOK && !strings.HasSuffix(line[:i], "${") {
-			return true
+			if !arg || (j < len(line) && line[j] == '=') {
+				return true
+			}
 		}
 		from = i + 1
 	}

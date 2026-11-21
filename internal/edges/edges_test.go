@@ -579,3 +579,27 @@ func TestEdgeQuoteCleaned(t *testing.T) {
 		t.Fatal("fingerprint is not the raw file's sha256")
 	}
 }
+
+// TestSettingIgnoresBareArgRedeclare: inside a stage, a global arg is
+// re-declared with a bare "ARG V" (no =) to bring the value in; that
+// line is not a set of V, so the end #V resolves to the ARG V=1
+// line, not to the two-line ambiguity.
+func TestSettingIgnoresBareArgRedeclare(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	addRepo(t, d, root, "a", "a", map[string]string{
+		"Dockerfile": "ARG V=1\nFROM x:${V}\nARG V\n",
+	})
+	rs := loadRS(t, d)
+
+	got, err := addEnds(t, d, rs, "a:Dockerfile#V", "a:Dockerfile:2", "setting", "x uses V")
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if got.Up.Line != 1 {
+		t.Fatalf("up line = %d, want 1 (the ARG V=1 line: the bare ARG V re-declaration is not a set)", got.Up.Line)
+	}
+	if got.Evidence[0].Quote != "ARG V=1" {
+		t.Fatalf("up quote = %q, want the ARG V=1 line", got.Evidence[0].Quote)
+	}
+}

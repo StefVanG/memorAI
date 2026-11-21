@@ -2590,3 +2590,75 @@ func TestEdgeCLI(t *testing.T) {
 		t.Fatalf("edge list still shows the retracted edge:\n%s", so)
 	}
 }
+
+// TestEdgeSuggestCLI: the image parser's suggest queues its
+// candidates as open edge items proposed by the parser (S2 on
+// approval, nothing verified yet) and prints the report counts; a
+// second run proposes nothing new (the keys are open).
+func TestEdgeSuggestCLI(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	newRepo(t, filepath.Join(root, "base"), map[string]string{
+		"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+		"Dockerfile":   "FROM scratch\n",
+	})
+	newRepo(t, filepath.Join(root, "svc"), map[string]string{
+		"Dockerfile":   "ARG REG=reg.example\nFROM ${REG}/base:1.2\n",
+		"compose.yaml": "services:\n  svc:\n    build: .\n    image: reg.example/svc\n",
+	})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+
+	run := func(args ...string) (string, string, int) {
+		out.Reset()
+		errOut.Reset()
+		rc := cli.Run(args, &out, &errOut, now)
+		return out.String(), errOut.String(), rc
+	}
+
+	so, eo, rc := run("edge", "suggest")
+	if rc != 0 {
+		t.Fatalf("edge suggest exited %d: %s%s", rc, so, eo)
+	}
+	// base produces reg.example/base, svc consumes it: one candidate.
+	if !strings.Contains(so, "proposed 1, already open 0, previously rejected 0, already verified 0") {
+		t.Fatalf("edge suggest printed %q, want the report counts", so)
+	}
+	// The parser's items are in the mined queue (it is a machine
+	// proposer), named edge-<n>; nothing is verified yet.
+	so, eo, rc = run("pending", "--mined")
+	if rc != 0 {
+		t.Fatalf("pending --mined exited %d: %s%s", rc, so, eo)
+	}
+	if !strings.Contains(so, "proposed by memorai-parser") || !strings.Contains(so, "->") {
+		t.Fatalf("pending --mined = %q, want the parser's edge items", so)
+	}
+	so, _, rc = run("edge", "list")
+	if rc != 0 {
+		t.Fatalf("edge list exited %d: %s", rc, so)
+	}
+	if strings.TrimSpace(so) != "" {
+		t.Fatalf("edge list = %q, want nothing (proposals are not verified)", so)
+	}
+	so, eo, rc = run("edge", "suggest")
+	if rc != 0 {
+		t.Fatalf("second edge suggest exited %d: %s%s", rc, so, eo)
+	}
+	if !strings.Contains(so, "proposed 0, already open 1, previously rejected 0, already verified 0") {
+		t.Fatalf("second edge suggest printed %q, want no new proposals", so)
+	}
+}

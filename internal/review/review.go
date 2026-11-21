@@ -472,6 +472,92 @@ func ProposeEdge(d *db.DB, rs map[string]repos.Repo, proposer string, e edges.Ed
 	return it, nil
 }
 
+// SuggestReport counts what one parser run did with its candidates:
+// Proposed the items queued now, AlreadyOpen the keys with an item
+// already waiting (a pending decision is not swapped under the user),
+// PreviouslyRejected the keys the user already refused (a rejected
+// proposal is not proposed again — design §4), AlreadyVerified the
+// keys that already hold a verified edge.
+type SuggestReport struct {
+	Proposed, AlreadyOpen, PreviouslyRejected, AlreadyVerified int
+}
+
+// ProposeEdges is the parser's write side (phase 5, task 3): every
+// candidate that is not open, rejected or verified is queued as an
+// edge item — its evidence built now, from both ends, the way
+// ProposeEdge builds it — and the run's items with their audit
+// events commit in one db.Write: all-or-nothing, so a run that fails
+// midway proposes nothing. A key that is already decided stays
+// decided: the same run never proposes a key it proposed a moment
+// ago, and the proposer's own items are the ones it cannot approve
+// (the proposer rule in Approve).
+func ProposeEdges(d *db.DB, rs map[string]repos.Repo, proposer string, cands []edges.Edge, now time.Time) (SuggestReport, error) {
+	if secrets.Contains(proposer) {
+		return SuggestReport{}, errors.New("memorai: proposer matches a secret pattern; not stored")
+	}
+	var rep SuggestReport
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var events []db.Event
+		for _, c := range cands {
+			key := c.Key()
+			var n int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM review_items WHERE target='edge' AND fact_key=? AND scope='global' AND state='open'`,
+				key).Scan(&n); err != nil {
+				return nil, fmt.Errorf("memorai: read open proposals for edge %s: %w", key, err)
+			}
+			if n > 0 {
+				rep.AlreadyOpen++
+				continue
+			}
+			var baseRow int64
+			err := tx.QueryRow(`SELECT row FROM edges WHERE status='verified' AND `+edgeKeyWhere,
+				c.Up.Repo, c.Up.Path, c.Up.Setting, c.Down.Repo, c.Down.Path, c.Down.Setting, c.Relation).
+				Scan(&baseRow)
+			if err == nil {
+				rep.AlreadyVerified++
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM review_items WHERE target='edge' AND fact_key=? AND scope='global' AND state='rejected'`,
+				key).Scan(&n); err != nil {
+				return nil, fmt.Errorf("memorai: read rejected proposals for edge %s: %w", key, err)
+			}
+			if n > 0 {
+				rep.PreviouslyRejected++
+				continue
+			}
+			// The candidate's evidence, built now: memorAI's own
+			// quotes of both ends, up first — the approval
+			// re-checks them against the files when it decides.
+			c.Note, _ = secrets.Clean(c.Note)
+			ev, filled, err := edges.EndEvidence(rs, c.Up, now)
+			if err != nil {
+				return nil, err
+			}
+			c.Up = filled
+			ev2, filled, err := edges.EndEvidence(rs, c.Down, now)
+			if err != nil {
+				return nil, err
+			}
+			c.Down = filled
+			c.Evidence = []facts.Evidence{ev, ev2}
+			if _, evs, err := ProposeEdgeTx(tx, proposer, c, now); err != nil {
+				return nil, err
+			} else {
+				rep.Proposed++
+				events = append(events, evs...)
+			}
+		}
+		return events, nil
+	})
+	if err != nil {
+		return SuggestReport{}, err
+	}
+	return rep, nil
+}
+
 // edgeKeyWhere is the seven-part key as a WHERE clause: the current
 // verified edge of the key is what an edge proposal freezes as its
 // base and the approval looks for when it re-checks it.
