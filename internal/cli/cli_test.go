@@ -2530,3 +2530,63 @@ func TestPictureUpdateOneObjectOnly(t *testing.T) {
 		t.Fatalf("a section was stored from a two-object stdin:\n%s", out.String())
 	}
 }
+
+// TestEdgeCLI: the user's stated edges through the CLI: edge add
+// stores the edge with memorAI's evidence on both ends, edge list
+// prints one line per verified edge, edge retract takes one back with
+// a reason.
+func TestEdgeCLI(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	newRepo(t, filepath.Join(root, "a"), map[string]string{"Dockerfile": "# a\nARG BASE=1.2\n"})
+	newRepo(t, filepath.Join(root, "b"), map[string]string{"Dockerfile": "FROM reg.example/a:1.2\n"})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+
+	runEdge := func(args ...string) (so, eo string, rc int) {
+		out.Reset()
+		errOut.Reset()
+		rc = cli.Run(append([]string{"edge"}, args...), &out, &errOut, now)
+		return out.String(), errOut.String(), rc
+	}
+
+	if so, eo, rc := runEdge("add", "a:Dockerfile:2", "b:Dockerfile:1", "--relation", "image", "--note", "b runs a's base"); rc != 0 {
+		t.Fatalf("edge add exited %d: %s%s", rc, so, eo)
+	}
+	so, eo, rc := runEdge("list")
+	if rc != 0 {
+		t.Fatalf("edge list exited %d: %s%s", rc, so, eo)
+	}
+	want := "#1 a:Dockerfile:2 -> b:Dockerfile:1 (image) [S1]"
+	if !strings.Contains(so, want) {
+		t.Fatalf("edge list output missing %q:\n%s", want, so)
+	}
+	so, eo, rc = runEdge("retract", "1", "--reason", "no longer built")
+	if rc != 0 {
+		t.Fatalf("edge retract exited %d: %s%s", rc, so, eo)
+	}
+	if !strings.Contains(so, "retracted: edge #1") {
+		t.Fatalf("edge retract printed %q, want the retracted line", so)
+	}
+	so, _, rc = runEdge("list")
+	if rc != 0 {
+		t.Fatalf("edge list after retract exited %d: %s", rc, so)
+	}
+	if strings.Contains(so, "#1") {
+		t.Fatalf("edge list still shows the retracted edge:\n%s", so)
+	}
+}

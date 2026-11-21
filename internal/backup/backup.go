@@ -858,8 +858,9 @@ func putTarHeader(tw *tar.Writer, name string, size int64) error {
 	})
 }
 
-// ownerName names the record or fact an evidence row belongs to:
-// "<kind> <key>" for a record, "fact <key>" for a fact.
+// ownerName names the record, fact or edge an evidence row belongs
+// to: "<kind> <key>" for a record, "fact <key>" for a fact,
+// "edge <seven-part key>" for an edge.
 func ownerName(d *db.DB, tbl string, row int64) (string, error) {
 	if tbl == "facts" {
 		var key string
@@ -871,6 +872,19 @@ func ownerName(d *db.DB, tbl string, row int64) (string, error) {
 			return "", fmt.Errorf("memorai: resolve evidence: %w", err)
 		}
 		return "fact " + key, nil
+	}
+	if tbl == "edges" {
+		var upRepo, upPath, upSetting, downRepo, downPath, downSetting, relation string
+		err := d.SQL().QueryRow(
+			`SELECT up_repo, up_path, up_setting, down_repo, down_path, down_setting, relation FROM edges WHERE row=?`, row).
+			Scan(&upRepo, &upPath, &upSetting, &downRepo, &downPath, &downSetting, &relation)
+		if err == sql.ErrNoRows {
+			return "", errors.New("memorai: evidence points at a missing edge row")
+		}
+		if err != nil {
+			return "", fmt.Errorf("memorai: resolve evidence: %w", err)
+		}
+		return "edge " + strings.Join([]string{upRepo, upPath, upSetting, downRepo, downPath, downSetting, relation}, "|"), nil
 	}
 	var kind, key string
 	err := d.SQL().QueryRow(`SELECT kind, key FROM records WHERE row=?`, row).Scan(&kind, &key)

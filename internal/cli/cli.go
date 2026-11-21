@@ -27,6 +27,7 @@ import (
 	"github.com/StefVanG/memorai/internal/backup"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/doctor"
+	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/guard"
 	"github.com/StefVanG/memorai/internal/history"
@@ -95,6 +96,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runReject(rest, stdout, stderr, now)
 	case "retract":
 		return runRetract(rest, stdout, stderr, now)
+	case "edge":
+		return runEdge(rest, stdout, stderr, now)
 	case "summary":
 		return runSummary(rest, stdout, stderr, now)
 	case "unattended":
@@ -238,6 +241,9 @@ Usage:
   memorai approve <id>
   memorai reject <id>
   memorai retract <kind> <key> --reason <text> [--repo <path>]
+  memorai edge add <up> <down> --relation R [--note N]
+  memorai edge list
+  memorai edge retract <row> --reason <text>
   memorai summary [--days N] [--all]
   memorai unattended [until <HH:MM> | off]
   memorai session-start
@@ -1379,6 +1385,125 @@ func runRetract(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	} else {
 		fmt.Fprintf(stdout, "retracted: %s %s %s\n", pos[0], pos[1], scope)
 	}
+	return 0
+}
+
+// --- edge ---
+
+// runEdge dispatches memorai edge add|list|retract: the edges the
+// user states (S1, verified) with memorAI's own evidence on both
+// ends. Agents and the parsers propose edges through the review
+// queue instead (phase 5, task 2).
+func runEdge(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	if len(rest) == 0 {
+		return usageErr(stderr, "usage: memorai edge add <up> <down> --relation R [--note N] | memorai edge list | memorai edge retract <row> --reason <text>")
+	}
+	switch rest[0] {
+	case "add":
+		return runEdgeAdd(rest[1:], stdout, stderr, now)
+	case "list":
+		return runEdgeList(rest[1:], stdout, stderr)
+	case "retract":
+		return runEdgeRetract(rest[1:], stdout, stderr, now)
+	default:
+		return usageErr(stderr, "unknown edge command %q (want add, list or retract)", rest[0])
+	}
+}
+
+// runEdgeAdd stores a user-stated edge: the ends are parsed against
+// the tracked repos (a whole-repo end needs --relation template and
+// --note), the evidence is extracted from both ends, and the row
+// lands with the audit events in one write.
+func runEdgeAdd(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("edge add", stderr)
+	var relation, note string
+	fs.StringVar(&relation, "relation", "", "the edge relation: image, template or setting (required)")
+	fs.StringVar(&note, "note", "", "why the edge holds; required when an end is a whole repo")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 2 || relation == "" {
+		return usageErr(stderr, "usage: memorai edge add <up> <down> --relation R [--note N]")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	up, err := edges.ParseEnd(pos[0], rs)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	down, err := edges.ParseEnd(pos[1], rs)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	e, err := edges.Add(d, rs, "user", edges.Edge{
+		Up: up, Down: down, Relation: relation, Note: note, SourceClass: "S1",
+	}, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "stored: edge %s -> %s (%s)\n", e.Up.String(rs), e.Down.String(rs), e.Relation)
+	return 0
+}
+
+// runEdgeList prints one line per verified edge: #row up -> down
+// (relation) [source class].
+func runEdgeList(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("edge list", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai edge list")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	es, err := edges.Current(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, e := range es {
+		fmt.Fprintf(stdout, "#%d %s -> %s (%s) [%s]\n", e.Row, e.Up.String(rs), e.Down.String(rs), e.Relation, e.SourceClass)
+	}
+	return 0
+}
+
+// runEdgeRetract takes one edge back: it needs the row and a reason
+// (stored on the row, like every retraction).
+func runEdgeRetract(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("edge retract", stderr)
+	var reason string
+	fs.StringVar(&reason, "reason", "", "why the edge is taken back (required)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 || reason == "" {
+		return usageErr(stderr, "usage: memorai edge retract <row> --reason <text>")
+	}
+	row, err := strconv.ParseInt(pos[0], 10, 64)
+	if err != nil || row <= 0 {
+		return usageErr(stderr, "usage: memorai edge retract <row> --reason <text>")
+	}
+	reason, _ = secrets.Clean(reason)
+	if reason == "" {
+		return usageErr(stderr, "usage: memorai edge retract <row> --reason <text>")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	if err := edges.Retract(d, "user", row, reason, now); err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "retracted: edge #%d\n", row)
 	return 0
 }
 

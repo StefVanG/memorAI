@@ -246,6 +246,42 @@ CREATE TABLE picture_sections(
 );
 CREATE INDEX picture_sections_idx ON picture_sections(repo, state, title);
 `,
+	// Migration 10: the edges between repos, files and settings
+	// (phase 5, task 1). An edge links an up end (the
+	// producer/definer) to a down end (the consumer/user) with one of
+	// the fixed relations; only verified edges are ever followed, a
+	// missing edge is an unknown boundary, never "no impact"
+	// (design §5). Every end carries evidence in the evidence table:
+	// a repo_file row (line, whole-file fingerprint, cleaned quote)
+	// for a file end, a statement row holding the user's note for a
+	// whole-repo end (template edges only). Supersede or retract,
+	// never delete (design §4); the unique index keeps one verified
+	// row per seven-part key.
+	`
+CREATE TABLE edges(
+	row integer primary key,
+	up_repo TEXT NOT NULL,
+	up_path TEXT NOT NULL DEFAULT '',
+	up_setting TEXT NOT NULL DEFAULT '',
+	up_line INTEGER NOT NULL DEFAULT 0,
+	up_via TEXT NOT NULL DEFAULT '',
+	down_repo TEXT NOT NULL,
+	down_path TEXT NOT NULL DEFAULT '',
+	down_setting TEXT NOT NULL DEFAULT '',
+	down_line INTEGER NOT NULL DEFAULT 0,
+	relation TEXT NOT NULL CHECK(relation IN ('image','template','setting')),
+	note TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK(status IN ('verified','superseded','retracted')),
+	source_class TEXT NOT NULL CHECK(source_class IN ('S1','S2','S3')),
+	valid_from TEXT NOT NULL,
+	valid_to TEXT,
+	supersedes INTEGER REFERENCES edges(row),
+	reason TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX edges_current ON edges(
+	up_repo, up_path, up_setting, down_repo, down_path, down_setting, relation
+) WHERE status='verified';
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other
