@@ -23,7 +23,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +54,12 @@ var repoScopeRe = regexp.MustCompile(`^repo:[0-9a-f]{40}(-` + repos.NameFragment
 // decision choice, what the lesson tried, or the rule text; Question
 // is the decision's; Outcome and Conditions the lesson's; Reason is
 // the decision reason or why the lesson's attempt failed or worked.
+// Subjects are the files and settings the record is about, one string
+// each in the canonical <full-repo-id>:<path>[#SETTING] form (a
+// whole-repo subject is <full-repo-id>:): the repo by its full
+// identity, the line the end was named with dropped. They are part of
+// the record's content (phase 5, task 5): persisted, in the audit
+// snapshots and in AddTx's no-op comparison.
 type Record struct {
 	Row         int64
 	Kind        string
@@ -63,6 +71,7 @@ type Record struct {
 	Outcome     string
 	Conditions  string
 	WhyChanged  string
+	Subjects    []string
 	SourceClass string
 	Status      string
 	DecidedBy   string
@@ -74,9 +83,11 @@ type Record struct {
 
 // recordColumns is the column list every records-row scan shares; the
 // nullable columns are COALESCEd so the row scans into plain fields.
+// subjects is NOT NULL (the migration's default '[]' fills the
+// existing rows), so it scans as-is.
 const recordColumns = `row, kind, key, scope, text, question, reason, outcome, conditions, ` +
 	`why_changed, source_class, status, decided_by, valid_from, ` +
-	`COALESCE(valid_to, ''), COALESCE(supersedes, 0)`
+	`COALESCE(valid_to, ''), COALESCE(supersedes, 0), subjects`
 
 // searchColumns is recordColumns with every column qualified for the
 // Search query, which joins the FTS table (whose columns share the
@@ -84,7 +95,7 @@ const recordColumns = `row, kind, key, scope, text, question, reason, outcome, c
 const searchColumns = `records.row, records.kind, records.key, records.scope, records.text, ` +
 	`records.question, records.reason, records.outcome, records.conditions, ` +
 	`records.why_changed, records.source_class, records.status, records.decided_by, ` +
-	`records.valid_from, COALESCE(records.valid_to, ''), COALESCE(records.supersedes, 0)`
+	`records.valid_from, COALESCE(records.valid_to, ''), COALESCE(records.supersedes, 0), records.subjects`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -92,10 +103,19 @@ type rowScanner interface {
 
 func scanRecord(s rowScanner) (Record, error) {
 	var r Record
+	var subjects string
 	err := s.Scan(&r.Row, &r.Kind, &r.Key, &r.Scope, &r.Text, &r.Question, &r.Reason,
 		&r.Outcome, &r.Conditions, &r.WhyChanged, &r.SourceClass, &r.Status,
-		&r.DecidedBy, &r.ValidFrom, &r.ValidTo, &r.Supersedes)
-	return r, err
+		&r.DecidedBy, &r.ValidFrom, &r.ValidTo, &r.Supersedes, &subjects)
+	if err != nil {
+		return r, err
+	}
+	// The column is NOT NULL with the '[]' default, so a corrupted
+	// store is the only other shape: name the record, fail loudly.
+	if err := json.Unmarshal([]byte(subjects), &r.Subjects); err != nil {
+		return r, fmt.Errorf("memorai: read the subjects of %s %s: %w", r.Kind, r.Key, err)
+	}
+	return r, nil
 }
 
 // Validate checks r the way Add checks it before the write: the kind,
@@ -132,16 +152,26 @@ func Validate(r Record) error {
 		return fmt.Errorf("memorai: invalid source class %q for record %s", secrets.Redact(r.SourceClass), secrets.Redact(r.Key))
 	}
 	// Every string field that will be stored is checked, in a fixed
-	// order, so the reported field is deterministic.
+	// order, so the reported field is deterministic: the subjects
+	// join the list as "subject", one entry each, in the order
+	// given.
 	fields := []struct{ name, value string }{
 		{"kind", r.Kind}, {"key", r.Key}, {"scope", r.Scope}, {"text", r.Text},
 		{"question", r.Question}, {"reason", r.Reason}, {"outcome", r.Outcome},
 		{"conditions", r.Conditions}, {"why_changed", r.WhyChanged},
 		{"source_class", r.SourceClass}, {"decided_by", r.DecidedBy},
 	}
+	for _, s := range r.Subjects {
+		fields = append(fields, struct{ name, value string }{"subject", s})
+	}
 	for _, f := range fields {
 		if secrets.Contains(f.value) {
 			return fmt.Errorf("memorai: %s matches a secret pattern; not stored", f.name)
+		}
+	}
+	for _, s := range r.Subjects {
+		if err := validateSubject(s); err != nil {
+			return err
 		}
 	}
 	// The summary check runs before facts.ValidateEvidence with the
@@ -151,6 +181,47 @@ func Validate(r Record) error {
 		return fmt.Errorf("memorai: a %s needs evidence with a summary", r.Kind)
 	}
 	return facts.ValidateEvidence(r.Evidence)
+}
+
+// subjectRepoRe is a stored subject's repo part: the full identity —
+// the 40 lowercase hex of the root commit, optionally plus the
+// configured repo_names name — never a logical name: a subject must
+// point at the repo whatever the registry later says.
+var subjectRepoRe = regexp.MustCompile(`^[0-9a-f]{40}(-` + repos.NameFragment + `)?$`)
+
+// validateSubject checks s is a stored subject: <full-repo-id> plus
+// an optional :<path>[#SETTING] — the ParseEnd form with the line
+// dropped, the way edges.CanonicalSubject stores it. The path rules
+// are the end parser's: repo-relative, not absolute, no escape out
+// of the repo, a whole-repo subject named alone, and a # needs a
+// setting after it. The caller's input may carry a secret pattern,
+// so the error redacts the value.
+func validateSubject(s string) error {
+	repoPart, rest, ok := strings.Cut(s, ":")
+	if !ok {
+		return fmt.Errorf("memorai: bad subject %q (want <repo>:<path>[#SETTING] or <repo>:)", secrets.Redact(s))
+	}
+	if !subjectRepoRe.MatchString(repoPart) {
+		return fmt.Errorf("memorai: bad subject %q: a subject names the repo by its full identity", secrets.Redact(s))
+	}
+	if rest == "" {
+		return nil // a whole-repo subject
+	}
+	pathPart, setting, hasSetting := strings.Cut(rest, "#")
+	if pathPart == "" {
+		return fmt.Errorf("memorai: bad subject %q: a whole-repo subject is named alone (<repo>:)", secrets.Redact(s))
+	}
+	if filepath.IsAbs(pathPart) {
+		return fmt.Errorf("memorai: subject path %q is absolute; subject paths are repo-relative", secrets.Redact(pathPart))
+	}
+	cleaned := filepath.Clean(pathPart)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("memorai: subject path %q escapes the repo", secrets.Redact(pathPart))
+	}
+	if hasSetting && setting == "" {
+		return fmt.Errorf("memorai: bad subject %q: a # needs a setting after it", secrets.Redact(s))
+	}
+	return nil
 }
 
 // CurrentRow returns the current row of (kind, key, scope) with its
@@ -245,31 +316,32 @@ func History(d *db.DB, kind, key, scope string) ([]Record, error) {
 // recordRow is the JSON shape of a records row in audit Before/After
 // fields.
 type recordRow struct {
-	Row         int64  `json:"row"`
-	Kind        string `json:"kind"`
-	Key         string `json:"key"`
-	Scope       string `json:"scope"`
-	Text        string `json:"text"`
-	Question    string `json:"question"`
-	Reason      string `json:"reason"`
-	Outcome     string `json:"outcome"`
-	Conditions  string `json:"conditions"`
-	WhyChanged  string `json:"why_changed"`
-	SourceClass string `json:"source_class"`
-	Status      string `json:"status"`
-	DecidedBy   string `json:"decided_by"`
-	ValidFrom   string `json:"valid_from"`
-	ValidTo     string `json:"valid_to,omitempty"`
-	Supersedes  int64  `json:"supersedes,omitempty"`
+	Row         int64    `json:"row"`
+	Kind        string   `json:"kind"`
+	Key         string   `json:"key"`
+	Scope       string   `json:"scope"`
+	Text        string   `json:"text"`
+	Question    string   `json:"question"`
+	Reason      string   `json:"reason"`
+	Outcome     string   `json:"outcome"`
+	Conditions  string   `json:"conditions"`
+	WhyChanged  string   `json:"why_changed"`
+	Subjects    []string `json:"subjects,omitempty"`
+	SourceClass string   `json:"source_class"`
+	Status      string   `json:"status"`
+	DecidedBy   string   `json:"decided_by"`
+	ValidFrom   string   `json:"valid_from"`
+	ValidTo     string   `json:"valid_to,omitempty"`
+	Supersedes  int64    `json:"supersedes,omitempty"`
 }
 
 func rowJSON(r Record) string {
 	b, _ := json.Marshal(recordRow{
 		Row: r.Row, Kind: r.Kind, Key: r.Key, Scope: r.Scope, Text: r.Text,
 		Question: r.Question, Reason: r.Reason, Outcome: r.Outcome,
-		Conditions: r.Conditions, WhyChanged: r.WhyChanged, SourceClass: r.SourceClass,
-		Status: r.Status, DecidedBy: r.DecidedBy, ValidFrom: r.ValidFrom,
-		ValidTo: r.ValidTo, Supersedes: r.Supersedes,
+		Conditions: r.Conditions, WhyChanged: r.WhyChanged, Subjects: r.Subjects,
+		SourceClass: r.SourceClass, Status: r.Status, DecidedBy: r.DecidedBy,
+		ValidFrom: r.ValidFrom, ValidTo: r.ValidTo, Supersedes: r.Supersedes,
 	})
 	return string(b)
 }
@@ -311,9 +383,11 @@ func AddTx(tx *sql.Tx, actor string, r Record, now time.Time) (old Record, event
 		return old, nil, err
 	}
 	if cur.Key != "" && cur.Text == r.Text && cur.Question == r.Question &&
-		cur.Reason == r.Reason && cur.Outcome == r.Outcome && cur.Conditions == r.Conditions {
+		cur.Reason == r.Reason && cur.Outcome == r.Outcome && cur.Conditions == r.Conditions &&
+		sameSubjects(cur.Subjects, r.Subjects) {
 		// Same content as current: a no-op — zero changes, zero
-		// events.
+		// events. Subjects compare as a set: the order a user names
+		// them in is not content.
 		return cur, nil, nil
 	}
 	if cur.Key != "" && (r.Kind == "decision" || r.Kind == "lesson") && r.WhyChanged == "" {
@@ -340,10 +414,10 @@ func AddTx(tx *sql.Tx, actor string, r Record, now time.Time) (old Record, event
 	}
 	res, err := tx.Exec(
 		`INSERT INTO records(kind, key, scope, text, question, reason, outcome, conditions, `+
-			`why_changed, source_class, status, decided_by, valid_from, supersedes) `+
-			`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`why_changed, subjects, source_class, status, decided_by, valid_from, supersedes) `+
+			`VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.Kind, r.Key, scope, r.Text, r.Question, r.Reason, r.Outcome, r.Conditions,
-		r.WhyChanged, r.SourceClass, status, r.DecidedBy, validFrom, superseded)
+		r.WhyChanged, subjectsJSON(r.Subjects), r.SourceClass, status, r.DecidedBy, validFrom, superseded)
 	if err != nil {
 		return old, nil, err
 	}
@@ -354,8 +428,9 @@ func AddTx(tx *sql.Tx, actor string, r Record, now time.Time) (old Record, event
 	newRecord := Record{
 		Kind: r.Kind, Key: r.Key, Scope: scope, Text: r.Text, Question: r.Question,
 		Reason: r.Reason, Outcome: r.Outcome, Conditions: r.Conditions,
-		WhyChanged: r.WhyChanged, SourceClass: r.SourceClass, Status: status,
-		DecidedBy: r.DecidedBy, ValidFrom: validFrom, Row: newRow, Supersedes: supersedes,
+		WhyChanged: r.WhyChanged, Subjects: r.Subjects, SourceClass: r.SourceClass,
+		Status: status, DecidedBy: r.DecidedBy, ValidFrom: validFrom, Row: newRow,
+		Supersedes: supersedes,
 	}
 	events = append(events, db.Event{
 		Actor: actor, Op: "set", Table: "records",
@@ -563,4 +638,39 @@ func Search(d *db.DB, text string, scopes []string, limit int) ([]Record, error)
 // placeholders renders n "?"s joined by commas.
 func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// sameSubjects compares two subject lists as sets: equal length, and
+// the same elements in any order (AddTx's no-op comparison; the order
+// a user names subjects is not content).
+func sameSubjects(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := append([]string(nil), a...)
+	bs := append([]string(nil), b...)
+	sort.Strings(as)
+	sort.Strings(bs)
+	for i := range as {
+		if as[i] != bs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// subjectsJSON renders the subjects column: the empty list as '[]'
+// (the migration default, so a record that names no file reads back
+// exactly what was written), otherwise the JSON array of the stored
+// strings.
+func subjectsJSON(subjects []string) string {
+	if len(subjects) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(subjects)
+	if err != nil {
+		// Marshal of a []string cannot fail.
+		panic(err)
+	}
+	return string(b)
 }

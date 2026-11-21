@@ -573,3 +573,71 @@ func TestMigration2KeepsFacts(t *testing.T) {
 			target, state, key, baseValue, baseRow)
 	}
 }
+
+// TestLessonSubjectOnlyChangeSupersedes (phase 5, task 5): the
+// subjects are part of the record's content: an Add with the same
+// lesson text but a different subject is not a no-op — without a
+// why_changed it is refused like any other change of a lesson, and
+// with one it supersedes the current row (the old subjects stay in
+// the history). The same subjects in another order are the same
+// content: a no-op.
+func TestLessonSubjectOnlyChangeSupersedes(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
+	subjRepo := strings.Repeat("a", 40)
+	subjA := subjRepo + ":Dockerfile#BUN_VERSION"
+	subjB := subjRepo + ":Dockerfile#GO_VERSION"
+	subjC := subjRepo + ":go.mod#GO_VERSION"
+	first := Record{Kind: "lesson", Key: "tag-pitfall", Scope: "global",
+		Text: "bump the base tag", Outcome: "the services broke",
+		SourceClass: "S1", Evidence: evidence("stated"), Subjects: []string{subjA}}
+	mustAdd(t, d, first, now)
+
+	second := first
+	second.Subjects = []string{subjB, subjC}
+	_, _, err := Add(d, "cli", second, now.Add(time.Hour))
+	if err == nil {
+		t.Fatal("Add of a lesson with new subjects and no WhyChanged succeeded, want a refusal")
+	}
+	want := "memorai: lesson tag-pitfall replaces an earlier one; say why it changed"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	// The refusal changed nothing.
+	if n := tableCount(t, d, "records"); n != 1 {
+		t.Fatalf("records has %d rows, want 1 (a refusal stores nothing)", n)
+	}
+
+	second.WhyChanged = "the pitfall is in the go version, not bun"
+	mustAdd(t, d, second, now.Add(2*time.Hour))
+	h, err := History(d, "lesson", "tag-pitfall", "global")
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(h) != 2 {
+		t.Fatalf("History has %d rows, want 2 (supersede, never delete)", len(h))
+	}
+	if h[0].Status != "stated-unverified" || len(h[0].Subjects) != 2 ||
+		h[0].Subjects[0] != subjB || h[0].Subjects[1] != subjC {
+		t.Fatalf("newest row = %+v, want the new subjects current", h[0])
+	}
+	if h[1].Status != "superseded" || h[1].ValidTo == "" || len(h[1].Subjects) != 1 ||
+		h[1].Subjects[0] != subjA {
+		t.Fatalf("older row = %+v, want the old subject superseded with a valid_to", h[1])
+	}
+
+	// The same subjects in another order are the same content: a
+	// no-op, no new row, no refusal.
+	third := second
+	third.Subjects = []string{subjC, subjB}
+	_, changed, err := Add(d, "cli", third, now.Add(3*time.Hour))
+	if err != nil {
+		t.Fatalf("reordered-subjects Add: %v", err)
+	}
+	if changed {
+		t.Fatal("an Add with the same subjects in another order reported a change, want a no-op")
+	}
+	if n := tableCount(t, d, "records"); n != 2 {
+		t.Fatalf("records has %d rows, want 2 (the no-op adds no row)", n)
+	}
+}

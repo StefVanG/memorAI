@@ -148,6 +148,20 @@ func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
 	return fs
 }
 
+// stringSlice is a repeatable flag value: each --flag occurrence
+// appends to the list. The stdlib flag has no StringArray, so the
+// commands that take a repeatable flag register it with fs.Var.
+type stringSlice []string
+
+func (s *stringSlice) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSlice) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 // parseArgs separates flags from positional args for fs, accepting
 // flags both before and after the positionals: Go's flag package stops
 // at the first non-flag argument, so the loop feeds it one flag block
@@ -227,7 +241,7 @@ Usage:
   memorai fact history <id>
   memorai note <key> <text> [--repo <path>] [--evidence <text>]
   memorai decision <key> --question Q --choice C [--reason R] [--why-changed W] [--repo <path>] [--evidence <text>]
-  memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]
+  memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--subject <end>] [--evidence <text>]
   memorai rule <key> <text> [--repo <path>] [--evidence <text>]
   memorai record history <kind> <key> [--repo <path>]
   memorai query <text> [--repo <path>]
@@ -655,10 +669,16 @@ func runDecision(rest []string, stdout, stderr io.Writer, now time.Time) int {
 // runLesson stores a lesson: memorai lesson <key> --tried T
 // --outcome O [--reason R] [--conditions C] [--why-changed W]. The
 // tried text is the stored text; a lesson that replaces an earlier
-// one needs --why-changed (Review Focus 1).
+// one needs --why-changed (Review Focus 1). --subject names a file
+// or setting the lesson is about (repeatable), in the end's
+// <repo>:<path>[:<line>][#SETTING] form or <repo>: for the whole
+// repo; it is stored canonical — the repo by its full identity, the
+// line dropped — and a subject that names an unknown repo or an
+// untracked file is refused, nothing stored.
 func runLesson(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("lesson", stderr)
 	var tried, outcome, reason, conditions, whyChanged, repo, evidence string
+	var subjects stringSlice
 	fs.StringVar(&tried, "tried", "", "what was tried (required)")
 	fs.StringVar(&outcome, "outcome", "", "the outcome (required)")
 	fs.StringVar(&reason, "reason", "", "why it failed or worked")
@@ -666,17 +686,38 @@ func runLesson(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs.StringVar(&whyChanged, "why-changed", "", "why the lesson changed (required when replacing an earlier one)")
 	fs.StringVar(&repo, "repo", "", "the repo path the lesson is about (default: global)")
 	fs.StringVar(&evidence, "evidence", defaultCLIEvidence, "where the lesson came from")
+	fs.Var(&subjects, "subject", "a file or setting the lesson is about, <repo>:<path>[:<line>][#SETTING] or <repo>: (repeatable)")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 || tried == "" || outcome == "" {
-		return usageErr(stderr, "usage: memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--evidence <text>]")
+		return usageErr(stderr, "usage: memorai lesson <key> --tried T --outcome O [--reason R] [--conditions C] [--why-changed W] [--repo <path>] [--subject <end>] [--evidence <text>]")
 	}
 	scope, err := recordScope(repo)
 	if err != nil {
 		return fail(err, stderr)
 	}
+	var canon []string
+	if len(subjects) > 0 {
+		d, err := openDB(store.Home())
+		if err != nil {
+			return fail(err, stderr)
+		}
+		defer d.Close()
+		rs, err := repos.Load(d)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		for _, s := range subjects {
+			c, err := edges.CanonicalSubject(s, rs)
+			if err != nil {
+				return fail(err, stderr)
+			}
+			canon = append(canon, c)
+		}
+	}
 	return storeRecord(stdout, stderr, now, records.Record{
 		Kind: "lesson", Key: pos[0], Scope: scope, Text: tried,
 		Outcome: outcome, Reason: reason, Conditions: conditions, WhyChanged: whyChanged,
+		Subjects: canon,
 	}, evidence)
 }
 

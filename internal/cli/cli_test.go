@@ -2850,3 +2850,115 @@ func TestPendingShowsRepoNames(t *testing.T) {
 		}
 	}
 }
+
+// TestLessonSubjectsStored: the lesson command's --subject
+// (repeatable) names a file or setting the lesson is about, in the
+// ParseEnd form: it is stored canonical — the repo resolved to its
+// full identity, the line dropped, the setting kept, a whole-repo
+// subject as <id>: — and a subject the store cannot resolve (an
+// unknown repo, a file the repo does not track) is an error naming
+// it, with nothing stored.
+func TestLessonSubjectsStored(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	svcaDir := filepath.Join(root, "svc-a")
+	newRepo(t, svcaDir, map[string]string{
+		"Dockerfile": "ARG BUN_VERSION=1.2\nFROM reg.example/base\n",
+	})
+	newRepo(t, filepath.Join(root, "svc-q"), map[string]string{"Dockerfile": "FROM reg.example/base\n"})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+	id, err := repos.Identity(svcaDir, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity: %v", err)
+	}
+	run := func(args ...string) (string, string, int) {
+		out.Reset()
+		errOut.Reset()
+		rc := cli.Run(args, &out, &errOut, now)
+		return out.String(), errOut.String(), rc
+	}
+
+	// A good subject: stored canonical — the full identity, not the
+	// name, the setting kept.
+	so, eo, rc := run("lesson", "bun-tag", "--tried", "bump BUN_VERSION",
+		"--outcome", "the services broke", "--subject", "svc-a:Dockerfile#BUN_VERSION")
+	if rc != 0 {
+		t.Fatalf("lesson --subject exited %d: %s%s", rc, so, eo)
+	}
+	if !strings.Contains(so, "stored: lesson bun-tag") {
+		t.Fatalf("lesson output = %q, want the stored line", so)
+	}
+	d := openDB(t, home)
+	r, err := records.Get(d, "lesson", "bun-tag", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if len(r.Subjects) != 1 || r.Subjects[0] != id+":Dockerfile#BUN_VERSION" {
+		t.Fatalf("stored subjects = %v, want the canonical %q", r.Subjects, id+":Dockerfile#BUN_VERSION")
+	}
+
+	// A subject that names the line: the canonical form has no line,
+	// so the re-add is the same content — a no-op, not a change.
+	so, eo, rc = run("lesson", "bun-tag", "--tried", "bump BUN_VERSION",
+		"--outcome", "the services broke", "--subject", "svc-a:Dockerfile:1#BUN_VERSION")
+	if rc != 0 {
+		t.Fatalf("lesson (line subject) exited %d: %s%s", rc, so, eo)
+	}
+	if !strings.Contains(so, "unchanged: lesson bun-tag") {
+		t.Fatalf("lesson output = %q, want unchanged (the line is dropped from the subject)", so)
+	}
+
+	// A whole-repo subject: stored as <id>:.
+	so, eo, rc = run("lesson", "base-repo", "--tried", "touched the base repo",
+		"--outcome", "many broke", "--subject", "svc-a:")
+	if rc != 0 {
+		t.Fatalf("lesson (whole-repo subject) exited %d: %s%s", rc, so, eo)
+	}
+	r, err = records.Get(d, "lesson", "base-repo", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if len(r.Subjects) != 1 || r.Subjects[0] != id+":" {
+		t.Fatalf("stored subjects = %v, want the canonical %q", r.Subjects, id+":")
+	}
+
+	// A bad subject, an unknown repo: an error naming it, nothing
+	// stored.
+	so, eo, rc = run("lesson", "bad-repo", "--tried", "x", "--outcome", "y",
+		"--subject", "nowhere:Dockerfile")
+	if rc != 1 || !strings.Contains(eo, "nowhere") {
+		t.Fatalf("lesson (unknown repo) = %d, stderr %q%s, want an error naming the repo", rc, eo, so)
+	}
+	// A bad subject, a file the repo does not track: an error naming
+	// the file, nothing stored.
+	if err := os.WriteFile(filepath.Join(svcaDir, "untracked.txt"), []byte("nope\n"), 0o644); err != nil {
+		t.Fatalf("write untracked: %v", err)
+	}
+	so, eo, rc = run("lesson", "bad-file", "--tried", "x", "--outcome", "y",
+		"--subject", "svc-a:untracked.txt")
+	if rc != 1 || !strings.Contains(eo, "untracked.txt") {
+		t.Fatalf("lesson (untracked file) = %d, stderr %q%s, want an error naming the file", rc, eo, so)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM records WHERE kind='lesson'`).Scan(&n); err != nil {
+		t.Fatalf("count lessons: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("records has %d lesson rows, want 2 (the refusals store nothing)", n)
+	}
+}

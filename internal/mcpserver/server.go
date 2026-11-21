@@ -186,7 +186,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	}, recordToolHandler(d, serverRepo, "decision"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_lesson",
-		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
+		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). subjects names the files and settings the lesson is about, <repo>:<path>[:<line>][#SETTING] or <repo>: (the whole repo); each is stored canonical — the repo by its full identity, the line dropped — and an unknown repo or an untracked file is refused. said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
 	}, recordToolHandler(d, serverRepo, "lesson"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_rule",
@@ -523,18 +523,19 @@ func clientName(req *mcp.CallToolRequest) string {
 // struct serves four kinds, and a field one kind does not use must
 // not be required for the other kinds.
 type recordInput struct {
-	Key        string `json:"key"`
-	Scope      string `json:"scope,omitempty"`
-	SaidBy     string `json:"said_by"`
-	Evidence   string `json:"evidence"`
-	Text       string `json:"text,omitempty"`
-	Question   string `json:"question,omitempty"`
-	Choice     string `json:"choice,omitempty"`
-	Tried      string `json:"tried,omitempty"`
-	Outcome    string `json:"outcome,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	Conditions string `json:"conditions,omitempty"`
-	WhyChanged string `json:"why_changed,omitempty"`
+	Key        string   `json:"key"`
+	Scope      string   `json:"scope,omitempty"`
+	SaidBy     string   `json:"said_by"`
+	Evidence   string   `json:"evidence"`
+	Text       string   `json:"text,omitempty"`
+	Question   string   `json:"question,omitempty"`
+	Choice     string   `json:"choice,omitempty"`
+	Tried      string   `json:"tried,omitempty"`
+	Outcome    string   `json:"outcome,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+	Conditions string   `json:"conditions,omitempty"`
+	WhyChanged string   `json:"why_changed,omitempty"`
+	Subjects   []string `json:"subjects,omitempty"`
 }
 
 // resolveScope resolves the record tools' scope input against the
@@ -587,10 +588,29 @@ func recordToolHandler(d *db.DB, serverRepo, kind string) mcp.ToolHandlerFor[rec
 		if in.SaidBy == "agent" {
 			sc = "S3"
 		}
+		// Subjects are the lesson's files (phase 5, task 5): stored
+		// canonical — the repo by its full identity, the line dropped —
+		// and a subject that names an unknown repo or an untracked
+		// file is refused, nothing stored.
+		var subjects []string
+		if kind == "lesson" && len(in.Subjects) > 0 {
+			rs, err := repos.Load(d)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, s := range in.Subjects {
+				c, err := edges.CanonicalSubject(s, rs)
+				if err != nil {
+					return nil, nil, err
+				}
+				subjects = append(subjects, c)
+			}
+		}
 		r := records.Record{
 			Kind: kind, Key: in.Key, Scope: scope, Text: text,
 			Question: in.Question, Reason: in.Reason, Outcome: in.Outcome,
 			Conditions: in.Conditions, WhyChanged: in.WhyChanged, SourceClass: sc,
+			Subjects: subjects,
 			Evidence: []facts.Evidence{{SourceClass: sc, Kind: "statement", Summary: in.Evidence, AgentsAccount: true}},
 		}
 		if in.SaidBy == "agent" {

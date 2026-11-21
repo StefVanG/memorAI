@@ -911,6 +911,70 @@ func TestNoteSaidByUserStoredDirectly(t *testing.T) {
 	}
 }
 
+// TestLessonSubjectsMCP: memorai_lesson takes the files the lesson
+// is about as subjects, in the ParseEnd form: the stored record
+// carries them canonical — the repo resolved to its full identity,
+// the line dropped — and a subject the store cannot resolve is an
+// error, with nothing stored.
+func TestLessonSubjectsMCP(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+	id, err := repos.Identity(repoPath, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity: %v", err)
+	}
+
+	text, isErr := callTool(t, ctx, cs, "memorai_lesson", map[string]any{
+		"key": "port-pitfall", "tried": "changed the port", "outcome": "the site broke",
+		"evidence": "the user says so", "said_by": "user",
+		"subjects": []string{"app:notes.txt"},
+	})
+	if isErr {
+		t.Fatalf("lesson (subjects) failed: %s", text)
+	}
+	if !strings.Contains(text, "stored: lesson port-pitfall") {
+		t.Fatalf("lesson reply %q does not confirm the store", text)
+	}
+	r, err := records.Get(d, "lesson", "port-pitfall", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if len(r.Subjects) != 1 || r.Subjects[0] != id+":notes.txt" {
+		t.Fatalf("stored subjects = %v, want the canonical %q", r.Subjects, id+":notes.txt")
+	}
+
+	// A subject with a line: the line is dropped, so the re-store is
+	// the same content — a no-op.
+	text, isErr = callTool(t, ctx, cs, "memorai_lesson", map[string]any{
+		"key": "port-pitfall", "tried": "changed the port", "outcome": "the site broke",
+		"evidence": "the user says so", "said_by": "user",
+		"subjects": []string{"app:notes.txt:1"},
+	})
+	if isErr {
+		t.Fatalf("lesson (line subject) failed: %s", text)
+	}
+	if !strings.Contains(text, "unchanged: lesson port-pitfall") {
+		t.Fatalf("lesson reply %q, want unchanged (the line is dropped from the subject)", text)
+	}
+
+	// A subject the store cannot resolve: an error, nothing stored.
+	text, isErr = callTool(t, ctx, cs, "memorai_lesson", map[string]any{
+		"key": "bad", "tried": "x", "outcome": "y",
+		"evidence": "e", "said_by": "user",
+		"subjects": []string{"nowhere:notes.txt"},
+	})
+	if !isErr || !strings.Contains(text, "nowhere") {
+		t.Fatalf("lesson (unknown repo) = %q, isError %v, want an error naming the repo", text, isErr)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM records WHERE kind='lesson'`).Scan(&n); err != nil {
+		t.Fatalf("count lessons: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("records has %d lesson rows, want 1 (the refusal stores nothing)", n)
+	}
+}
+
 // TestDecisionSaidByAgentQueued (Review Focus 2): a decision the
 // agent came up with itself is never stored: it becomes an open
 // review item with source class S3, the client name as its proposer,

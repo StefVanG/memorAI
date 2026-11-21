@@ -14,16 +14,21 @@ package edges_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/edges"
+	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
@@ -775,5 +780,267 @@ func TestImpactRenderRoleAndTarget(t *testing.T) {
 	out2 := im2.Render(rs)
 	if !strings.HasPrefix(out2, "impact of rr-a:\n") {
 		t.Fatalf("render for a repo target = %q, want the prefix \"impact of rr-a:\\n\" (exactly one colon)", out2)
+	}
+}
+
+// addLesson stores a lesson (S1, the user's statement as evidence
+// unless r carries its own) with the given subjects — already
+// canonical, the way the CLI and the MCP server store them — and
+// returns it.
+func addLesson(t *testing.T, d *db.DB, key, scope string, subjects []string, r records.Record) records.Record {
+	t.Helper()
+	r.Kind = "lesson"
+	r.Key = key
+	r.Scope = scope
+	r.SourceClass = "S1"
+	r.Subjects = subjects
+	if r.Evidence == nil {
+		r.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}}
+	}
+	_, _, err := records.Add(d, "user", r, now)
+	if err != nil {
+		t.Fatalf("lesson %s: %v", key, err)
+	}
+	return r
+}
+
+// hasLesson reports whether the impact's lesson lines carry the
+// lesson key (the line is "lesson <key>: ...").
+func hasLesson(im edges.Impact, key string) bool {
+	for _, l := range im.Lessons {
+		if strings.HasPrefix(l, "lesson "+key+": ") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestImpactShowsLessons (phase 5, task 5): the impact's lessons
+// section lists the current lessons whose subjects or repo evidence
+// point at a node of the answer — the target, or a node either walk
+// reached: the line carries the outcome, the reason and the
+// conditions; a lesson on a file that is not a node of the answer
+// does not, and a superseded lesson does not either, its replacement
+// does.
+func TestImpactShowsLessons(t *testing.T) {
+	d := newDB(t)
+	ids := impactFixture(t, d)
+	res := freshResolver(t, d)
+	rs := loadRS(t, d)
+
+	// A lesson on svc-b's Dockerfile — a node the walk reaches —
+	// with every field, and one on svc-a's compose file: tracked in
+	// the repo, but not a node of this answer (the walk reaches
+	// svc-a through its Dockerfile).
+	addLesson(t, d, "base-tag-pitfall", "global",
+		[]string{ids["svcb"] + ":Dockerfile"},
+		records.Record{
+			Text: "bump the base tag", Outcome: "svc-b broke",
+			Reason:     "the tag is not a version",
+			Conditions: "when the base image gains a new arg",
+		})
+	addLesson(t, d, "unrelated", "global",
+		[]string{ids["svca"] + ":compose.yaml"},
+		records.Record{Text: "changed the compose", Outcome: "nothing"})
+	// A superseded lesson on svc-b's Dockerfile and its replacement:
+	// only the current row is the answer.
+	addLesson(t, d, "old-lesson", "global",
+		[]string{ids["svcb"] + ":Dockerfile"},
+		records.Record{Text: "the old account", Outcome: "old outcome"})
+	addLesson(t, d, "old-lesson", "global",
+		[]string{ids["svcb"] + ":Dockerfile"},
+		records.Record{Text: "the new account", Outcome: "new outcome",
+			WhyChanged: "re-learned it"})
+
+	target, err := edges.ParseEnd("image:Dockerfile", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if !hasLesson(im, "base-tag-pitfall") {
+		t.Fatalf("lessons = %v, want the lesson on the reached svc-b:Dockerfile", im.Lessons)
+	}
+	for _, l := range im.Lessons {
+		if !strings.HasPrefix(l, "lesson base-tag-pitfall: ") {
+			continue
+		}
+		for _, want := range []string{"bump the base tag", "svc-b broke", "the tag is not a version", "when the base image gains a new arg"} {
+			if !strings.Contains(l, want) {
+				t.Fatalf("lesson line %q lacks %q", l, want)
+			}
+		}
+	}
+	if hasLesson(im, "unrelated") {
+		t.Fatalf("lessons = %v, want no lesson on a file that is not a node of the answer", im.Lessons)
+	}
+	if hasLesson(im, "old-lesson") {
+		// The key renders once, for the current row: the superseded
+		// row's text must not be in the answer at all.
+		for _, l := range im.Lessons {
+			if strings.Contains(l, "the old account") || strings.Contains(l, "old outcome") {
+				t.Fatalf("the superseded lesson's text is in the answer: %q", l)
+			}
+		}
+		for _, l := range im.Lessons {
+			if strings.HasPrefix(l, "lesson old-lesson: ") && !strings.Contains(l, "the new account") {
+				t.Fatalf("the replacement lesson is not the one shown: %q", l)
+			}
+		}
+	} else {
+		t.Fatalf("lessons = %v, want the replacement of the superseded lesson", im.Lessons)
+	}
+	// The render carries the section.
+	if out := im.Render(rs); !strings.Contains(out, "lessons:\n") || !strings.Contains(out, "base-tag-pitfall") {
+		t.Fatalf("render lacks the lessons section:\n%s", out)
+	}
+}
+
+// TestImpactLessonSettingAware (phase 5, task 5): a lesson subject's
+// setting narrows the match: for a target with a setting, a subject
+// on the same file with another setting is left out (a change to A
+// does not touch B), a subject without a setting is shown (a
+// whole-file change touches every setting in it); for a target
+// without a setting both are shown. A subject's setting also
+// matches a node a hop reached carrying that setting on its
+// arriving end.
+func TestImpactLessonSettingAware(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// Different content in the two repos: same content and same
+	// commit second would give them the same root commit and the
+	// same identity, so one name would never be stored.
+	idA := addRepo(t, d, root, "la-a", "la-a", map[string]string{"f.txt": "A=1\nB=2\n"})
+	idB := addRepo(t, d, root, "la-b", "la-b", map[string]string{"f.txt": "A=3\nB=4\n"})
+	rs := loadRS(t, d)
+	// Two edges from a to the same file of b: one on A, one on B —
+	// for a target on A, both leave (the B edge's leaving end
+	// carries no setting), and the B hop's arriving end carries B.
+	if _, err := addEnds(t, d, rs, "la-a:f.txt#A", "la-b:f.txt#A", "setting", "b uses a's A"); err != nil {
+		t.Fatalf("edge on A: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "la-a:f.txt:1", "la-b:f.txt#B", "setting", "b uses a's B"); err != nil {
+		t.Fatalf("edge on B: %v", err)
+	}
+	res := freshResolver(t, d)
+	addLesson(t, d, "on-a", "global", []string{idA + ":f.txt#A"},
+		records.Record{Text: "change A", Outcome: "fine"})
+	addLesson(t, d, "on-b", "global", []string{idA + ":f.txt#B"},
+		records.Record{Text: "change B", Outcome: "broke"})
+	addLesson(t, d, "bare", "global", []string{idA + ":f.txt"},
+		records.Record{Text: "any change", Outcome: "ok"})
+	addLesson(t, d, "b-on-b", "global", []string{idB + ":f.txt#B"},
+		records.Record{Text: "b's B", Outcome: "b broke b"})
+	addLesson(t, d, "b-on-c", "global", []string{idB + ":f.txt#C"},
+		records.Record{Text: "b's C", Outcome: "never set"})
+
+	check := func(targetStr string, want, absent []string) {
+		target, err := edges.ParseEnd(targetStr, rs)
+		if err != nil {
+			t.Fatalf("ParseEnd(%s): %v", targetStr, err)
+		}
+		im, err := edges.ImpactOf(d, rs, res, target, nil)
+		if err != nil {
+			t.Fatalf("ImpactOf(%s): %v", targetStr, err)
+		}
+		for _, k := range want {
+			if !hasLesson(im, k) {
+				t.Fatalf("impact of %s: lessons = %v, want %s among them", targetStr, im.Lessons, k)
+			}
+		}
+		for _, k := range absent {
+			if hasLesson(im, k) {
+				t.Fatalf("impact of %s: lessons = %v, want %s left out", targetStr, im.Lessons, k)
+			}
+		}
+	}
+	// Target with setting A: the lesson on #B of the same file is
+	// left out; the one on #A and the one without a setting are
+	// shown; the lesson on b's file matches through the hop whose
+	// arriving end carries B, the one on #C does not.
+	check("la-a:f.txt#A",
+		[]string{"on-a", "bare", "b-on-b"},
+		[]string{"on-b", "b-on-c"})
+	// Target without a setting: a whole-file change touches every
+	// setting in it: all three lessons on a's file are shown.
+	check("la-a:f.txt",
+		[]string{"on-a", "on-b", "bare", "b-on-b", "b-on-c"}, nil)
+}
+
+// TestImpactLessonFromEvidence (phase 5, task 5): a lesson with no
+// subjects still matches by its evidence: a repo_file evidence with
+// the node's repo and path, and a repo_commit evidence with the
+// node's repo — a commit has no path, so it is repo-level. That is
+// the path of the mined lessons (the revert candidates carry
+// repo_commit evidence): what makes lessons appear on day one. The
+// render shows the evidence's repo by its logical name, never the
+// identity, with the evidence's resolved state.
+func TestImpactLessonFromEvidence(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	fileContent := "ARG V=1\nFROM reg.example/base\n"
+	idA := addRepo(t, d, root, "le-a", "le-a", map[string]string{"Dockerfile": fileContent})
+	addRepo(t, d, root, "le-b", "le-b", map[string]string{"Dockerfile": "FROM reg.example/base:1\n"})
+	// A second, empty commit: in a single-commit repo the HEAD sha is
+	// the repo's identity, and the render shows the identity as the
+	// logical name — the commit sha has to differ from it for this
+	// assertion to say what it says. The empty commit leaves the
+	// Dockerfile's fingerprint (and the edge evidence) untouched.
+	git(t, filepath.Join(root, "le-a"), "commit", "--allow-empty", "-m", "second")
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "le-a:Dockerfile:2", "le-b:Dockerfile:1", "image", "b builds from a's image"); err != nil {
+		t.Fatalf("image edge: %v", err)
+	}
+	res := freshResolver(t, d)
+	nowStr := now.UTC().Format(time.RFC3339)
+	// A repo_file evidence on le-a's Dockerfile, no subjects: the
+	// fingerprint is the file's, so the state resolves ok.
+	fp := sha256.Sum256([]byte(fileContent))
+	addLesson(t, d, "file-evidence", "global", nil, records.Record{
+		Text: "bumped V", Outcome: "b broke",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S2", Kind: "repo_file", RepoID: idA, RelPath: "Dockerfile",
+			LineStart: 1, LineEnd: 1, Fingerprint: hex.EncodeToString(fp[:]),
+			ObservedAt: nowStr, Summary: "line 1 of Dockerfile (repo " + idA + ")",
+			Quote: "ARG V=1",
+		}},
+	})
+	// A revert-style lesson with only repo_commit evidence in le-a:
+	// the repo's HEAD commit, so the state resolves ok.
+	sha := git(t, filepath.Join(root, "le-a"), "rev-parse", "HEAD")
+	addLesson(t, d, "revert-evidence", "repo:"+idA, nil, records.Record{
+		Text: "the reverted change", Outcome: "reverted", Reason: "it broke the build",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S2", Kind: "repo_commit", RepoID: idA,
+			Fingerprint: sha, ObservedAt: nowStr,
+			Summary: "commit " + sha + " was reverted", Quote: "the reverted change",
+		}},
+	})
+
+	target, err := edges.ParseEnd("le-a:Dockerfile", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if !hasLesson(im, "file-evidence") {
+		t.Fatalf("lessons = %v, want the lesson linked by repo_file evidence on le-a:Dockerfile", im.Lessons)
+	}
+	if !hasLesson(im, "revert-evidence") {
+		t.Fatalf("lessons = %v, want the revert lesson linked by repo_commit evidence in le-a", im.Lessons)
+	}
+	out := im.Render(rs)
+	if strings.Contains(out, idA) {
+		t.Fatalf("the lesson render carries the repo identity %s, want the logical name:\n%s", idA, out)
+	}
+	if !strings.Contains(out, "evidence: line 1 of Dockerfile (repo le-a) (ok)") {
+		t.Fatalf("render lacks the repo_file evidence line with the repo name and its state:\n%s", out)
+	}
+	if !strings.Contains(out, "evidence: commit "+sha+" was reverted (ok)") {
+		t.Fatalf("render lacks the repo_commit evidence line with its state:\n%s", out)
 	}
 }

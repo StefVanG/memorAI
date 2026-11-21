@@ -282,6 +282,16 @@ CREATE UNIQUE INDEX edges_current ON edges(
 	up_repo, up_path, up_setting, down_repo, down_path, down_setting, relation
 ) WHERE status='verified';
 `,
+	// Migration 11: the record's subjects (phase 5, task 5): the
+	// files and settings the record is about, one string per subject
+	// in the canonical <full-repo-id>:<path>[#SETTING] form (a
+	// whole-repo subject is <full-repo-id>:), JSON in a text column.
+	// The existing rows keep '[]' — they name no file — and the
+	// impact's lesson matching reads the stored strings as memorAI
+	// canonicalized them, never re-parsing them (design §5).
+	`
+ALTER TABLE records ADD COLUMN subjects TEXT NOT NULL DEFAULT '[]';
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

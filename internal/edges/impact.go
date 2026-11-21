@@ -46,9 +46,11 @@ package edges
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/secrets"
@@ -78,11 +80,15 @@ type Hop struct {
 	Inherited []string
 }
 
-// Impact is the rendered answer for one target: the hops both ways
-// and the unknown boundaries. Unknown holds "no known edges: unknown,
-// not 'no impact'" when nothing is reachable, plus one "proposed, not
-// followed: ..." line per open proposal touching a reached node.
-// Lessons is filled by task 5.
+// Impact is the rendered answer for one target: the hops both ways,
+// the unknown boundaries and the lessons about the files at hand.
+// Unknown holds "no known edges: unknown, not 'no impact'" when
+// nothing is reachable, plus one "proposed, not followed: ..." line
+// per open proposal touching a reached node. Lessons holds one
+// rendered line per current lesson that matches a node of either
+// walk (task 5): the target plus every node reached, matched by the
+// lesson's subjects (setting-aware) or by its repo_file / repo_commit
+// evidence.
 type Impact struct {
 	Target     End
 	Downstream []Hop
@@ -130,7 +136,207 @@ func ImpactOf(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, target E
 				fmt.Sprintf("proposed, not followed: %s -> %s (%s)", o.Up.String(rs), o.Down.String(rs), o.Relation))
 		}
 	}
+	lessons, err := lessonsFor(d, rs, res, im)
+	if err != nil {
+		return Impact{}, err
+	}
+	im.Lessons = lessons
 	return im, nil
+}
+
+// impactNode is one node the impact's walks can be about, for the
+// lesson matching: the target and every destination of a hop of
+// either walk, keyed by (repo, path). setting is the setting the
+// target was named with (empty for hop destinations); arriving holds
+// the settings of the arriving ends of the hops that reached the
+// node — a subject with a setting matches the node when a hop that
+// reached it carried that setting on its arriving end, even when the
+// target names no setting (the addendum's setting rule).
+type impactNode struct {
+	repo     string
+	path     string
+	setting  string
+	arriving map[string]bool
+}
+
+// nodesOf collects the nodes a lesson can match for im: the target
+// first (with its setting), then every hop destination of both
+// walks, merged by (repo, path) with the arriving settings unioned.
+func nodesOf(im Impact) []impactNode {
+	byKey := map[string]int{}
+	var nodes []impactNode
+	add := func(repo, path, setting string, arriving ...string) {
+		k := nodeKey(repo, path)
+		i, ok := byKey[k]
+		if !ok {
+			nodes = append(nodes, impactNode{repo: repo, path: path, setting: setting, arriving: map[string]bool{}})
+			i = len(nodes) - 1
+			byKey[k] = i
+		}
+		for _, a := range arriving {
+			nodes[i].arriving[a] = true
+		}
+	}
+	add(im.Target.Repo, im.Target.Path, im.Target.Setting)
+	for _, h := range im.Downstream {
+		add(h.To.Repo, h.To.Path, "", h.To.Setting)
+	}
+	for _, h := range im.Upstream {
+		add(h.To.Repo, h.To.Path, "", h.To.Setting)
+	}
+	return nodes
+}
+
+// lessonsFor renders the current lessons that match a node of im's
+// walks: the current lessons of kind lesson whose scope is global or
+// one of the repos the walks reached (one scope per reached repo),
+// in the order records.Current returns (kind, key, scope), one
+// rendered line each.
+func lessonsFor(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, im Impact) ([]string, error) {
+	nodes := nodesOf(im)
+	seen := map[string]bool{}
+	var ids []string
+	for _, n := range nodes {
+		if !seen[n.repo] {
+			seen[n.repo] = true
+			ids = append(ids, n.repo)
+		}
+	}
+	sort.Strings(ids)
+	scopes := append([]string{"global"}, make([]string, 0, len(ids))...)
+	for _, id := range ids {
+		scopes = append(scopes, "repo:"+id)
+	}
+	recs, err := records.Current(d, "lesson", scopes)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range recs {
+		if lessonMatches(r, nodes, im.Target.Setting) {
+			out = append(out, lessonLine(r, rs, res))
+		}
+	}
+	return out, nil
+}
+
+// lessonMatches reports whether the stored lesson r is about any of
+// the impact's nodes. A subject matches the node with its repo and
+// path: a subject without a setting matches unconditionally, a
+// subject with a setting S matches when the target named no setting,
+// named S, or a hop that reached the node carried S on its arriving
+// end. A whole-repo subject (<repo-id>:) matches every node of its
+// repo. A repo_file evidence row matches a node of its repo and
+// path; a repo_commit one matches every node of its repo (a lesson
+// mined from a revert carries only those).
+func lessonMatches(r records.Record, nodes []impactNode, targetSetting string) bool {
+	for _, s := range r.Subjects {
+		repoPart, rest, ok := strings.Cut(s, ":")
+		if !ok {
+			continue
+		}
+		if rest == "" {
+			for _, n := range nodes {
+				if n.repo == repoPart {
+					return true
+				}
+			}
+			continue
+		}
+		pathPart, setting, _ := strings.Cut(rest, "#")
+		for _, n := range nodes {
+			if n.repo == repoPart && n.path == pathPart && subjectHits(setting, n, targetSetting) {
+				return true
+			}
+		}
+	}
+	for _, ev := range r.Evidence {
+		if ev.RepoID == "" {
+			continue
+		}
+		switch ev.Kind {
+		case "repo_file":
+			for _, n := range nodes {
+				if n.repo == ev.RepoID && n.path == ev.RelPath {
+					return true
+				}
+			}
+		case "repo_commit":
+			for _, n := range nodes {
+				if n.repo == ev.RepoID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// subjectHits applies the addendum's setting rule to one subject of
+// a node: a subject without a setting matches the node; one with a
+// setting S matches when the target named no setting or named S, or
+// a hop that reached the node carried S on its arriving end.
+func subjectHits(setting string, n impactNode, targetSetting string) bool {
+	if setting == "" {
+		return true
+	}
+	return targetSetting == "" || targetSetting == setting || n.arriving[setting]
+}
+
+// lessonLine renders one matched lesson the way the brief's template
+// reads: "lesson <key>: <tried> → <outcome>; why: <reason>;
+// conditions: <conditions>; evidence: <summary> (<state>)". The
+// reason falls back to "not recorded" (never invented, design §4);
+// the conditions part appears only when the lesson has any. The
+// evidence is the first repo-bound row (repo_file or repo_commit —
+// what the match was about), else the first row; its summary is
+// rendered with the repos' logical names, never the 40-hex identity,
+// and its resolved state is always shown.
+func lessonLine(r records.Record, rs map[string]repos.Repo, res resolve.Resolver) string {
+	evIdx := 0
+	for i, e := range r.Evidence {
+		if e.RepoID != "" {
+			evIdx = i
+			break
+		}
+	}
+	ev := r.Evidence[evIdx]
+	why := r.Reason
+	if why == "" {
+		why = "not recorded"
+	}
+	line := fmt.Sprintf("lesson %s: %s → %s; why: %s", r.Key, oneLine(r.Text), oneLine(r.Outcome), oneLine(why))
+	if r.Conditions != "" {
+		line += "; conditions: " + oneLine(r.Conditions)
+	}
+	line += "; evidence: " + oneLine(namedSummary(ev.Summary, rs)) + " (" + string(res.Resolve(ev)) + ")"
+	return line
+}
+
+// oneLine folds a stored string to one line: the whitespace runs to
+// single spaces — the render is a line per lesson, and the stored
+// text must not break it.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// namedSummary renders a stored summary with the repos' logical
+// names instead of their 40-hex identities, wherever the summary
+// quotes an id: the longest identities are replaced first, so a
+// whole id is never replaced piecewise inside a longer one.
+func namedSummary(text string, rs map[string]repos.Repo) string {
+	type pair struct{ id, name string }
+	var pairs []pair
+	for id, r := range rs {
+		if r.Name != "" && r.Name != id {
+			pairs = append(pairs, pair{id, r.Name})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return len(pairs[i].id) > len(pairs[j].id) })
+	for _, p := range pairs {
+		text = strings.ReplaceAll(text, p.id, p.name)
+	}
+	return text
 }
 
 // walkDirection runs one walk of the verified edges es from target in
@@ -462,4 +668,37 @@ func ParseImpactTarget(s, dir string, names map[string]string, rs map[string]rep
 		return End{}, fmt.Errorf("memorai: impact path %q escapes the checkout", pathPart)
 	}
 	return End{Repo: id, Path: cleaned, Setting: setting}, nil
+}
+
+// CanonicalSubject canonicalizes a record subject in the ParseEnd
+// form to the stored form: <full-repo-id>:<path>[#SETTING] (a
+// whole-repo subject is <full-repo-id>:). The repo resolves like an
+// end (full identity, name, 8-hex prefix), the line the subject was
+// named with is dropped, the path is repo-relative and cleaned, and
+// the file must be tracked in the repo's index — a subject names a
+// file the record is about, never a file that merely was. An unknown
+// repo is ParseEnd's error; an untracked file is an error naming the
+// path and the repo's logical name. Exported so the CLI and the MCP
+// tool store subjects only in the form records keeps (design §5).
+func CanonicalSubject(s string, rs map[string]repos.Repo) (string, error) {
+	e, err := ParseEnd(s, rs)
+	if err != nil {
+		return "", err
+	}
+	if e.Path == "" {
+		return e.Repo + ":", nil
+	}
+	if !trackedIn(rs, e.Repo, e.Path) {
+		re := rs[e.Repo]
+		name := re.ID
+		if re.Name != "" {
+			name = re.Name
+		}
+		return "", fmt.Errorf("memorai: %s is not a tracked file of repo %s", e.Path, name)
+	}
+	out := e.Repo + ":" + e.Path
+	if e.Setting != "" {
+		out += "#" + e.Setting
+	}
+	return out, nil
 }
