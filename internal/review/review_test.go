@@ -7,8 +7,13 @@ package review
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +21,10 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/repos"
 )
 
 // newDB opens a fresh database for the test and closes it on cleanup.
@@ -741,5 +748,443 @@ func TestDetailFactItem(t *testing.T) {
 	}
 	if !strings.Contains(text2, "replaces: nothing (new)") {
 		t.Errorf("Detail for a new fact lacks the replaces: nothing (new) line:\n%s", text2)
+	}
+}
+
+// --- edge items (phase 5, task 2) ---
+
+// git runs a git command in dir with a fixed test author and signing
+// disabled, so the edge tests never depend on the machine's global
+// git config (the same helper edges_test.go uses).
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-C", dir,
+		"-c", "user.name=test",
+		"-c", "user.email=test@example.invalid",
+		"-c", "commit.gpgsign=false"}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// fixtureRepo creates a git repo at root/dirName holding files with a
+// single initial commit and tracks it in d under the logical name
+// name, returning the repo's full identity.
+func fixtureRepo(t *testing.T, d *db.DB, root, dirName, name string, files map[string]string) string {
+	t.Helper()
+	dir := filepath.Join(root, dirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	git(t, dir, "init")
+	for n, content := range files {
+		p := filepath.Join(dir, n)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", n, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", n, err)
+		}
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-m", "initial")
+	id, err := repos.Identity(dir, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity(%s): %v", dirName, err)
+	}
+	if err := repos.Save(d, "test", []repos.Repo{{ID: id, Name: name, Path: dir, Role: "unknown"}}); err != nil {
+		t.Fatalf("repos.Save(%s): %v", name, err)
+	}
+	return id
+}
+
+// edgeFixture is the shared edge fixture: repo a produces a base
+// image (Dockerfile, ARG BASE=1.2 on line 3) and repo b consumes it
+// (Dockerfile, FROM on line 1) — the same shape the edges tests use.
+// It returns both checkouts; the line-change test rewrites b's.
+func edgeFixture(t *testing.T, d *db.DB) (dirA, dirB string) {
+	t.Helper()
+	root := t.TempDir()
+	fixtureRepo(t, d, root, "a", "a", map[string]string{
+		"Dockerfile": "# base\n# of the image\nARG BASE=1.2\nFROM $BASE\nRUN echo done\n",
+	})
+	fixtureRepo(t, d, root, "b", "b", map[string]string{
+		"Dockerfile": "FROM reg.example/base:1.2\nRUN echo hi\n",
+	})
+	return filepath.Join(root, "a"), filepath.Join(root, "b")
+}
+
+func loadRS(t *testing.T, d *db.DB) map[string]repos.Repo {
+	t.Helper()
+	rs, err := repos.Load(d)
+	if err != nil {
+		t.Fatalf("repos.Load: %v", err)
+	}
+	return rs
+}
+
+// proposeImageEdge queues the agent proposal the edge tests exercise:
+// an image edge from a's ARG BASE line to b's FROM line, the way the
+// MCP tool does for said_by agent.
+func proposeImageEdge(t *testing.T, d *db.DB, rs map[string]repos.Repo, proposer string, now time.Time) Item {
+	t.Helper()
+	up, err := edges.ParseEnd("a:Dockerfile:3", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up: %v", err)
+	}
+	down, err := edges.ParseEnd("b:Dockerfile:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down: %v", err)
+	}
+	it, err := ProposeEdge(d, rs, proposer, edges.Edge{
+		Up: up, Down: down, Relation: "image", Note: "b runs a's base image",
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeEdge: %v", err)
+	}
+	return it
+}
+
+// TestProposeEdgeQueued: an agent's edge proposal is an open review
+// item with target edge — the proposal-time evidence (memorAI's own
+// quotes, one per end) is stored with the item, nothing lands in the
+// edges table, Line shows the change in one line, and a second
+// proposal for the same key is refused while the first is open: a
+// human's pending decision is not swapped under them.
+func TestProposeEdgeQueued(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	edgeFixture(t, d)
+	rs := loadRS(t, d)
+	it := proposeImageEdge(t, d, rs, "mcp", now)
+
+	if it.Target != "edge" || it.Scope != "global" || it.State != "open" {
+		t.Fatalf("item target %q scope %q state %q, want edge global open", it.Target, it.Scope, it.State)
+	}
+	if it.BaseRow != 0 {
+		t.Fatalf("base row = %d, want 0 (no verified edge of the key at proposal time)", it.BaseRow)
+	}
+	if it.Edge == nil {
+		t.Fatal("item carries no edge proposal")
+	}
+	if len(it.Edge.Evidence) != 2 {
+		t.Fatalf("evidence = %d rows, want 2 (up end first, then down end)", len(it.Edge.Evidence))
+	}
+	if it.Edge.Evidence[0].Quote != "ARG BASE=1.2" || it.Edge.Evidence[1].Quote != "FROM reg.example/base:1.2" {
+		t.Fatalf("evidence quotes = %q / %q, want the lines memorAI read at proposal time",
+			it.Edge.Evidence[0].Quote, it.Edge.Evidence[1].Quote)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&n); err != nil {
+		t.Fatalf("count edges: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("edges has %d rows, want none (a proposal is not a verified edge)", n)
+	}
+	// Line shows the change in one line: up -> down (relation).
+	line := Line(it)
+	want := it.Edge.Up.String(nil) + " -> " + it.Edge.Down.String(nil) + " (image)"
+	if !strings.Contains(line, want) {
+		t.Fatalf("Line %q does not show %q", line, want)
+	}
+	// The stored proposal round-trips through scanItem.
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Edge == nil || got.Edge.Evidence[1].Quote != "FROM reg.example/base:1.2" {
+		t.Fatalf("stored proposal lost its evidence: %+v", got.Edge)
+	}
+	// A second proposal for the same key is refused while the first
+	// is open.
+	_, err = ProposeEdge(d, rs, "mcp", edges.Edge{
+		Up: it.Edge.Up, Down: it.Edge.Down, Relation: "image", Note: "again",
+	}, now)
+	if err == nil {
+		t.Fatal("second ProposeEdge for the same key succeeded, want the pending refusal")
+	}
+	if !strings.Contains(err.Error(), "already pending") {
+		t.Fatalf("second proposal error %q does not name the pending proposal", err)
+	}
+}
+
+// TestApproveEdgeStoresVerified: the approval of an agent's edge
+// proposal stores the edge verified with the S3 source class and
+// fresh evidence — the edge write and the item close commit in one
+// transaction — and the proposer can never approve its own proposal.
+func TestApproveEdgeStoresVerified(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	edgeFixture(t, d)
+	rs := loadRS(t, d)
+	it := proposeImageEdge(t, d, rs, "mcp", now)
+
+	if err := Approve(d, "user", "checked both files", it.ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	es, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 {
+		t.Fatalf("edges.Current = %d edges, want 1", len(es))
+	}
+	e := es[0]
+	if e.Status != "verified" || e.SourceClass != "S3" {
+		t.Fatalf("stored edge status %q class %q, want verified S3", e.Status, e.SourceClass)
+	}
+	if e.Relation != "image" || e.Note != "b runs a's base image" {
+		t.Fatalf("stored edge = %+v, want the proposed image edge with its note", e)
+	}
+	if e.Up.Line != 3 || e.Down.Line != 1 {
+		t.Fatalf("stored lines %d/%d, want 3/1", e.Up.Line, e.Down.Line)
+	}
+	if len(e.Evidence) != 2 {
+		t.Fatalf("stored evidence = %d rows, want 2 (up first, then down)", len(e.Evidence))
+	}
+	if e.Evidence[0].Quote != "ARG BASE=1.2" || e.Evidence[1].Quote != "FROM reg.example/base:1.2" {
+		t.Fatalf("stored quotes = %q / %q, want the lines as they stand at approval",
+			e.Evidence[0].Quote, e.Evidence[1].Quote)
+	}
+	// The evidence is fresh, taken at approval: the whole-file
+	// sha256 of b's Dockerfile as it stands now.
+	fpB := sha256.Sum256([]byte("FROM reg.example/base:1.2\nRUN echo hi\n"))
+	if e.Evidence[1].Fingerprint != hex.EncodeToString(fpB[:]) {
+		t.Fatal("stored down fingerprint is not the fresh whole-file sha256")
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "approved" || got.DecidedBy != "user" {
+		t.Fatalf("item state %q decider %q, want approved by user", got.State, got.DecidedBy)
+	}
+	// The edge write and the item close are one transaction: their
+	// audit rows carry the same timestamp.
+	rows, err := d.Audit(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	var edgeAt, itemAt string
+	for _, r := range rows {
+		switch {
+		case r.Table == "edges" && r.Op == "add":
+			edgeAt = r.At
+		case r.Table == "review_items" && r.Op == "approve":
+			itemAt = r.At
+		}
+	}
+	if edgeAt == "" || itemAt == "" || edgeAt != itemAt {
+		t.Fatalf("edge add at %q and item approve at %q, want one write (same at)", edgeAt, itemAt)
+	}
+
+	// The proposer can never approve its own proposal: refused, the
+	// item stays open, nothing more is stored.
+	up2, err := edges.ParseEnd("a:Dockerfile:4", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up2: %v", err)
+	}
+	down2, err := edges.ParseEnd("b:Dockerfile:2", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down2: %v", err)
+	}
+	it2, err := ProposeEdge(d, rs, "mcp", edges.Edge{
+		Up: up2, Down: down2, Relation: "image", Note: "second lines",
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeEdge: %v", err)
+	}
+	err = Approve(d, "mcp", "checked", it2.ID, now)
+	if err == nil {
+		t.Fatal("the proposer approved its own edge proposal, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "proposer") {
+		t.Fatalf("error %q does not name the proposer rule", err)
+	}
+	got2, gerr := Get(d, it2.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got2.State != "open" {
+		t.Fatalf("item state %q, want open (the refusal changes nothing)", got2.State)
+	}
+	es, err = edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 {
+		t.Fatalf("edges.Current = %d edges, want still 1", len(es))
+	}
+}
+
+// TestApproveEdgeRefusedWhenLineChanged: the approval re-reads both
+// ends and trusts the proposal's quotes only while the files still
+// say what memorAI quoted at proposal time — the down FROM line
+// changed to another image on the same line number, so the approval
+// is refused naming the end; the item stays open and nothing is
+// stored.
+func TestApproveEdgeRefusedWhenLineChanged(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	_, dirB := edgeFixture(t, d)
+	rs := loadRS(t, d)
+	it := proposeImageEdge(t, d, rs, "mcp", now)
+
+	// The down end's line 1 changes to another image: same line
+	// number, different quote.
+	if err := os.WriteFile(filepath.Join(dirB, "Dockerfile"),
+		[]byte("FROM reg.example/other:2.0\nRUN echo hi\n"), 0o644); err != nil {
+		t.Fatalf("write Dockerfile: %v", err)
+	}
+	git(t, dirB, "add", "-A")
+	git(t, dirB, "commit", "-m", "base image changed")
+
+	err := Approve(d, "user", "checked both files", it.ID, now)
+	if err == nil {
+		t.Fatal("Approve accepted a proposal whose down end no longer holds, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "down end") {
+		t.Fatalf("error %q does not name the down end", err)
+	}
+	got, gerr := Get(d, it.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state %q, want open (a refused approval changes nothing)", got.State)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&n); err != nil {
+		t.Fatalf("count edges: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("edges has %d rows, want none (the refused approval stored nothing)", n)
+	}
+}
+
+// TestApproveEdgeRefusedWhenBaseMoved: the proposal froze the row of
+// the current verified edge of its key (0 for none). A user edge of
+// the same key stored after the proposal moves the base, so the
+// approval is refused — the human approves the base they were shown,
+// and the stored edge stays the user's.
+func TestApproveEdgeRefusedWhenBaseMoved(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	edgeFixture(t, d)
+	rs := loadRS(t, d)
+	it := proposeImageEdge(t, d, rs, "mcp", now)
+	if it.BaseRow != 0 {
+		t.Fatalf("base row = %d, want 0 (no verified edge at proposal time)", it.BaseRow)
+	}
+
+	// A user-stated edge of the same key lands after the proposal.
+	up, err := edges.ParseEnd("a:Dockerfile:3", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up: %v", err)
+	}
+	down, err := edges.ParseEnd("b:Dockerfile:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down: %v", err)
+	}
+	if _, err := edges.Add(d, rs, "user", edges.Edge{
+		Up: up, Down: down, Relation: "image", Note: "user stated it", SourceClass: "S1",
+	}, now); err != nil {
+		t.Fatalf("edges.Add: %v", err)
+	}
+
+	err = Approve(d, "user", "checked both files", it.ID, now)
+	if err == nil {
+		t.Fatal("Approve accepted a proposal whose base moved, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "since this proposal") {
+		t.Fatalf("error %q does not name the moved base", err)
+	}
+	got, gerr := Get(d, it.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state %q, want open (a refused approval changes nothing)", got.State)
+	}
+	es, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 || es[0].SourceClass != "S1" || es[0].Note != "user stated it" {
+		t.Fatalf("edges.Current = %+v, want only the user-stated edge", es)
+	}
+}
+
+// TestRejectEdge: a rejected edge proposal stores nothing — the item
+// is kept forever with the reason (design §4), the queue is empty,
+// and the edges table stays untouched.
+func TestRejectEdge(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	edgeFixture(t, d)
+	rs := loadRS(t, d)
+	it := proposeImageEdge(t, d, rs, "mcp", now)
+
+	if err := Reject(d, "user", "not now", it.ID, now); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+	open, err := Open(d)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if len(open) != 0 {
+		t.Fatalf("Open = %d items, want none", len(open))
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "rejected" || got.Checked != "not now" {
+		t.Fatalf("item state %q checked %q, want rejected / not now", got.State, got.Checked)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&n); err != nil {
+		t.Fatalf("count edges: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("edges has %d rows, want none", n)
+	}
+}
+
+// TestProposeEdgeRefusesWholeRepoEnd: a proposed edge needs a file
+// end at both ends — a whole-repo end takes the user's statement as
+// its evidence (template edges only, stated by the user only), and a
+// proposal has no statement to freeze. The refusal names the end;
+// nothing is queued.
+func TestProposeEdgeRefusesWholeRepoEnd(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	root := t.TempDir()
+	idA := fixtureRepo(t, d, root, "a", "a", map[string]string{"Dockerfile": "FROM base\n"})
+	fixtureRepo(t, d, root, "b", "b", map[string]string{"Dockerfile": "FROM reg.example/base\n"})
+	rs := loadRS(t, d)
+	down, err := edges.ParseEnd("b:Dockerfile:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	_, err = ProposeEdge(d, rs, "mcp", edges.Edge{
+		Up: edges.End{Repo: idA}, Down: down, Relation: "template", Note: "b copies a",
+	}, now)
+	if err == nil {
+		t.Fatal("ProposeEdge accepted a whole-repo end, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "whole-repo end") {
+		t.Fatalf("error %q does not name the whole-repo end", err)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM review_items`).Scan(&n); err != nil {
+		t.Fatalf("count review_items: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("review_items has %d rows, want none", n)
 	}
 }

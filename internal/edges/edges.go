@@ -442,6 +442,14 @@ func validate(e Edge) error {
 	return nil
 }
 
+// Validate checks e the way Add checks it before the write: one of
+// the fixed relations and a source class the design knows. Exported
+// so review can check a proposed edge before it becomes a review
+// item.
+func Validate(e Edge) error {
+	return validate(e)
+}
+
 // keyWhere and keyArgs are the seven-part key as a WHERE clause: the
 // current verified row of the same key is the one an add supersedes
 // and a re-read looks for.

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/mcpserver"
 	"github.com/StefVanG/memorai/internal/recall"
@@ -257,10 +260,10 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 // TestListsEveryTool: the server exposes the six phase-0 tools plus
 // the four record tools, the three scoped review tools (approve,
 // reject, show), the mined-queue tool (review_next), the two recall
-// tools (query, brief) and the two picture tools (picture,
-// picture_update) — and no bare approve, reject or edited tool: a
-// decision tool must carry the "memorai_review_" prefix that scopes
-// it (design §6).
+// tools (query, brief), the two picture tools (picture,
+// picture_update) and the edge tool (memorai_edge) — and no bare
+// approve, reject or edited tool: a decision tool must carry the
+// "memorai_review_" prefix that scopes it (design §6).
 func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -297,6 +300,7 @@ func TestListsEveryTool(t *testing.T) {
 		"memorai_brief",
 		"memorai_picture",
 		"memorai_picture_update",
+		"memorai_edge",
 	}
 	if len(res.Tools) != len(want) {
 		t.Fatalf("ListTools returned %d tools, want %d: %v", len(res.Tools), len(want), names)
@@ -1328,7 +1332,7 @@ func TestQueryAndBriefTools(t *testing.T) {
 // section, and the read returns the map line for the section's file
 // plus the section as fresh, with the client's name as its writer.
 // Outside a repo both tools refuse with the per-repo error, and the
-// tool list holds eighteen tools including both picture names.
+// tool list holds nineteen tools including both picture names.
 func TestPictureTools(t *testing.T) {
 	home, repoPath, d := newEnv(t)
 	cs, ctx := connectAs(t, home, repoPath, "test", d)
@@ -1387,13 +1391,13 @@ func TestPictureTools(t *testing.T) {
 		t.Fatalf("picture update outside a repo = %q, want the not-in-a-repo error", text)
 	}
 
-	// The tool list holds eighteen tools including both picture names.
+	// The tool list holds nineteen tools including both picture names.
 	res, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(res.Tools) != 18 {
-		t.Fatalf("ListTools returned %d tools, want 18", len(res.Tools))
+	if len(res.Tools) != 19 {
+		t.Fatalf("ListTools returned %d tools, want 19", len(res.Tools))
 	}
 	seen := map[string]bool{}
 	for _, tool := range res.Tools {
@@ -1440,5 +1444,86 @@ func TestPictureToolsWithoutCommit(t *testing.T) {
 		t.Fatalf("picture update in a repo without a commit succeeded: %s", text)
 	} else if !strings.Contains(text, "no commit yet") {
 		t.Fatalf("picture update in a repo without a commit = %q, want the no-commit error", text)
+	}
+}
+
+// TestEdgeTool: memorai_edge states the user's edge — stored
+// verified, S1, shown by the CLI's edge list — and queues the
+// agent's: an open review item with the quotes memorAI took from
+// both ends, nothing stored until a second party decides.
+func TestEdgeTool(t *testing.T) {
+	home, _, d := newEnv(t)
+	// A second tracked repo the edge points at: the image whose
+	// Dockerfile the app's notes.txt template edge quotes.
+	root := t.TempDir()
+	imgDir := filepath.Join(root, "img")
+	newRepo(t, imgDir, map[string]string{"Dockerfile": "FROM golang:1.24\nCOPY notes.txt /app/\n"})
+	idImg, err := repos.Identity(imgDir, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity: %v", err)
+	}
+	if err := repos.Save(d, "test", []repos.Repo{{ID: idImg, Name: "img", Path: imgDir, Role: "image"}}); err != nil {
+		t.Fatalf("repos.Save: %v", err)
+	}
+
+	cs, ctx := connect(t, home, d)
+
+	// said_by user: the edge is stored, verified, S1.
+	text, isErr := callTool(t, ctx, cs, "memorai_edge", map[string]any{
+		"up": "img:Dockerfile:1", "down": "app:notes.txt:1", "relation": "template",
+		"note": "app copies img's layout", "said_by": "user",
+	})
+	if isErr {
+		t.Fatalf("memorai_edge (user) failed: %s", text)
+	}
+	es, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 {
+		t.Fatalf("edges.Current = %d edges, want 1", len(es))
+	}
+	if es[0].SourceClass != "S1" || es[0].Relation != "template" || es[0].Note != "app copies img's layout" {
+		t.Fatalf("stored edge = %+v, want the user-stated template edge with its note", es[0])
+	}
+	if len(es[0].Evidence) != 2 || es[0].Evidence[0].Quote != "FROM golang:1.24" {
+		t.Fatalf("stored evidence = %+v, want both ends quoted", es[0].Evidence)
+	}
+
+	// The CLI's edge list shows the stored edge.
+	t.Setenv("MEMORAI_HOME", home)
+	var listOut strings.Builder
+	if code := cli.Run([]string{"edge", "list"}, &listOut, io.Discard, time.Now()); code != 0 {
+		t.Fatalf("edge list code = %d", code)
+	}
+	if want := "img:Dockerfile:1 -> app:notes.txt:1 (template) [S1]"; !strings.Contains(listOut.String(), want) {
+		t.Fatalf("edge list output %q does not show the stored edge %q", listOut.String(), want)
+	}
+
+	// said_by agent: the edge is queued for review — an open item,
+	// nothing stored until a second party decides.
+	text, isErr = callTool(t, ctx, cs, "memorai_edge", map[string]any{
+		"up": "img:Dockerfile:2", "down": "app:notes.txt:1", "relation": "template",
+		"note": "the second line looks copied too", "said_by": "agent",
+	})
+	if isErr {
+		t.Fatalf("memorai_edge (agent) failed: %s", text)
+	}
+	if !strings.Contains(text, "queued for review: edge-") {
+		t.Fatalf("agent edge reply %q does not report the queued item", text)
+	}
+	open, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(open) != 1 || open[0].Target != "edge" || open[0].State != "open" {
+		t.Fatalf("open items = %+v, want the one queued edge", open)
+	}
+	es, err = edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 {
+		t.Fatalf("edges.Current = %d edges, want still 1 (the agent's is queued, not stored)", len(es))
 	}
 }

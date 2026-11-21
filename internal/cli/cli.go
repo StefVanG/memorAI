@@ -1277,7 +1277,7 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("show", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai show <id>  (id: fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
+		return usageErr(stderr, "usage: memorai show <id>  (id: fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
@@ -1304,7 +1304,7 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("approve", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai approve <id>  (id: fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
+		return usageErr(stderr, "usage: memorai approve <id>  (id: fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
@@ -1329,7 +1329,7 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("reject", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai reject <id>  (id: fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
+		return usageErr(stderr, "usage: memorai reject <id>  (id: fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {

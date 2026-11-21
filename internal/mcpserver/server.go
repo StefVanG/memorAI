@@ -1,5 +1,5 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as eighteen tools. It holds no lock between calls:
+// agent sessions as nineteen tools. It holds no lock between calls:
 // each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
@@ -40,6 +40,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/picture"
 	"github.com/StefVanG/memorai/internal/recall"
@@ -100,12 +101,12 @@ func Serve(home string) error {
 }
 
 // New returns the memorAI MCP server for the data home home and the
-// working directory workdir, with exactly eighteen tools:
+// working directory workdir, with exactly nineteen tools:
 // session_start, fact_get, fact_search, fact_propose, find, pending,
 // the four record tools (note, decision, lesson, rule), the four
 // review tools (approve, reject, show, review_next), the two recall
-// tools (query, brief) and the two picture tools (picture,
-// picture_update). workdir is
+// tools (query, brief), the two picture tools (picture,
+// picture_update) and the edge tool (memorai_edge). workdir is
 // used once, at start-up, to find the repo the server runs in
 // (repos.Identity, with the home's config repo_names): scope repo
 // resolves against that repo's identity,
@@ -222,6 +223,10 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_picture_update",
 		Description: "Write, update or retire this repo's understanding sections by title, for the code you read or changed in the task you just finished. Call it at the end of a task, in the same session, while the code is still in your context. Each section gives its title, the bound files, its text, and read — the bound files you actually read in this session (only those get a fresh hash). To retire a section, set retire and give a reason. The text passes the secret filter before storage; dropped spans and unknown Go identifiers are reported back.",
 	}, pictureUpdateHandler(d, workdir, serverRepo))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_edge",
+		Description: "State an edge between two repo files: up and down are <repo>:<path>[:<line>][#SETTING] (a whole-repo end <repo>: is a template edge only, needs a note, and is stated by the user only), relation is image, template or setting. said_by user stores the edge verified now (S1); said_by agent queues it for review (S3), approved only while the lines memorAI quoted at proposal time still hold — and never by the proposer.",
+	}, edgeHandler(d))
 	return s
 }
 
@@ -854,5 +859,64 @@ func pictureUpdateHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerF
 			return nil, nil, err
 		}
 		return textResult(picture.RenderUpdateReport(rep)), nil, nil
+	}
+}
+
+// edgeIn is the input of memorai_edge: two ends in the CLI's form
+// (<repo>:<path>[:<line>][#SETTING] or the whole-repo <repo>:), one
+// of the fixed relations, an optional note (required when an end is
+// a whole repo) and who stated it.
+type edgeIn struct {
+	Up       string `json:"up"`
+	Down     string `json:"down"`
+	Relation string `json:"relation"`
+	Note     string `json:"note,omitempty"`
+	SaidBy   string `json:"said_by"`
+}
+
+// edgeHandler is the memorai_edge tool: the user's stated edge is
+// stored verified now (edges.Add, S1 — the same path as the CLI's
+// edge add); the agent's is never stored, it is queued as an open
+// review item proposed by the client's name (review.ProposeEdge,
+// S3), with the quotes memorAI took from both ends at proposal time,
+// and a second party approves it only while those quotes still hold.
+// Whole-repo ends are refused for agents (they take the user's
+// statement as evidence). Neither path writes a target repo.
+func edgeHandler(d *db.DB) mcp.ToolHandlerFor[edgeIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in edgeIn) (*mcp.CallToolResult, any, error) {
+		if in.Up == "" || in.Down == "" || in.Relation == "" {
+			return nil, nil, errors.New("memorai: edge: up, down and relation are required")
+		}
+		if in.SaidBy != "user" && in.SaidBy != "agent" {
+			return nil, nil, fmt.Errorf("memorai: said_by must be user or agent, got %q", secrets.Redact(in.SaidBy))
+		}
+		rs, err := repos.Load(d)
+		if err != nil {
+			return nil, nil, err
+		}
+		up, err := edges.ParseEnd(in.Up, rs)
+		if err != nil {
+			return nil, nil, err
+		}
+		down, err := edges.ParseEnd(in.Down, rs)
+		if err != nil {
+			return nil, nil, err
+		}
+		if in.SaidBy == "agent" {
+			it, err := review.ProposeEdge(d, rs, clientName(req), edges.Edge{
+				Up: up, Down: down, Relation: in.Relation, Note: in.Note, SourceClass: "S3",
+			}, time.Now())
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(fmt.Sprintf("queued for review: edge-%d", it.ID)), nil, nil
+		}
+		e, err := edges.Add(d, rs, "user", edges.Edge{
+			Up: up, Down: down, Relation: in.Relation, Note: in.Note, SourceClass: "S1",
+		}, time.Now())
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(fmt.Sprintf("stored: edge %s -> %s (%s)", e.Up.String(rs), e.Down.String(rs), e.Relation)), nil, nil
 	}
 }

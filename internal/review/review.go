@@ -22,24 +22,30 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
 // Item is one decision that awaits or has received a human answer:
 // the proposed change, the base of that change at proposal time, and
-// the decision itself. Target is "fact" for a fact item or the
-// record's kind (note, decision, lesson, rule) for a record item —
-// the prefix of the item's id. For a fact item Proposal holds the
-// proposed facts.Fact, secret-checked by facts.Validate at propose
-// time, and BaseValue the fact's value (empty for a new fact); for a
-// record item Record holds the proposed records.Record, secret-checked
-// by records.Validate, and BaseRow the row of the current record of
-// (kind, key, scope) (0 for a new record). Approving is refused when
-// the base has moved on since, so the human approves the change they
-// were shown.
+// the decision itself. Target is "fact" for a fact item, "edge" for
+// an edge item, or the record's kind (note, decision, lesson, rule)
+// for a record item — the prefix of the item's id. For a fact item
+// Proposal holds the proposed facts.Fact, secret-checked by
+// facts.Validate at propose time, and BaseValue the fact's value
+// (empty for a new fact); for a record item Record holds the proposed
+// records.Record, secret-checked by records.Validate, and BaseRow the
+// row of the current record of (kind, key, scope) (0 for a new
+// record); for an edge item Edge holds the proposed edges.Edge with
+// its proposal-time evidence (memorAI's own quotes, one per end — the
+// approval re-checks them against the files), and BaseRow the row of
+// the current verified edge of the edge's seven-part key (0 for none).
+// Approving is refused when the base has moved on since, so the human
+// approves the change they were shown.
 type Item struct {
 	ID        int64
 	Kind      string
@@ -61,6 +67,10 @@ type Item struct {
 	Batch    int
 	Proposal facts.Fact
 	Record   records.Record
+	// Edge is the proposed edge with its proposal-time evidence
+	// (target "edge" items only; nil for every other target and for
+	// a hand-corrupted proposal).
+	Edge *edges.Edge
 }
 
 // itemColumns is the column list every review_items scan shares; the
@@ -74,8 +84,8 @@ type rowScanner interface {
 }
 
 // scanItem scans one review_items row into an Item, decoding the
-// proposal column back into a facts.Fact (fact items) or a
-// records.Record (record items).
+// proposal column back into a facts.Fact (fact items), an
+// edges.Edge (edge items) or a records.Record (record items).
 func scanItem(s rowScanner) (Item, error) {
 	var it Item
 	var proposal string
@@ -84,11 +94,18 @@ func scanItem(s rowScanner) (Item, error) {
 		&it.Target, &it.Scope, &it.BaseRow, &it.Batch); err != nil {
 		return Item{}, err
 	}
-	if it.Target == "fact" {
+	switch it.Target {
+	case "fact":
 		if err := json.Unmarshal([]byte(proposal), &it.Proposal); err != nil {
 			return Item{}, fmt.Errorf("memorai: parse review item %d proposal: %w", it.ID, err)
 		}
-	} else {
+	case "edge":
+		var e edges.Edge
+		if err := json.Unmarshal([]byte(proposal), &e); err != nil {
+			return Item{}, fmt.Errorf("memorai: parse review item %d proposal: %w", it.ID, err)
+		}
+		it.Edge = &e
+	default:
 		if err := json.Unmarshal([]byte(proposal), &it.Record); err != nil {
 			return Item{}, fmt.Errorf("memorai: parse review item %d proposal: %w", it.ID, err)
 		}
@@ -104,6 +121,7 @@ type itemJSON struct {
 	FactKey   string         `json:"fact_key"`
 	Proposal  facts.Fact     `json:"proposal"`
 	Record    records.Record `json:"record"`
+	Edge      *edges.Edge    `json:"edge,omitempty"`
 	BaseValue string         `json:"base_value"`
 	Target    string         `json:"target"`
 	Scope     string         `json:"scope"`
@@ -121,8 +139,8 @@ type itemJSON struct {
 func jsonOf(it Item) string {
 	b, _ := json.Marshal(itemJSON{
 		ID: it.ID, Kind: it.Kind, FactKey: it.FactKey, Proposal: it.Proposal,
-		Record: it.Record, BaseValue: it.BaseValue, Target: it.Target,
-		Scope: it.Scope, BaseRow: it.BaseRow, Batch: it.Batch,
+		Record: it.Record, Edge: it.Edge, BaseValue: it.BaseValue,
+		Target: it.Target, Scope: it.Scope, BaseRow: it.BaseRow, Batch: it.Batch,
 		Proposer: it.Proposer, CreatedAt: it.CreatedAt, State: it.State,
 		DecidedBy: it.DecidedBy, DecidedAt: it.DecidedAt, Checked: it.Checked,
 	})
@@ -311,6 +329,154 @@ func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (
 	return it, nil
 }
 
+// ProposeEdgeTx queues e for a decision as an open review item with
+// target "edge" on the given write transaction: e.Evidence is
+// already built at proposal time (the up end's row first, then the
+// down end's row — memorAI's own quotes the approval re-checks
+// against the files when it decides), the item's fact key is the
+// edge's seven-part key, its scope is global, and its base row is
+// the row of the current verified edge of that key (0 for none) —
+// the approval is refused when the base has moved on since, so the
+// human approves the base they were shown. The checks are the
+// edge's: one of the fixed relations, a source class the design
+// knows, and a file end at both ends — a whole-repo end takes the
+// user's statement as its evidence (template edges only, stated by
+// the user only), and a proposal has no statement to freeze. An open
+// item for the same key is refused: a human's pending decision must
+// not be swapped under them. It returns the item with the events the
+// caller writes with it; it commits nothing on its own.
+func ProposeEdgeTx(tx *sql.Tx, proposer string, e edges.Edge, now time.Time) (Item, []db.Event, error) {
+	// The source class is what the proposer's kind earns on approval
+	// (Approve derives the same one), not a caller's input: the
+	// deterministic parser's edges are observed in a file (S2),
+	// every other proposer's are S3.
+	e.SourceClass = "S3"
+	if proposer == ParserProposer {
+		e.SourceClass = "S2"
+	}
+	if err := edges.Validate(e); err != nil {
+		return Item{}, nil, err
+	}
+	if e.Up.Path == "" || e.Down.Path == "" {
+		whole := e.Up
+		if whole.Path != "" {
+			whole = e.Down
+		}
+		return Item{}, nil, fmt.Errorf("memorai: %s is a whole-repo end: a proposed edge needs a file end (a whole-repo end takes the user's statement as evidence)", whole.Repo)
+	}
+	// The proposer is stored on the item (and in the audit): it goes
+	// through the same secret gate as every stored string, before the
+	// transaction writes.
+	if secrets.Contains(proposer) {
+		return Item{}, nil, errors.New("memorai: proposer matches a secret pattern; not stored")
+	}
+	key := e.Key()
+	nowStr := now.UTC().Format(time.RFC3339)
+	proposal, err := json.Marshal(e)
+	if err != nil {
+		return Item{}, nil, fmt.Errorf("memorai: encode edge proposal: %w", err)
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM review_items WHERE target='edge' AND fact_key=? AND scope='global' AND state='open'`,
+		key).Scan(&n); err != nil {
+		return Item{}, nil, fmt.Errorf("memorai: read open proposals for edge %s: %w", key, err)
+	}
+	if n > 0 {
+		return Item{}, nil, fmt.Errorf("memorai: a proposal for edge %s is already pending; ask the user to approve or reject it first", key)
+	}
+	// The base row is read inside the transaction, so same-key
+	// writes serialize on the write lock the way the fact and record
+	// bases do.
+	var baseRow int64
+	err = tx.QueryRow(`SELECT row FROM edges WHERE status='verified' AND `+edgeKeyWhere,
+		e.Up.Repo, e.Up.Path, e.Up.Setting, e.Down.Repo, e.Down.Path, e.Down.Setting, e.Relation).Scan(&baseRow)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Item{}, nil, err
+	}
+	res, err := tx.Exec(
+		`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row) `+
+			`VALUES ('edge', ?, ?, ?, ?, 'open', 'edge', 'global', ?)`,
+		key, string(proposal), proposer, nowStr, baseRow)
+	if err != nil {
+		return Item{}, nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Item{}, nil, err
+	}
+	stored := e
+	it := Item{
+		ID: id, Kind: "edge", FactKey: key,
+		Proposer: proposer, CreatedAt: nowStr, State: "open",
+		Target: "edge", Scope: "global", BaseRow: baseRow, Edge: &stored,
+	}
+	return it, []db.Event{{
+		Actor: proposer, Op: "propose", Table: "review_items",
+		RecordID: strconv.FormatInt(id, 10), After: jsonOf(it),
+	}}, nil
+}
+
+// ProposeEdge queues an agent-proposed edge e (the agent path: the
+// stored proposal is source class S3; the parser proposes its
+// candidates through ProposeEdgeTx as S2). It runs the same checks
+// as edges.Add before the write — the fixed relations, the source
+// class, a file end at both ends — cleans the note (memorAI quotes,
+// agents don't: an agent's note is cleaned before it is stored), and
+// builds the proposal-time evidence for both ends — EndEvidence for
+// the file ends, which fills a Line from a Setting that occurs on
+// exactly one line — then runs ProposeEdgeTx in one Write. A refusal
+// commits nothing. The returned item carries the filled ends and its
+// evidence.
+func ProposeEdge(d *db.DB, rs map[string]repos.Repo, proposer string, e edges.Edge, now time.Time) (Item, error) {
+	e.SourceClass = "S3"
+	if proposer == ParserProposer {
+		e.SourceClass = "S2"
+	}
+	if err := edges.Validate(e); err != nil {
+		return Item{}, err
+	}
+	if e.Up.Path == "" || e.Down.Path == "" {
+		whole := e.Up
+		if whole.Path != "" {
+			whole = e.Down
+		}
+		return Item{}, fmt.Errorf("memorai: %s is a whole-repo end: a proposed edge needs a file end (a whole-repo end takes the user's statement as evidence)", whole.Repo)
+	}
+	e.Note, _ = secrets.Clean(e.Note)
+	up, down := e.Up, e.Down
+	var evidence []facts.Evidence
+	ev, filled, err := edges.EndEvidence(rs, up, now)
+	if err != nil {
+		return Item{}, err
+	}
+	up = filled
+	evidence = append(evidence, ev)
+	ev, filled, err = edges.EndEvidence(rs, down, now)
+	if err != nil {
+		return Item{}, err
+	}
+	down = filled
+	evidence = append(evidence, ev)
+	e.Up, e.Down, e.Evidence = up, down, evidence
+
+	var it Item
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		var evts []db.Event
+		var werr error
+		it, evts, werr = ProposeEdgeTx(tx, proposer, e, now)
+		return evts, werr
+	})
+	if err != nil {
+		return Item{}, err
+	}
+	return it, nil
+}
+
+// edgeKeyWhere is the seven-part key as a WHERE clause: the current
+// verified edge of the key is what an edge proposal freezes as its
+// base and the approval looks for when it re-checks it.
+const edgeKeyWhere = `up_repo=? AND up_path=? AND up_setting=? AND down_repo=? AND down_path=? AND down_setting=? AND relation=?`
+
 // unattendedKey is the settings key holding the unattended mode's
 // end time (migration 3).
 const unattendedKey = "unattended_until"
@@ -322,17 +488,20 @@ const unattendedKey = "unattended_until"
 // session summaries and items the local model mined, with the
 // quotes memorAI took from the cited session lines — the reviewer
 // checks them (phase 3, task 4); memorai-probe surfaces verified
-// findings (phase 2, task 6).
+// findings (phase 2, task 6); memorai-parser proposes the image
+// edges it reads from Dockerfiles and compose files (phase 5,
+// tasks 2–3), with the quotes memorAI took from both ends.
 const (
-	MinerProposer = "memorai-mining"
-	ModelProposer = "memorai-model"
-	ProbeProposer = "memorai-probe"
+	MinerProposer  = "memorai-mining"
+	ModelProposer  = "memorai-model"
+	ProbeProposer  = "memorai-probe"
+	ParserProposer = "memorai-parser"
 )
 
 // IsMachineProposer reports whether p is a machine proposer: the
-// mining backfill, the model mining or the probe.
+// mining backfill, the model mining, the probe or the image parser.
 func IsMachineProposer(p string) bool {
-	return p == MinerProposer || p == ModelProposer || p == ProbeProposer
+	return p == MinerProposer || p == ModelProposer || p == ProbeProposer || p == ParserProposer
 }
 
 // readingSetting returns the settings table's value for key, or ""
@@ -509,25 +678,27 @@ func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Tim
 	return waitsForUser(cfg)
 }
 
-// targets are the review item targets: fact, or the record kind a
-// record item proposes (note, decision, lesson, rule). A target is
-// the prefix of the item's id.
+// targets are the review item targets: fact, edge, or the record
+// kind a record item proposes (note, decision, lesson, rule). A
+// target is the prefix of the item's id.
 var targets = map[string]bool{
-	"fact": true, "note": true, "decision": true, "lesson": true, "rule": true,
+	"fact": true, "edge": true, "note": true,
+	"decision": true, "lesson": true, "rule": true,
 }
 
-// ParseID parses the id form "<target>-<n>": the target (fact, note,
-// decision, lesson or rule) plus the item's numeric id. An id with an
-// unknown target or no number is an error naming the expected forms.
+// ParseID parses the id form "<target>-<n>": the target (fact, edge,
+// note, decision, lesson or rule) plus the item's numeric id. An id
+// with an unknown target or no number is an error naming the
+// expected forms.
 func ParseID(id string) (string, int64, error) {
 	i := strings.IndexByte(id, '-')
 	if i <= 0 || !targets[id[:i]] {
 		// A malformed id is caller input: redact it in the error.
-		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", secrets.Redact(id))
+		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", secrets.Redact(id))
 	}
 	n, err := strconv.ParseInt(id[i+1:], 10, 64)
 	if err != nil || n <= 0 {
-		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", secrets.Redact(id))
+		return "", 0, fmt.Errorf("memorai: invalid review item id %q (want fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)", secrets.Redact(id))
 	}
 	return id[:i], n, nil
 }
@@ -725,6 +896,83 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 			} else {
 				_, changeEvents, err = facts.SetTx(tx, decidedBy, it.Proposal, now)
 			}
+		} else if it.Target == "edge" {
+			// The base check runs on the row as it stands inside
+			// this transaction: the proposal froze the row of the
+			// current verified edge of the edge's key (0 = none),
+			// and a key with a different current row since — a user
+			// edge stored after the proposal — is a different edge
+			// from the one the human was shown.
+			if it.Edge == nil || len(it.Edge.Evidence) != 2 {
+				return nil, fmt.Errorf("memorai: review item %d has no complete edge proposal", id)
+			}
+			var curRow int64
+			err = tx.QueryRow(`SELECT row FROM edges WHERE status='verified' AND `+edgeKeyWhere,
+				it.Edge.Up.Repo, it.Edge.Up.Path, it.Edge.Up.Setting,
+				it.Edge.Down.Repo, it.Edge.Down.Path, it.Edge.Down.Setting,
+				it.Edge.Relation).Scan(&curRow)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			if curRow != it.BaseRow {
+				return nil, errors.New("memorai: the edge changed since this proposal; reject it and propose again")
+			}
+			// The proposal's quotes are memorAI's own, taken at
+			// proposal time; the approval re-reads both ends and
+			// trusts them only while the files still say what was
+			// quoted — an image reference swapped on the same line
+			// number is refused. A whole-repo end has no file to
+			// re-read: its statement evidence is frozen with the
+			// proposal.
+			// loadErr, not := on err: a new err here would shadow the
+			// callback's, and the base check's sql.ErrNoRows (no
+			// current edge: the normal case for a new one) would leak
+			// past the branch and read as a failure of the approval.
+			rs, loadErr := repos.Load(d)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			ends := []struct {
+				name string
+				end  edges.End
+			}{
+				{"up", it.Edge.Up},
+				{"down", it.Edge.Down},
+			}
+			var fresh []facts.Evidence
+			var filled []edges.End
+			for i, part := range ends {
+				if part.end.Path == "" {
+					fresh = append(fresh, it.Edge.Evidence[i])
+					filled = append(filled, part.end)
+					continue
+				}
+				ev, e2, err := edges.EndEvidence(rs, part.end, now)
+				if err != nil {
+					return nil, err
+				}
+				if ev.Quote != it.Edge.Evidence[i].Quote {
+					return nil, fmt.Errorf("memorai: the %s end of the edge changed since this proposal (the quoted line no longer holds); reject it and propose again", part.name)
+				}
+				fresh = append(fresh, ev)
+				filled = append(filled, e2)
+			}
+			// The approved edge is the proposal re-checked: fresh
+			// evidence, the filled ends, and the source class the
+			// proposer's kind earns — the deterministic parser's
+			// approved proposal is observed-in-a-file (S2), an
+			// agent's is S3. The note is cleaned again: the stored
+			// proposal can be edited by hand outside the propose
+			// checks.
+			e := *it.Edge
+			e.SourceClass = "S3"
+			if it.Proposer == ParserProposer {
+				e.SourceClass = "S2"
+			}
+			e.Note, _ = secrets.Clean(e.Note)
+			e.Up, e.Down = filled[0], filled[1]
+			e.Evidence = fresh
+			changeEvents, err = edges.AddTx(tx, decidedBy, e, now)
 		} else {
 			// The base-row check runs on the row as it stands inside
 			// this transaction: the proposal froze the row of the
@@ -860,10 +1108,13 @@ func minedDecisionEvent(tx *sql.Tx, actor string, itemID int64, state string) (*
 // Line is the one-line summary of a review item for the CLI and the
 // MCP pending report: the approval ID, the proposed change and the
 // evidence summary it was proposed with. Fact items keep the phase-0
-// form; record items carry the proposer's client name and the scope,
-// which the decider needs to know (design §6). The text, the value,
-// the proposer and the summary go through secrets.Redact: the line
-// is shown to agents.
+// form; edge items show the change they propose in one line —
+// up -> down (relation); record items carry the proposer's client
+// name and the scope, which the decider needs to know (design §6).
+// The text, the value, the proposer and the summary go through
+// secrets.Redact: the line is shown to agents. The ends render with
+// the full repo identity (Line has no repo map to resolve names
+// against; the CLI's edge list shows the logical names).
 func Line(it Item) string {
 	if it.Target == "fact" {
 		summary := ""
@@ -872,6 +1123,14 @@ func Line(it Item) string {
 		}
 		return fmt.Sprintf("fact-%d %s = %s (proposed by an agent, %s)",
 			it.ID, it.FactKey, secrets.Redact(it.Proposal.Value), secrets.Redact(summary))
+	}
+	if it.Target == "edge" {
+		if it.Edge == nil {
+			return fmt.Sprintf("edge-%d (no edge proposal stored)", it.ID)
+		}
+		return fmt.Sprintf("edge-%d %s -> %s (%s) (proposed by %s)",
+			it.ID, it.Edge.Up.String(nil), it.Edge.Down.String(nil),
+			it.Edge.Relation, secrets.Redact(it.Proposer))
 	}
 	summary := ""
 	if len(it.Record.Evidence) > 0 {
@@ -959,6 +1218,33 @@ func Detail(d *db.DB, it Item) (string, error) {
 		}
 		return b.String(), nil
 	}
+	if it.Target == "edge" {
+		if it.Edge == nil {
+			return "", fmt.Errorf("memorai: review item %d has no edge proposal", it.ID)
+		}
+		edgeDetailFields(&b, "", it.Edge)
+		// The current verified edge of the same key, rendered the
+		// same way: the approval supersedes it, and the reviewer
+		// must see what they replace.
+		all, err := edges.Current(d)
+		if err != nil {
+			return "", err
+		}
+		var cur *edges.Edge
+		for i := range all {
+			if all[i].Key() == it.Edge.Key() {
+				cur = &all[i]
+				break
+			}
+		}
+		if cur == nil {
+			b.WriteString("replaces: nothing (new)\n")
+			return b.String(), nil
+		}
+		b.WriteString("replaces:\n")
+		edgeDetailFields(&b, "  ", cur)
+		return b.String(), nil
+	}
 	recordDetailFields(&b, "", it.Record)
 	cur, err := records.CurrentRow(d.SQL(), it.Record.Kind, it.Record.Key, it.Record.Scope)
 	if err != nil {
@@ -988,6 +1274,22 @@ func recordDetailFields(b *strings.Builder, indent string, r records.Record) {
 	detailField(b, indent, "why_changed", r.WhyChanged)
 	for i := range r.Evidence {
 		evidenceDetail(b, indent, i+1, r.Evidence[i])
+	}
+}
+
+// edgeDetailFields appends the edge's fields — every one of them,
+// in a fixed order — and its evidence entries (the up end's row
+// first, then the down end's row), redacted, with the given indent
+// (the replaces: block is indented).
+func edgeDetailFields(b *strings.Builder, indent string, e *edges.Edge) {
+	detailField(b, indent, "relation", e.Relation)
+	detailField(b, indent, "note", e.Note)
+	detailField(b, indent, "up", e.Up.String(nil))
+	detailField(b, indent, "down", e.Down.String(nil))
+	detailField(b, indent, "up_via", e.UpVia)
+	detailField(b, indent, "source_class", e.SourceClass)
+	for i := range e.Evidence {
+		evidenceDetail(b, indent, i+1, e.Evidence[i])
 	}
 }
 
