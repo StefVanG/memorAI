@@ -49,11 +49,18 @@ const moreLine = "… more: run memorai query"
 // 7 days as the summary's default window.
 const decidedWindowDays = 7
 
+// PreambleV1 is the preamble before the impact call was named (phase
+// 5, task 4): instruction files that still hold the old startup
+// snippet must be skipped by mining like the current one, not mined
+// as a statement.
+const PreambleV1 = "memorAI is this user's shared memory. Call memorai_brief at the start of a session and memorai_query before answering from memory. Record what the user tells you with memorai_note, memorai_decision, memorai_lesson or memorai_rule (said_by: user)."
+
 // Preamble is the fixed first paragraph of the MCP instructions and
 // of the setup snippet (task 4): it tells an agent what to do with
 // memorAI even when it ignores the server instructions (design §3
-// keeps it as the fallback for such agents).
-const Preamble = "memorAI is this user's shared memory. Call memorai_brief at the start of a session and memorai_query before answering from memory. Record what the user tells you with memorai_note, memorai_decision, memorai_lesson or memorai_rule (said_by: user)."
+// keeps it as the fallback for such agents), and names the impact
+// call — what a change touches — before a plan is made (design §5).
+const Preamble = PreambleV1 + " Call memorai_impact before planning a change."
 
 // Answer is one hit of a query: either a current record (any
 // kind) or a current fact. Chain holds the full history of the

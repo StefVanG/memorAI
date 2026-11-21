@@ -1,0 +1,535 @@
+// impact (phase 5, task 4, design §5): what a change to a target
+// touches, computed at read time by walking the verified edges from
+// it — downstream (what it affects) and upstream (what it inherits)
+// — breadth-first, each node once, depth <= 8. The walk carries the
+// files and lines the edges quote, the inherited ARG/ENV settings of
+// image and template hops, the resolved state of every end (a
+// followed edge is never silently trusted), and the unknown
+// boundaries: an open proposal touching a reached node is listed and
+// never traversed, and a target nothing is connected to answers "no
+// known edges: unknown, not 'no impact'" (a missing edge is
+// unknown, never "no impact"). Temp git repos in t.TempDir,
+// synthetic data only.
+package edges_test
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/edges"
+	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
+	"github.com/StefVanG/memorai/internal/review"
+)
+
+// impactFixture is the chain of the design test 3: the host's
+// web.env sets BASE_TAG in the image's Dockerfile (a user-stated
+// setting edge); the image repo produces reg.example/base through a
+// compose service that builds its Dockerfile (the image: line is
+// line 4, UpVia the Dockerfile); svc-a and svc-b build from that
+// base; svc-a produces reg.example/svc-a which site runs. The image
+// edges come from Candidates on the fixture files, stored verified
+// (their proposal and approval are tasks 2-3's job; the walk needs
+// the verified edges). It returns the repo ids by fixture name.
+func impactFixture(t *testing.T, d *db.DB) map[string]string {
+	t.Helper()
+	root := t.TempDir()
+	mk := func(dirName, name, role string, files map[string]string) string {
+		t.Helper()
+		id := addRepo(t, d, root, dirName, name, files)
+		if err := repos.SetRole(d, "test", filepath.Join(root, dirName), role); err != nil {
+			t.Fatalf("SetRole %s: %v", name, err)
+		}
+		return id
+	}
+	ids := map[string]string{
+		"host": mk("host", "host", "host-config", map[string]string{
+			"hosts/web.env": "BASE_TAG=2026.11\n",
+		}),
+		"image": mk("image", "image", "image", map[string]string{
+			"Dockerfile":   "ARG BASE=1.2\nARG BASE_TAG=2026.11\nFROM ${BASE}:${BASE_TAG}\nRUN echo base\n",
+			"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+		}),
+		"svca": mk("svca", "svc-a", "service", map[string]string{
+			"Dockerfile":   "FROM reg.example/base:1.2\nRUN echo a\n",
+			"compose.yaml": "services:\n  svca:\n    build: .\n    image: reg.example/svc-a\n",
+		}),
+		"svcb": mk("svcb", "svc-b", "service", map[string]string{
+			"Dockerfile": "FROM reg.example/base:1.2\n",
+		}),
+		"site": mk("site", "site", "site", map[string]string{
+			"compose.yaml": "services:\n  site:\n    image: reg.example/svc-a:latest\n",
+		}),
+	}
+	rs := loadRS(t, d)
+	// The user's stated setting edge: the host's BASE_TAG is where
+	// the image's tag comes from.
+	if _, err := addEnds(t, d, rs, "host:hosts/web.env#BASE_TAG", "image:Dockerfile#BASE_TAG", "setting", "the image's tag comes from the host config"); err != nil {
+		t.Fatalf("setting edge: %v", err)
+	}
+	// The parser's image edges on the fixture files, stored
+	// verified: image->svc-a and image->svc-b (both UpVia the
+	// image's Dockerfile) and svc-a->site (UpVia svc-a's Dockerfile).
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 3 {
+		t.Fatalf("candidates = %d (%+v), want 3 (image->svc-a, image->svc-b, svc-a->site)", len(cands), cands)
+	}
+	// Stored in a deterministic order (the parser's own order is by
+	// root commit, random per fixture): the row order is the walk's
+	// hop order, so the tests' expectations stay stable.
+	sort.Slice(cands, func(i, j int) bool {
+		n := func(e edges.End) string {
+			if r, ok := rs[e.Repo]; ok {
+				return r.Name + e.Path
+			}
+			return e.Repo + e.Path
+		}
+		return n(cands[i].Up)+n(cands[i].Down) < n(cands[j].Up)+n(cands[j].Down)
+	})
+	for i := range cands {
+		// The class the deterministic parser earns on approval
+		// (review.ProposeEdgeTx sets the same one).
+		cands[i].SourceClass = "S2"
+		if _, err := edges.Add(d, rs, "user", cands[i], now); err != nil {
+			t.Fatalf("Add candidate %d: %v", i, err)
+		}
+	}
+	return ids
+}
+
+// freshResolver builds a resolver over the current registry, the way
+// the CLI and the MCP server do (their home is a temp dir with no
+// history roots: no sessions).
+func freshResolver(t *testing.T, d *db.DB) resolve.Resolver {
+	t.Helper()
+	rs, err := repos.Load(d)
+	if err != nil {
+		t.Fatalf("repos.Load: %v", err)
+	}
+	return resolve.Resolver{Repos: rs, Sessions: resolve.SessionIndex{}, Home: t.TempDir()}
+}
+
+// TestImpactDownstream: the impact of the host's BASE_TAG walks the
+// verified edges downstream — the image's Dockerfile (depth 1, the
+// setting edge), svc-a's and svc-b's Dockerfiles (depth 2, the
+// parser's image edges, reached through the UpVia join with the
+// image's Dockerfile) and the site (depth 3) — each hop with its
+// file and line: a host change lists image, services and sites
+// (design test 3). The target's setting narrows the first hop: a
+// setting no edge's up end carries follows nothing.
+func TestImpactDownstream(t *testing.T) {
+	d := newDB(t)
+	ids := impactFixture(t, d)
+	res := freshResolver(t, d)
+	rs := loadRS(t, d)
+	target, err := edges.ParseEnd("host:hosts/web.env#BASE_TAG", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Upstream) != 0 {
+		t.Fatalf("upstream = %+v, want none (the host's setting is a source)", im.Upstream)
+	}
+	if len(im.Downstream) != 4 {
+		t.Fatalf("downstream = %d hops, want 4:\n%+v", len(im.Downstream), im.Downstream)
+	}
+	want := []struct {
+		repo, path  string
+		line, depth int
+	}{
+		{ids["image"], "Dockerfile", 2, 1},
+		{ids["svca"], "Dockerfile", 1, 2},
+		{ids["svcb"], "Dockerfile", 1, 2},
+		{ids["site"], "compose.yaml", 3, 3},
+	}
+	for i, w := range want {
+		h := im.Downstream[i]
+		if h.To.Repo != w.repo || h.To.Path != w.path || h.To.Line != w.line || h.Depth != w.depth {
+			t.Fatalf("downstream hop %d = %s %s:%d depth %d, want %s %s:%d depth %d",
+				i, h.To.Repo, h.To.Path, h.To.Line, h.Depth, w.repo, w.path, w.line, w.depth)
+		}
+	}
+	// The first hop is the setting edge, from the target itself
+	// (its setting carried).
+	h0 := im.Downstream[0]
+	if h0.From.Repo != ids["host"] || h0.From.Path != "hosts/web.env" || h0.From.Setting != "BASE_TAG" {
+		t.Fatalf("first hop from = %+v, want the target host:hosts/web.env#BASE_TAG", h0.From)
+	}
+	if h0.Edge.Relation != "setting" || h0.Edge.Down.Setting != "BASE_TAG" {
+		t.Fatalf("first hop edge = %+v, want the setting edge", h0.Edge)
+	}
+	// The image hops leave the image's Dockerfile (the UpVia join),
+	// not the compose file.
+	for _, i := range []int{1, 2} {
+		h := im.Downstream[i]
+		if h.From.Repo != ids["image"] || h.From.Path != "Dockerfile" {
+			t.Fatalf("hop %d from = %+v, want image:Dockerfile (the UpVia join)", i, h.From)
+		}
+		if h.Edge.Relation != "image" || h.Edge.UpVia != "Dockerfile" || h.Edge.Up.Path != "compose.yaml" || h.Edge.Up.Line != 4 {
+			t.Fatalf("hop %d edge = %+v, want the image edge (up compose.yaml:4, via Dockerfile)", i, h.Edge)
+		}
+	}
+	// The target's setting narrows the first hop: a setting no edge's
+	// up end carries follows nothing — and the answer is the unknown
+	// line, not an empty one.
+	narrowed := edges.End{Repo: ids["host"], Path: "hosts/web.env", Setting: "OTHER"}
+	im2, err := edges.ImpactOf(d, rs, res, narrowed, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (narrowed): %v", err)
+	}
+	if len(im2.Downstream) != 0 || len(im2.Upstream) != 0 {
+		t.Fatalf("impact of the unmatched setting = %+v, want no hops", im2)
+	}
+	if len(im2.Unknown) != 1 || im2.Unknown[0] != "no known edges: unknown, not 'no impact'" {
+		t.Fatalf("narrowed unknown = %v, want the no-known-edges line", im2.Unknown)
+	}
+}
+
+// TestImpactUpstreamInherits: the impact of svc-a's Dockerfile walks
+// the verified edges upstream — the image's Dockerfile (depth 1: the
+// image edge's down end is this file, and the walk arrives at the
+// Dockerfile the producing service builds, the UpVia), with the
+// image's ARG lines as the settings the consumer inherits, then the
+// host's web.env (depth 2, the setting edge): a service change lists
+// what it inherits (design test 3). Downstream the same target
+// reaches the site (depth 1) and svc-b (depth 2, through the image).
+func TestImpactUpstreamInherits(t *testing.T) {
+	d := newDB(t)
+	ids := impactFixture(t, d)
+	res := freshResolver(t, d)
+	rs := loadRS(t, d)
+	target, err := edges.ParseEnd("svc-a:Dockerfile", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Upstream) != 2 {
+		t.Fatalf("upstream = %d hops, want 2:\n%+v", len(im.Upstream), im.Upstream)
+	}
+	h0 := im.Upstream[0]
+	if h0.From.Repo != ids["svca"] || h0.From.Path != "Dockerfile" {
+		t.Fatalf("first upstream hop from = %+v, want the target svc-a:Dockerfile", h0.From)
+	}
+	if h0.To.Repo != ids["image"] || h0.To.Path != "Dockerfile" || h0.Depth != 1 {
+		t.Fatalf("first upstream hop to = %+v depth %d, want image:Dockerfile depth 1 (the UpVia)", h0.To, h0.Depth)
+	}
+	if h0.Edge.Relation != "image" {
+		t.Fatalf("first upstream hop edge = %+v, want the image edge", h0.Edge)
+	}
+	if len(h0.Inherited) != 2 || h0.Inherited[0] != "Dockerfile:1: ARG BASE=1.2" || h0.Inherited[1] != "Dockerfile:2: ARG BASE_TAG=2026.11" {
+		t.Fatalf("inherited = %v, want the image's ARG lines cleaned", h0.Inherited)
+	}
+	h1 := im.Upstream[1]
+	if h1.To.Repo != ids["host"] || h1.To.Path != "hosts/web.env" || h1.To.Setting != "BASE_TAG" || h1.To.Line != 1 || h1.Depth != 2 {
+		t.Fatalf("second upstream hop to = %+v depth %d, want host:hosts/web.env#BASE_TAG:1 depth 2", h1.To, h1.Depth)
+	}
+	if h1.Edge.Relation != "setting" {
+		t.Fatalf("second upstream hop edge = %+v, want the setting edge", h1.Edge)
+	}
+	// Downstream the same target reaches the site (depth 1) and
+	// svc-b (depth 2, through the image).
+	if len(im.Downstream) != 2 {
+		t.Fatalf("downstream = %d hops, want 2:\n%+v", len(im.Downstream), im.Downstream)
+	}
+	if im.Downstream[0].To.Repo != ids["site"] || im.Downstream[0].To.Path != "compose.yaml" || im.Downstream[0].To.Line != 3 || im.Downstream[0].Depth != 1 {
+		t.Fatalf("downstream hop 0 = %+v depth %d, want site:compose.yaml:3 depth 1", im.Downstream[0].To, im.Downstream[0].Depth)
+	}
+	if im.Downstream[1].To.Repo != ids["svcb"] || im.Downstream[1].To.Path != "Dockerfile" || im.Downstream[1].Depth != 2 {
+		t.Fatalf("downstream hop 1 = %+v depth %d, want svc-b:Dockerfile depth 2", im.Downstream[1].To, im.Downstream[1].Depth)
+	}
+}
+
+// TestImpactTemplateSamePath: a whole-repo template edge maps a file
+// target to the same path in the other repo, when it is tracked
+// there (the copy's line 1) — downstream from the template, upstream
+// from the copy — and maps nothing for a path the other repo does
+// not track: nothing is reachable, and the answer is the unknown
+// line, not an empty one.
+func TestImpactTemplateSamePath(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idT := addRepo(t, d, root, "tmpl", "tmpl", map[string]string{
+		".docker/site/Dockerfile": "FROM golang:1.24\nCOPY . /app/\n",
+	})
+	idS := addRepo(t, d, root, "site2", "site2", map[string]string{
+		".docker/site/Dockerfile": "FROM golang:1.24\nCOPY . /app/\n",
+		"notes.md":                "a site\n",
+	})
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "tmpl:", "site2:", "template", "site2 copies the starter template and should follow it"); err != nil {
+		t.Fatalf("template edge: %v", err)
+	}
+	res := freshResolver(t, d)
+
+	target := edges.End{Repo: idT, Path: ".docker/site/Dockerfile"}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Downstream) != 1 {
+		t.Fatalf("downstream = %d hops, want 1:\n%+v", len(im.Downstream), im.Downstream)
+	}
+	h := im.Downstream[0]
+	if h.To.Repo != idS || h.To.Path != ".docker/site/Dockerfile" || h.To.Line != 1 || h.Depth != 1 {
+		t.Fatalf("downstream hop to = %+v depth %d, want site2's same-path copy (line 1) depth 1", h.To, h.Depth)
+	}
+	if h.Edge.Relation != "template" {
+		t.Fatalf("downstream hop edge = %+v, want the template edge", h.Edge)
+	}
+
+	target2 := edges.End{Repo: idS, Path: ".docker/site/Dockerfile"}
+	im2, err := edges.ImpactOf(d, rs, res, target2, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (site2): %v", err)
+	}
+	if len(im2.Upstream) != 1 || im2.Upstream[0].To.Repo != idT || im2.Upstream[0].To.Path != ".docker/site/Dockerfile" || im2.Upstream[0].To.Line != 1 {
+		t.Fatalf("upstream = %+v, want the template's same-path file (line 1)", im2.Upstream)
+	}
+	if len(im2.Downstream) != 0 {
+		t.Fatalf("downstream = %+v, want none (the copy follows the template)", im2.Downstream)
+	}
+
+	// A path the other repo does not track: no mapping, nothing
+	// reachable — the unknown line.
+	target3 := edges.End{Repo: idT, Path: "README.md"}
+	im3, err := edges.ImpactOf(d, rs, res, target3, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (README): %v", err)
+	}
+	if len(im3.Downstream) != 0 || len(im3.Upstream) != 0 {
+		t.Fatalf("impact of the untracked path = %+v, want no hops", im3)
+	}
+	if len(im3.Unknown) != 1 || im3.Unknown[0] != "no known edges: unknown, not 'no impact'" {
+		t.Fatalf("unknown = %v, want the no-known-edges line", im3.Unknown)
+	}
+}
+
+// TestImpactUnknownBoundary: a target with no edges — a fresh repo
+// of its own and an unlisted file of a repo that has edges —
+// answers "no known edges: unknown, not 'no impact'", never an
+// empty answer (Review Focus 1); an open proposal touching a
+// reached node is listed as "proposed, not followed" and never
+// traversed.
+func TestImpactUnknownBoundary(t *testing.T) {
+	d := newDB(t)
+	impactFixture(t, d)
+
+	// A fresh repo of its own: no known edges, said out loud.
+	idFresh := addRepo(t, d, t.TempDir(), "fresh", "fresh", map[string]string{"Dockerfile": "FROM x\n"})
+	rs := loadRS(t, d)
+	res := freshResolver(t, d)
+	im, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idFresh, Path: "Dockerfile"}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Downstream) != 0 || len(im.Upstream) != 0 {
+		t.Fatalf("impact of the fresh repo = %+v, want no hops", im)
+	}
+	if len(im.Unknown) != 1 || im.Unknown[0] != "no known edges: unknown, not 'no impact'" {
+		t.Fatalf("unknown = %v, want exactly the no-known-edges line", im.Unknown)
+	}
+
+	// An open proposal touching svc-b (its down end) and the
+	// image's Dockerfile (its up end, reached at depth 1 of the
+	// host's impact): listed, and not followed.
+	up, err := edges.ParseEnd("image:Dockerfile:2", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up: %v", err)
+	}
+	down, err := edges.ParseEnd("svc-b:Dockerfile:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down: %v", err)
+	}
+	if _, err := review.ProposeEdge(d, rs, "executor", edges.Edge{
+		Up: up, Down: down, Relation: "setting",
+		Note: "the base tag reaches svc-b too", SourceClass: "S3",
+	}, now); err != nil {
+		t.Fatalf("ProposeEdge: %v", err)
+	}
+	open, err := review.OpenEdges(d)
+	if err != nil {
+		t.Fatalf("OpenEdges: %v", err)
+	}
+	if len(open) != 1 || open[0].Key() != (edges.Edge{Up: up, Down: down, Relation: "setting"}).Key() {
+		t.Fatalf("OpenEdges = %+v, want the one open proposal", open)
+	}
+	target, err := edges.ParseEnd("host:hosts/web.env#BASE_TAG", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd target: %v", err)
+	}
+	im2, err := edges.ImpactOf(d, rs, res, target, open)
+	if err != nil {
+		t.Fatalf("ImpactOf (open): %v", err)
+	}
+	if len(im2.Downstream) != 4 {
+		t.Fatalf("downstream = %d hops with the open proposal, want still 4 (the proposal is not traversed):\n%+v", len(im2.Downstream), im2.Downstream)
+	}
+	var listed int
+	for _, u := range im2.Unknown {
+		if strings.HasPrefix(u, "proposed, not followed:") && strings.Contains(u, "svc-b") {
+			listed++
+		}
+	}
+	if listed != 1 {
+		t.Fatalf("unknown = %v, want the open proposal touching svc-b listed once", im2.Unknown)
+	}
+	for _, h := range im2.Downstream {
+		if h.Edge.Key() == open[0].Key() {
+			t.Fatalf("hop %+v traverses the open proposal: only verified edges are followed", h)
+		}
+	}
+}
+
+// TestImpactCycle: verified edges A -> B -> A: the traversal
+// terminates (breadth-first, each node once) — the cycle's node is
+// claimed once, at depth 1, and nothing is followed around the cycle
+// (Review Focus 2).
+func TestImpactCycle(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// The files differ: two repos with the same content committed in
+	// the same second share their root commit — and with it their
+	// repo id, and Save keeps the first name stored.
+	addRepo(t, d, root, "cyc-a", "cyc-a", map[string]string{"f.txt": "A=1\n"})
+	idB := addRepo(t, d, root, "cyc-b", "cyc-b", map[string]string{"f.txt": "A=2\n"})
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "cyc-a:f.txt#A", "cyc-b:f.txt#A", "setting", "b uses a's setting"); err != nil {
+		t.Fatalf("first edge: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "cyc-b:f.txt#A", "cyc-a:f.txt#A", "setting", "a uses b's setting"); err != nil {
+		t.Fatalf("second edge: %v", err)
+	}
+	res := freshResolver(t, d)
+	target, err := edges.ParseEnd("cyc-a:f.txt#A", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v (the cycle must not loop)", err)
+	}
+	if len(im.Downstream) != 1 || len(im.Upstream) != 0 {
+		t.Fatalf("cycle impact = %d downstream, %d upstream hops, want 1 and 0 (each node once: the back edge reaches the node the down edge claimed):\n%+v",
+			len(im.Downstream), len(im.Upstream), im)
+	}
+	if im.Downstream[0].To.Repo != idB || im.Downstream[0].To.Path != "f.txt" || im.Downstream[0].Depth != 1 {
+		t.Fatalf("cycle hop = %+v, want cyc-b:f.txt at depth 1", im.Downstream[0])
+	}
+	for _, h := range append(im.Downstream, im.Upstream...) {
+		if h.Depth > 1 {
+			t.Fatalf("hop %+v at depth %d: the cycle was followed around (each node is visited once)", h, h.Depth)
+		}
+	}
+}
+
+// TestImpactFlagsEvidenceState: every hop carries the resolved state
+// of both ends, and Render flags them. A fresh edge follows with ok
+// states; the edge is still followed once its up file has changed
+// (the flag is the point — the agent decides), flagged "stale:
+// evidence changed since <valid_from>, re-check"; once the down repo
+// is not in the registry the down end is "unresolved: repo not
+// found" (Review Focus 4).
+func TestImpactFlagsEvidenceState(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// st-b differs: same-second identical commits share their root
+	// commit (the repo id) — Save would keep the first name.
+	addRepo(t, d, root, "st-a", "st-a", map[string]string{"f.txt": "A=1\n"})
+	idB := addRepo(t, d, root, "st-b", "st-b", map[string]string{"f.txt": "A=2\n"})
+	rs := loadRS(t, d)
+	stored, err := addEnds(t, d, rs, "st-a:f.txt#A", "st-b:f.txt#A", "setting", "b uses a's setting")
+	if err != nil {
+		t.Fatalf("addEnds: %v", err)
+	}
+	res := freshResolver(t, d)
+	target, err := edges.ParseEnd("st-a:f.txt#A", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+
+	// Fresh: both ends ok, nothing flagged in the render.
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Downstream) != 1 {
+		t.Fatalf("downstream = %d hops, want 1:\n%+v", len(im.Downstream), im.Downstream)
+	}
+	if im.Downstream[0].UpState != "ok" || im.Downstream[0].DownState != "ok" {
+		t.Fatalf("fresh hop states = %q/%q, want ok/ok", im.Downstream[0].UpState, im.Downstream[0].DownState)
+	}
+	if out := im.Render(rs); strings.Contains(out, "stale") || strings.Contains(out, "unresolved") {
+		t.Fatalf("fresh render flags a state:\n%s", out)
+	}
+
+	// The up file changed since the quote: the edge is still
+	// followed, flagged stale with the valid_from date.
+	if err := os.WriteFile(filepath.Join(root, "st-a", "f.txt"), []byte("A=2\n"), 0o644); err != nil {
+		t.Fatalf("rewrite f.txt: %v", err)
+	}
+	im2, err := edges.ImpactOf(d, rs, freshResolver(t, d), target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (changed): %v", err)
+	}
+	if len(im2.Downstream) != 1 {
+		t.Fatalf("downstream = %d hops after the change, want 1 (the flag is the point, not a rejection):\n%+v", len(im2.Downstream), im2.Downstream)
+	}
+	if im2.Downstream[0].UpState != "stale" {
+		t.Fatalf("changed up state = %q, want stale", im2.Downstream[0].UpState)
+	}
+	wantFlag := "stale: evidence changed since " + stored.ValidFrom + ", re-check"
+	if out := im2.Render(rs); !strings.Contains(out, wantFlag) {
+		t.Fatalf("render after the change lacks %q:\n%s", wantFlag, out)
+	}
+
+	// The down repo left the registry: the down end is unresolved —
+	// the repo was not found, not the file.
+	if err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		// The audit Before carries the row as it stood.
+		var name, role, path string
+		if err := tx.QueryRow(`SELECT name, role, path FROM repos WHERE id=?`, idB).
+			Scan(&name, &role, &path); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM repos WHERE id=?`, idB); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: "test", Op: "hand-edit", Table: "repos", RecordID: idB,
+			Before: `{"id":` + strconv.Quote(idB) + `,"name":` + strconv.Quote(name) +
+				`,"role":` + strconv.Quote(role) + `,"path":` + strconv.Quote(path) + `}`,
+		}}, nil
+	}); err != nil {
+		t.Fatalf("drop the down repo: %v", err)
+	}
+	rs = loadRS(t, d)
+	im3, err := edges.ImpactOf(d, rs, freshResolver(t, d), target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (gone): %v", err)
+	}
+	if len(im3.Downstream) != 1 {
+		t.Fatalf("downstream = %d hops after the drop, want 1:\n%+v", len(im3.Downstream), im3.Downstream)
+	}
+	if im3.Downstream[0].DownState != "unresolved" {
+		t.Fatalf("dropped down state = %q, want unresolved", im3.Downstream[0].DownState)
+	}
+	if out := im3.Render(rs); !strings.Contains(out, "unresolved: repo not found") {
+		t.Fatalf("render after the drop lacks the unresolved flag:\n%s", out)
+	}
+}

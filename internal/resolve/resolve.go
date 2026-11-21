@@ -179,6 +179,14 @@ func evidence(e facts.Evidence, rs map[string]repos.Repo, sessions SessionIndex,
 			// (design §4).
 			return Unresolved
 		}
+		if parentSymlinked(re.Path, e.RelPath) {
+			// OpenRegular's O_NOFOLLOW guards only the last
+			// component: a parent folder replaced by a symlink
+			// would hash a file outside the checkout, so the
+			// evidence is flagged, not trusted — the check
+			// edges.openInRepo applies at capture (design §8).
+			return Stale
+		}
 		return fileStatus(filepath.Join(re.Path, e.RelPath), re.Path, e.Fingerprint)
 	case "home_file":
 		if home == "" {
@@ -273,6 +281,33 @@ func fileStatus(path, base, fingerprint string) Status {
 func staysInside(base, path string) bool {
 	rel, err := filepath.Rel(base, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// parentSymlinked reports whether any parent folder of the cleaned
+// repo-relative path rel under top is a symlink, not a directory, or
+// missing: OpenRegular's O_NOFOLLOW guards only the last component,
+// so a tracked file whose parent was replaced by a link to outside
+// the checkout would otherwise be hashed from outside the repo. The
+// same rule edges.openInRepo applies at capture, applied here when
+// the evidence is re-checked (design §8).
+func parentSymlinked(top, rel string) bool {
+	dir := top
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(dir, part)
+		st, err := os.Lstat(next)
+		if err != nil {
+			return true
+		}
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return true
+		}
+		dir = next
+	}
+	return false
 }
 
 // OpenRegular opens path for reading without following symlinks

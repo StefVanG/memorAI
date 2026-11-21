@@ -104,6 +104,36 @@ func TestEvidenceRepoFile(t *testing.T) {
 	}
 }
 
+// TestResolveRefusesSymlinkedParent: a repo_file evidence whose
+// parent folder was replaced by a symlink to a folder outside the
+// checkout does not resolve ok: OpenRegular's O_NOFOLLOW guards only
+// the last component, and a file that would be read from outside the
+// repo must be flagged, not trusted — the check edges.openInRepo
+// applies at capture, and resolve applies the same rule when it
+// re-checks (design §8).
+func TestResolveRefusesSymlinkedParent(t *testing.T) {
+	repoDir := t.TempDir()
+	outside := t.TempDir()
+	mustWriteFile(t, filepath.Join(outside, "pkg", "doc.md"), []byte("outside the checkout\n"))
+	if err := os.Symlink(filepath.Join(outside, "pkg"), filepath.Join(repoDir, "pkg")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	tracked := map[string]repos.Repo{"repo": {ID: "repo", Path: repoDir}}
+	ev := facts.Evidence{Kind: "repo_file", RepoID: "repo", RelPath: "pkg/doc.md", Summary: "under pkg/"}
+	if st := Evidence(ev, tracked, SessionIndex{}); st == OK {
+		t.Errorf("repo_file evidence under a symlinked parent = ok, want not ok (the file reads from outside the repo)")
+	}
+	// The control: the same evidence in a checkout whose parent is a
+	// real directory resolves ok.
+	repoDir2 := t.TempDir()
+	mustWriteFile(t, filepath.Join(repoDir2, "pkg", "doc.md"), []byte("inside\n"))
+	tracked2 := map[string]repos.Repo{"repo2": {ID: "repo2", Path: repoDir2}}
+	ev2 := facts.Evidence{Kind: "repo_file", RepoID: "repo2", RelPath: "pkg/doc.md", Summary: "under pkg/"}
+	if st := Evidence(ev2, tracked2, SessionIndex{}); st != OK {
+		t.Errorf("repo_file evidence under a real parent = %q, want ok", st)
+	}
+}
+
 // TestEvidenceHomeFile: an instruction file (rel_path relative to
 // the user's home folder) is stale when it is gone or changed, ok
 // otherwise; a rel_path that would read outside the home folder is

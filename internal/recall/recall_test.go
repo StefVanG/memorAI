@@ -357,6 +357,20 @@ func TestBriefDecidedForYouSection(t *testing.T) {
 	}
 }
 
+// TestPreambleNamesImpact: the preamble names the impact call — the
+// instructions every MCP session gets — and keeps the old preamble
+// (PreambleV1) as its beginning, so an instruction file that still
+// holds the old startup snippet is skipped by mining, not mined as a
+// statement.
+func TestPreambleNamesImpact(t *testing.T) {
+	if !strings.Contains(Preamble, "Call memorai_impact before planning a change.") {
+		t.Errorf("Preamble %q does not name memorai_impact", Preamble)
+	}
+	if !strings.HasPrefix(Preamble, PreambleV1+" ") {
+		t.Errorf("Preamble %q does not keep the old preamble %q as its beginning", Preamble, PreambleV1)
+	}
+}
+
 // TestInstructionsOnlyCurrentScopedRules (Review Focus 4): the
 // instructions carry only the current rules in scope — a
 // superseded rule's text and a rule from another repo are absent —

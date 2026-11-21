@@ -256,7 +256,7 @@ func fileUnits(cleaned string, memory bool) ([]fileUnit, Skips) {
 		case trimmed == "":
 			// a blank line is structure, not material
 			i++
-		case strings.Contains(trimmed, recall.Preamble):
+		case startupSnippet(trimmed):
 			// memorAI's own startup snippet, pasted into the
 			// agent's instruction file: not the user's statement.
 			skips["snippet"]++
@@ -332,6 +332,15 @@ func leadingSpaces(line string) int {
 	return len(line) - len(strings.TrimLeft(line, " \t"))
 }
 
+// startupSnippet reports whether the trimmed line carries memorAI's
+// own startup snippet — the current preamble or the old one
+// (PreambleV1, still pasted by setups that predate the impact call):
+// pasted instructions, not the user's statement.
+func startupSnippet(trimmed string) bool {
+	return strings.Contains(trimmed, recall.Preamble) ||
+		strings.Contains(trimmed, recall.PreambleV1)
+}
+
 // isContinuation reports whether a line is a continuation of the
 // list item whose marker sits at markerCol: it is non-blank, indented
 // deeper than the marker, and not itself a list item, a heading, a
@@ -343,7 +352,7 @@ func isContinuation(line string, markerCol int) bool {
 		!listItemRe.MatchString(line) &&
 		!strings.HasPrefix(trimmed, "#") &&
 		!strings.HasPrefix(trimmed, "```") &&
-		!strings.Contains(trimmed, recall.Preamble)
+		!startupSnippet(trimmed)
 }
 
 // isParagraphLine reports whether a line belongs to the instruction
@@ -355,7 +364,7 @@ func isParagraphLine(line string) bool {
 		!strings.HasPrefix(trimmed, "#") &&
 		!listItemRe.MatchString(line) &&
 		!strings.HasPrefix(trimmed, "```") &&
-		!strings.Contains(trimmed, recall.Preamble)
+		!startupSnippet(trimmed)
 }
 
 // trimmedLines is the trimmed lines i..last (inclusive, 0-based); a

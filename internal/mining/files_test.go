@@ -232,6 +232,34 @@ func TestInstructionCodeFenceAndSnippetSkipped(t *testing.T) {
 	}
 }
 
+// TestMiningSkipsBothPreambles: a configured instruction file
+// holding either version of memorAI's own startup snippet — the
+// current preamble or the old one (PreambleV1, still pasted by
+// setups that predate the impact call) — is skipped as the snippet,
+// not mined as a statement.
+func TestMiningSkipsBothPreambles(t *testing.T) {
+	for name, line := range map[string]string{
+		"current": recall.Preamble,
+		"old":     recall.PreambleV1,
+	} {
+		userHome, cfg, d := fileEnv(t, []string{"~/.claude/CLAUDE.md"}, nil, map[string]string{
+			".claude/CLAUDE.md": "- Always run the tests before pushing.\n" + line + "\n",
+		})
+		rep, err := Backfill(d, cfg, userHome, extractOpts, testNow())
+		if err != nil {
+			t.Fatalf("Backfill (%s): %v", name, err)
+		}
+		if rep.Candidates != 1 || rep.TurnSkips["snippet"] != 1 {
+			t.Errorf("%s: report = %+v, want 1 candidate (the marked line) and the snippet skipped", name, rep)
+		}
+		for _, it := range openReviewItems(t, d) {
+			if strings.Contains(it.Record.Text, line) {
+				t.Errorf("%s: item %+v mined the startup snippet", name, it)
+			}
+		}
+	}
+}
+
 // TestInstructionChangedFileOnlyNewLines (review focus 3): a changed
 // file is re-read in full — the kept line is already known by hash
 // (a no-op), the new line is proposed, and a second run over the

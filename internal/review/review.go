@@ -826,6 +826,25 @@ func Open(d *db.DB) ([]Item, error) {
 	return out, rows.Err()
 }
 
+// OpenEdges returns the open edge proposals — the items that would
+// become edges if a second party approved them — in item order.
+// Impact lists the ones touching a reached node as unknown
+// boundaries; the walk itself follows only the verified edges
+// (design §4: a proposal is a boundary, never a road).
+func OpenEdges(d *db.DB) ([]edges.Edge, error) {
+	items, err := Open(d)
+	if err != nil {
+		return nil, err
+	}
+	var out []edges.Edge
+	for _, it := range items {
+		if it.Target == "edge" && it.Edge != nil {
+			out = append(out, *it.Edge)
+		}
+	}
+	return out, nil
+}
+
 // Counts splits the open queue in two (phase 2, task 3): forUser is
 // the queue that waits on the user (the brief's "Pending review"
 // line), mined the items proposed by a machine proposer that wait on

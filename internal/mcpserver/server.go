@@ -1,5 +1,5 @@
 // Package mcpserver is the memorAI MCP server: it exposes memorAI to
-// agent sessions as nineteen tools. It holds no lock between calls:
+// agent sessions as twenty tools. It holds no lock between calls:
 // each tool does its own work, and every store write goes through
 // db.Write — one transaction per change, change and audit event
 // together (design §3).
@@ -101,12 +101,13 @@ func Serve(home string) error {
 }
 
 // New returns the memorAI MCP server for the data home home and the
-// working directory workdir, with exactly nineteen tools:
+// working directory workdir, with exactly twenty tools:
 // session_start, fact_get, fact_search, fact_propose, find, pending,
 // the four record tools (note, decision, lesson, rule), the four
 // review tools (approve, reject, show, review_next), the two recall
 // tools (query, brief), the two picture tools (picture,
-// picture_update) and the edge tool (memorai_edge). workdir is
+// picture_update), the edge tool (memorai_edge) and the impact tool
+// (memorai_impact). workdir is
 // used once, at start-up, to find the repo the server runs in
 // (repos.Identity, with the home's config repo_names): scope repo
 // resolves against that repo's identity,
@@ -227,6 +228,10 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_edge",
 		Description: "State an edge between two repo files: up and down are <repo>:<path>[:<line>][#SETTING] (a whole-repo end <repo>: is a template edge only, needs a note, and is stated by the user only), relation is image, template or setting. said_by user stores the edge verified now (S1); said_by agent queues it for review (S3), approved only while the lines memorAI quoted at proposal time still hold — and never by the proposer.",
 	}, edgeHandler(d))
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "memorai_impact",
+		Description: "Call before planning a change: what it affects downstream, what it inherits upstream, unknown boundaries, lessons.",
+	}, impactHandler(d, home, workdir, names))
 	return s
 }
 
@@ -918,5 +923,51 @@ func edgeHandler(d *db.DB) mcp.ToolHandlerFor[edgeIn, any] {
 			return nil, nil, err
 		}
 		return textResult(fmt.Sprintf("stored: edge %s -> %s (%s)", e.Up.String(rs), e.Down.String(rs), e.Relation)), nil, nil
+	}
+}
+
+// impactIn is the input of memorai_impact: the target in one of the
+// forms the CLI accepts — a path, optionally with #SETTING, in the
+// server's checkout, an end in the <repo>: form, or a tracked repo
+// name.
+type impactIn struct {
+	Target string `json:"target"`
+}
+
+// impactHandler is the memorai_impact tool (design §5, phase 5
+// task 4): it walks the verified edges both ways from the target and
+// returns the rendered impact — the text the CLI's impact prints for
+// the same target: the hops with their files and lines, the
+// inherited settings, each end's state when it is not ok, and the
+// unknown boundaries. The path form resolves against the server's
+// checkout (workdir); the end and repo forms need no checkout. Only
+// verified edges are followed: an open proposal touching a reached
+// node is listed, never walked.
+func impactHandler(d *db.DB, home, workdir string, names map[string]string) mcp.ToolHandlerFor[impactIn, any] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in impactIn) (*mcp.CallToolResult, any, error) {
+		if in.Target == "" {
+			return nil, nil, errors.New("memorai: impact: target is required")
+		}
+		rs, err := repos.Load(d)
+		if err != nil {
+			return nil, nil, err
+		}
+		target, err := edges.ParseImpactTarget(in.Target, workdir, names, rs)
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := resolve.NewResolver(d, home)
+		if err != nil {
+			return nil, nil, err
+		}
+		open, err := review.OpenEdges(d)
+		if err != nil {
+			return nil, nil, err
+		}
+		im, err := edges.ImpactOf(d, rs, *res, target, open)
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(im.Render(rs)), nil, nil
 	}
 }

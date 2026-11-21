@@ -98,6 +98,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runRetract(rest, stdout, stderr, now)
 	case "edge":
 		return runEdge(rest, stdout, stderr, now)
+	case "impact":
+		return runImpact(rest, stdout, stderr, now)
 	case "summary":
 		return runSummary(rest, stdout, stderr, now)
 	case "unattended":
@@ -245,6 +247,7 @@ Usage:
   memorai edge list
   memorai edge retract <row> --reason <text>
   memorai edge suggest
+  memorai impact <path[#SETTING]|repo:path[:line][#SETTING]|repo>
   memorai summary [--days N] [--all]
   memorai unattended [until <HH:MM> | off]
   memorai session-start
@@ -1540,6 +1543,58 @@ func runEdgeSuggest(rest []string, stdout, stderr io.Writer, now time.Time) int 
 	}
 	fmt.Fprintf(stdout, "proposed %d, already open %d, previously rejected %d, already verified %d\n",
 		rep.Proposed, rep.AlreadyOpen, rep.PreviouslyRejected, rep.AlreadyVerified)
+	return 0
+}
+
+// runImpact prints what a change to the target affects downstream and
+// inherits upstream, walking the verified edges with their evidence
+// states and the unknown boundaries (design §5, phase 5 task 4). The
+// target is a path, optionally with #SETTING, in the current
+// checkout, an end in the <repo>: form, or a tracked repo name. The
+// same render the MCP impact tool returns: repos by their logical
+// names, each end's state when it is not ok, and "no known edges"
+// when nothing is reachable — a missing edge is unknown, never "no
+// impact".
+func runImpact(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("impact", stderr)
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai impact <path[#SETTING]|repo:path[:line][#SETTING]|repo>")
+	}
+	d, err := openDB(store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rs, err := repos.Load(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	names, err := repoNames()
+	if err != nil {
+		return fail(err, stderr)
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return fail(err, stderr)
+	}
+	target, err := edges.ParseImpactTarget(pos[0], dir, names, rs)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	res, err := resolve.NewResolver(d, store.Home())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	open, err := review.OpenEdges(d)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	im, err := edges.ImpactOf(d, rs, *res, target, open)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprint(stdout, im.Render(rs))
 	return 0
 }
 

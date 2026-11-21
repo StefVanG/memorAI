@@ -261,9 +261,10 @@ func callTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name str
 // the four record tools, the three scoped review tools (approve,
 // reject, show), the mined-queue tool (review_next), the two recall
 // tools (query, brief), the two picture tools (picture,
-// picture_update) and the edge tool (memorai_edge) — and no bare
-// approve, reject or edited tool: a decision tool must carry the
-// "memorai_review_" prefix that scopes it (design §6).
+// picture_update), the edge tool (memorai_edge) and the impact tool
+// (memorai_impact) — and no bare approve, reject or edited tool: a
+// decision tool must carry the "memorai_review_" prefix that scopes
+// it (design §6).
 func TestListsEveryTool(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connect(t, home, d)
@@ -301,6 +302,7 @@ func TestListsEveryTool(t *testing.T) {
 		"memorai_picture",
 		"memorai_picture_update",
 		"memorai_edge",
+		"memorai_impact",
 	}
 	if len(res.Tools) != len(want) {
 		t.Fatalf("ListTools returned %d tools, want %d: %v", len(res.Tools), len(want), names)
@@ -1332,7 +1334,7 @@ func TestQueryAndBriefTools(t *testing.T) {
 // section, and the read returns the map line for the section's file
 // plus the section as fresh, with the client's name as its writer.
 // Outside a repo both tools refuse with the per-repo error, and the
-// tool list holds nineteen tools including both picture names.
+// tool list holds twenty tools including both picture names.
 func TestPictureTools(t *testing.T) {
 	home, repoPath, d := newEnv(t)
 	cs, ctx := connectAs(t, home, repoPath, "test", d)
@@ -1391,13 +1393,13 @@ func TestPictureTools(t *testing.T) {
 		t.Fatalf("picture update outside a repo = %q, want the not-in-a-repo error", text)
 	}
 
-	// The tool list holds nineteen tools including both picture names.
+	// The tool list holds twenty tools including both picture names.
 	res, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(res.Tools) != 19 {
-		t.Fatalf("ListTools returned %d tools, want 19", len(res.Tools))
+	if len(res.Tools) != 20 {
+		t.Fatalf("ListTools returned %d tools, want 20", len(res.Tools))
 	}
 	seen := map[string]bool{}
 	for _, tool := range res.Tools {
@@ -1525,5 +1527,119 @@ func TestEdgeTool(t *testing.T) {
 	}
 	if len(es) != 1 {
 		t.Fatalf("edges.Current = %d edges, want still 1 (the agent's is queued, not stored)", len(es))
+	}
+}
+
+// TestImpactTool: the impact tool (the 20th) walks the verified
+// edges both ways from the target and returns the same text the CLI
+// prints: the hops with their files and lines, the inherited
+// settings, and the unknown line for a target nothing is connected
+// to. The repo is the server's checkout for the path form; the end
+// form needs no checkout.
+func TestImpactTool(t *testing.T) {
+	home, _, d := newEnv(t)
+	root := t.TempDir()
+	mk := func(dirName, name, role string, files map[string]string) string {
+		t.Helper()
+		dir := filepath.Join(root, dirName)
+		newRepo(t, dir, files)
+		id, err := repos.Identity(dir, nil)
+		if err != nil {
+			t.Fatalf("repos.Identity %s: %v", dirName, err)
+		}
+		if err := repos.Save(d, "test", []repos.Repo{{ID: id, Name: name, Path: dir, Role: role}}); err != nil {
+			t.Fatalf("repos.Save %s: %v", name, err)
+		}
+		return id
+	}
+	mk("host", "host", "host-config", map[string]string{"hosts/web.env": "BASE_TAG=2026.11\n"})
+	mk("img", "img", "image", map[string]string{
+		"Dockerfile":   "ARG BASE=1.2\nARG BASE_TAG=2026.11\nFROM ${BASE}:${BASE_TAG}\n",
+		"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+	})
+	mk("svca", "svc-a", "service", map[string]string{
+		"Dockerfile":   "FROM reg.example/base:1.2\n",
+		"compose.yaml": "services:\n  svca:\n    build: .\n    image: reg.example/svc-a\n",
+	})
+	mk("svcb", "svc-b", "service", map[string]string{
+		"Dockerfile": "FROM reg.example/base:1.2\n",
+	})
+	mk("site2", "site2", "site", map[string]string{
+		"compose.yaml": "services:\n  site:\n    image: reg.example/svc-a:latest\n",
+	})
+	now := time.Now()
+	rs, err := repos.Load(d)
+	if err != nil {
+		t.Fatalf("repos.Load: %v", err)
+	}
+	// The user's stated setting edge, then the parser's image edges:
+	// proposed, approved by a second party.
+	up, err := edges.ParseEnd("host:hosts/web.env#BASE_TAG", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up: %v", err)
+	}
+	down, err := edges.ParseEnd("img:Dockerfile#BASE_TAG", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down: %v", err)
+	}
+	if _, err := edges.Add(d, rs, "user", edges.Edge{
+		Up: up, Down: down,
+		Relation: "setting", Note: "the image's tag comes from the host config", SourceClass: "S1",
+	}, now); err != nil {
+		t.Fatalf("edges.Add (setting): %v", err)
+	}
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 3 {
+		t.Fatalf("candidates = %d, want 3 (image->svc-a, image->svc-b, svc-a->site2)", len(cands))
+	}
+	rep, err := review.ProposeEdges(d, rs, review.ParserProposer, cands, now)
+	if err != nil {
+		t.Fatalf("ProposeEdges: %v", err)
+	}
+	if rep.Proposed != 3 {
+		t.Fatalf("ProposeEdges = %+v, want 3 proposed", rep)
+	}
+	open, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(open) != 3 {
+		t.Fatalf("open = %d, want the 3 parser items", len(open))
+	}
+	for _, it := range open {
+		if err := review.Approve(d, "cli", "the quoted lines hold", it.ID, now); err != nil {
+			t.Fatalf("Approve %d: %v", it.ID, err)
+		}
+	}
+	es, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 4 {
+		t.Fatalf("edges.Current = %d, want 4 (the setting edge + the 3 image edges)", len(es))
+	}
+
+	cs, ctx := connect(t, home, d)
+	text, isErr := callTool(t, ctx, cs, "memorai_impact", map[string]any{
+		"target": "host:hosts/web.env#BASE_TAG",
+	})
+	if isErr {
+		t.Fatalf("memorai_impact failed: %s", text)
+	}
+	if !strings.Contains(text, "svc-a:Dockerfile:1") {
+		t.Fatalf("impact output lacks the svc-a hop with its file and line:\n%s", text)
+	}
+
+	// The same target through the CLI: byte-identical render.
+	t.Setenv("MEMORAI_HOME", home)
+	var cliOut strings.Builder
+	if code := cli.Run([]string{"impact", "host:hosts/web.env#BASE_TAG"}, &cliOut, io.Discard, now); code != 0 {
+		t.Fatalf("CLI impact exited %d", code)
+	}
+	if text != cliOut.String() {
+		t.Fatalf("MCP and CLI impact differ:\n--- MCP ---\n%s\n--- CLI ---\n%s", text, cliOut.String())
 	}
 }

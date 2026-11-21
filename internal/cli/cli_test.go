@@ -2662,3 +2662,115 @@ func TestEdgeSuggestCLI(t *testing.T) {
 		t.Fatalf("second edge suggest printed %q, want no new proposals", so)
 	}
 }
+
+// TestImpactCLI: memorai impact resolves its target in the three
+// forms — an end in the <repo>: form, a path with a setting in the
+// current checkout, a repo name — and prints the rendered impact:
+// the hops with their files and lines, the inherited settings
+// upstream, and the unknown line for a target nothing is connected
+// to. The path form renders the same text as the end form (the
+// same walk, the same render).
+func TestImpactCLI(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	hostDir := filepath.Join(root, "host")
+	newRepo(t, hostDir, map[string]string{"hosts/web.env": "BASE_TAG=2026.11\n"})
+	newRepo(t, filepath.Join(root, "img"), map[string]string{
+		"Dockerfile":   "ARG BASE=1.2\nARG BASE_TAG=2026.11\nFROM ${BASE}:${BASE_TAG}\n",
+		"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+	})
+	newRepo(t, filepath.Join(root, "svc"), map[string]string{
+		"Dockerfile":   "FROM reg.example/base:1.2\n",
+		"compose.yaml": "services:\n  svc:\n    build: .\n    image: reg.example/svc\n",
+	})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+	run := func(args ...string) (string, string, int) {
+		out.Reset()
+		errOut.Reset()
+		rc := cli.Run(args, &out, &errOut, now)
+		return out.String(), errOut.String(), rc
+	}
+	// The user's stated setting edge, then the parser's image edge
+	// (proposed, approved — the CLI's decider is the user, the
+	// proposer the parser).
+	if so, eo, rc := run("edge", "add", "host:hosts/web.env#BASE_TAG", "img:Dockerfile#BASE_TAG",
+		"--relation", "setting", "--note", "the image's tag comes from the host config"); rc != 0 {
+		t.Fatalf("edge add exited %d: %s%s", rc, so, eo)
+	}
+	soSug, eoSug, rcSug := run("edge", "suggest")
+	if rcSug != 0 {
+		t.Fatalf("edge suggest exited %d: %s%s", rcSug, soSug, eoSug)
+	}
+	if !strings.Contains(soSug, "proposed 1") {
+		t.Fatalf("edge suggest printed %q, want one candidate", soSug)
+	}
+	if so, eo, rc := run("approve", "edge-1"); rc != 0 {
+		t.Fatalf("approve exited %d: %s%s", rc, so, eo)
+	}
+
+	so, eo, rc := run("impact", "host:hosts/web.env#BASE_TAG")
+	if rc != 0 {
+		t.Fatalf("impact (end form) exited %d: %s%s", rc, so, eo)
+	}
+	for _, want := range []string{
+		"impact of host:hosts/web.env#BASE_TAG:",
+		"img:Dockerfile:2#BASE_TAG", // the setting hop, with its line
+		"svc:Dockerfile:1",          // the image hop, with its line
+		"inherits: Dockerfile:1: ARG BASE=1.2",
+	} {
+		if !strings.Contains(so, want) {
+			t.Errorf("impact output lacks %q:\n%s", want, so)
+		}
+	}
+
+	// The plain path form, from inside the host checkout: the same
+	// target, the same render.
+	t.Chdir(hostDir)
+	so2, eo2, rc := run("impact", "hosts/web.env#BASE_TAG")
+	if rc != 0 {
+		t.Fatalf("impact (path form) exited %d: %s%s", rc, so2, eo2)
+	}
+	if so2 != so {
+		t.Fatalf("the path form rendered differently:\n--- end form ---\n%s\n--- path form ---\n%s", so, so2)
+	}
+	// A target nothing is connected to: the unknown line.
+	so3, eo3, rc := run("impact", "hosts/other.txt")
+	if rc != 0 {
+		t.Fatalf("impact (unlisted file) exited %d: %s%s", rc, so3, eo3)
+	}
+	if !strings.Contains(so3, "no known edges: unknown, not 'no impact'") {
+		t.Fatalf("impact of the unlisted file lacks the unknown line:\n%s", so3)
+	}
+	// The repo-name form: the whole repo (the name is resolved
+	// before the path, so it works from inside a checkout too).
+	so4, eo4, rc := run("impact", "host")
+	if rc != 0 {
+		t.Fatalf("impact (repo form) exited %d: %s%s", rc, so4, eo4)
+	}
+	for _, want := range []string{"img:Dockerfile:2#BASE_TAG", "svc:Dockerfile:1"} {
+		if !strings.Contains(so4, want) {
+			t.Errorf("impact of the repo lacks %q:\n%s", want, so4)
+		}
+	}
+	// A target that is neither a tracked repo nor a path: an error
+	// naming it.
+	so5, eo5, rc := run("impact", "nowhere:nothing.txt:1")
+	if rc != 1 || !strings.Contains(eo5, "nowhere") {
+		t.Fatalf("impact of an unknown repo = %d, stderr %q%s, want an error naming it", rc, eo5, so5)
+	}
+}
