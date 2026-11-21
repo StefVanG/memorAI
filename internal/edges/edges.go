@@ -114,6 +114,11 @@ var relations = map[string]bool{"image": true, "template": true, "setting": true
 // long enough ones are how a user names a repo from memory.
 var idPrefixRe = regexp.MustCompile(`^[0-9a-f]{8,}$`)
 
+// keyNameRe is the shape of a setting after #: a key name, never
+// free text — an end names where a setting is set, and a pasted
+// assignment ("#DB_PASSWORD=FIXTURE") is not a name.
+var keyNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+
 // ResolveRepo names a tracked repo from rs (keyed by full ID): the
 // exact full identity first, then the exact logical name, then a
 // unique id prefix of 8+ hex. Two repos that share the hex part and
@@ -197,6 +202,13 @@ func ParseEnd(s string, rs map[string]repos.Repo) (End, error) {
 	}
 	if line < 0 {
 		return End{}, fmt.Errorf("memorai: line %d in end %q is not 1-based", line, s)
+	}
+	if setting != "" && (!keyNameRe.MatchString(setting) || secrets.Contains(setting)) {
+		// A secret-bearing selector is refused before any file is
+		// read or stored, and the error does not echo the refused
+		// text: the refusal itself must not carry the secret to the
+		// terminal or the audit.
+		return End{}, fmt.Errorf("memorai: the setting after # is not a key name")
 	}
 	return End{Repo: r.ID, Path: cleaned, Setting: setting, Line: line}, nil
 }
@@ -379,14 +391,18 @@ func openInRepo(top, rel string) (*os.File, error) {
 }
 
 // tracked reports whether the repo-relative path is in the repo's
-// index — the same git ls-files the picture map uses — run with the
+// index — git ls-files with the literal pathspec, run with the
 // controlled environment (repos.GitEnv), never the inherited one.
+// The literal pathspec and the exact-line check keep the match
+// exact: a plain pathspec also matches a directory that holds
+// tracked files and glob characters in the name, and either would
+// stand in for the file the edge quotes.
 func tracked(top, rel string) bool {
-	out, err := gitOutput(top, "ls-files", "--", rel)
+	out, err := gitOutput(top, "ls-files", "--", ":(literal)"+rel)
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(out) != ""
+	return strings.TrimSpace(out) == rel
 }
 
 // gitOutput runs a read-only git command in dir and returns its

@@ -1351,7 +1351,7 @@ func Detail(d *db.DB, it Item, rs map[string]repos.Repo) (string, error) {
 		edgeDetailFields(&b, "  ", cur, rs)
 		return b.String(), nil
 	}
-	recordDetailFields(&b, "", it.Record)
+	recordDetailFields(&b, "", it.Record, rs)
 	cur, err := records.CurrentRow(d.SQL(), it.Record.Kind, it.Record.Key, it.Record.Scope)
 	if err != nil {
 		return "", err
@@ -1361,14 +1361,17 @@ func Detail(d *db.DB, it Item, rs map[string]repos.Repo) (string, error) {
 		return b.String(), nil
 	}
 	b.WriteString("replaces:\n")
-	recordDetailFields(&b, "  ", cur)
+	recordDetailFields(&b, "  ", cur, rs)
 	return b.String(), nil
 }
 
 // recordDetailFields appends the record's fields — every one of
 // them, in a fixed order — and its evidence entries, redacted, with
-// the given indent (the replaces: block is indented).
-func recordDetailFields(b *strings.Builder, indent string, r records.Record) {
+// the given indent (the replaces: block is indented). A lesson also
+// gets its subjects: where it applies, by the repos' logical names
+// when the registry has them (rs may be nil: then the subjects stay
+// verbatim — the names are unknown, not invented).
+func recordDetailFields(b *strings.Builder, indent string, r records.Record, rs map[string]repos.Repo) {
 	detailField(b, indent, "kind", r.Kind)
 	detailField(b, indent, "key", r.Key)
 	detailField(b, indent, "scope", r.Scope)
@@ -1378,9 +1381,35 @@ func recordDetailFields(b *strings.Builder, indent string, r records.Record) {
 	detailField(b, indent, "outcome", r.Outcome)
 	detailField(b, indent, "conditions", r.Conditions)
 	detailField(b, indent, "why_changed", r.WhyChanged)
+	if r.Kind == "lesson" {
+		detailField(b, indent, "subjects", lessonSubjects(r.Subjects, rs))
+	}
 	for i := range r.Evidence {
 		evidenceDetail(b, indent, i+1, r.Evidence[i])
 	}
+}
+
+// lessonSubjects renders a lesson's subjects (empty renders (none)
+// through detailField), with each subject's repo identity replaced
+// by the repo's logical name; a registry without the subject's repo
+// leaves it verbatim — the names are unknown, not invented.
+func lessonSubjects(subjects []string, rs map[string]repos.Repo) string {
+	if len(subjects) == 0 {
+		return ""
+	}
+	var ids []string
+	for id := range rs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]string, 0, len(subjects))
+	for _, s := range subjects {
+		for _, id := range ids {
+			s = strings.ReplaceAll(s, id, rs[id].Name)
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, ", ")
 }
 
 // edgeDetailFields appends the edge's fields — every one of them,

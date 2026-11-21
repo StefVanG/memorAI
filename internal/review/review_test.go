@@ -751,6 +751,69 @@ func TestDetailFactItem(t *testing.T) {
 	}
 }
 
+// TestDetailShowsLessonSubjects (phase 5, fix L): a lesson's detail
+// lists its subjects — where the lesson applies — by the repos'
+// logical names, never the 40-hex identity: a subject the reviewer
+// cannot map to a repo is a subject they cannot weigh. A record
+// without subjects (and every non-lesson record) shows (none).
+func TestDetailShowsLessonSubjects(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	id := fixtureRepo(t, d, root, "ls-a", "ls-a", map[string]string{
+		"Dockerfile": "ARG V=1\nFROM reg.example/base\n",
+	})
+	now := time.Now()
+	r := records.Record{
+		Kind: "lesson", Key: "base-bump", Scope: "global",
+		Text: "bumped the base tag", Outcome: "the build broke",
+		Subjects:    []string{id + ":Dockerfile#V", id + ":"},
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}},
+	}
+	it, err := ProposeRecord(d, "mcp", r, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	rs := loadRS(t, d)
+	text, err := Detail(d, it, rs)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	if !strings.Contains(text, "subjects: ls-a:Dockerfile#V, ls-a:") {
+		t.Errorf("Detail lacks the subjects line with the logical repo names:\n%s", text)
+	}
+	if strings.Contains(text, id) {
+		t.Errorf("Detail carries the repo identity %s:\n%s", id, text)
+	}
+	// The same detail, with no repo registry: the subjects stay
+	// verbatim (the names are unknown, not invented), the line is
+	// still there.
+	text2, err := Detail(d, it, nil)
+	if err != nil {
+		t.Fatalf("Detail(nil): %v", err)
+	}
+	if !strings.Contains(text2, "subjects: "+id+":Dockerfile#V, "+id+":") {
+		t.Errorf("Detail without repos lacks the verbatim subjects line:\n%s", text2)
+	}
+	// A lesson without subjects shows (none).
+	it2, err := ProposeRecord(d, "mcp", records.Record{
+		Kind: "lesson", Key: "base-bump2", Scope: "global",
+		Text: "bumped the tag again", Outcome: "fine this time",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (no subjects): %v", err)
+	}
+	text3, err := Detail(d, it2, rs)
+	if err != nil {
+		t.Fatalf("Detail (no subjects): %v", err)
+	}
+	if !strings.Contains(text3, "subjects: (none)") {
+		t.Errorf("Detail of a subjectless lesson lacks subjects: (none):\n%s", text3)
+	}
+}
+
 // --- edge items (phase 5, task 2) ---
 
 // git runs a git command in dir with a fixed test author and signing

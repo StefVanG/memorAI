@@ -380,7 +380,7 @@ func TestLessonBeforePlanning(t *testing.T) {
 		"lessons:",
 		"lesson " + minedKey + ": add the feature → reverted",
 		"why: the change was wrong",
-		"evidence: commit " + shaFeature + " was reverted (ok)",
+		"evidence: commit " + shaFeature + " was reverted",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("the impact lacks %q:\n%s", want, got)

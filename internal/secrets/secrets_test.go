@@ -25,6 +25,7 @@ func TestFindDetectsEachRule(t *testing.T) {
 		"slack_token":      "xoxb-" + "abcdefghij",
 		"url_credentials":  "https://user:" + "pass@example.invalid/path",
 		"assignment":       "secret = " + "\"sup3rsecretvalue\"",
+		"docker_env_value": "ENV DB_PASSWORD " + "hunter2" + "hunter2",
 	}
 	for rule, sample := range samples {
 		matches := Find(sample)
@@ -159,6 +160,48 @@ func TestCleanDropsEachClass(t *testing.T) {
 			t.Fatalf("Dropped = %+v, want Uncertain >= 1", d)
 		}
 	})
+}
+
+// TestCleanDockerEnvWhitespaceValue: a Dockerfile ENV/ARG line in
+// the whitespace form (no = or :) whose key names a credential
+// drops the value and keeps the instruction and the key; a key
+// without a credential word and a value under eight chars are
+// untouched.
+func TestCleanDockerEnvWhitespaceValue(t *testing.T) {
+	pass := "hunter2" + "hunter2"
+	for _, tc := range []struct {
+		name, in string
+		keep     []string
+	}{
+		{"env-password", "ENV DB_PASSWORD " + pass, []string{"ENV DB_PASSWORD"}},
+		{"arg-api-key", "ARG API_KEY " + pass, []string{"ARG API_KEY"}},
+		{"arg-secret-lower", "ARG my_secret " + pass, []string{"ARG my_secret"}},
+		{"env-password-short-value", "ENV DB_PASSWORD 1234", []string{"ENV DB_PASSWORD 1234"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, d := Clean(tc.in)
+			for _, k := range tc.keep {
+				if !strings.Contains(got, k) {
+					t.Fatalf("Clean(%q) lost %q: %q", tc.in, k, got)
+				}
+			}
+			if strings.Contains(got, pass) && tc.name != "env-password-short-value" {
+				t.Fatalf("Clean(%q) kept the value: %q", tc.in, got)
+			}
+			if tc.name == "env-password-short-value" {
+				if got != tc.in || d != (Dropped{}) {
+					t.Fatalf("Clean(short value) = %q dropped %+v, want unchanged", got, d)
+				}
+			} else if d.Certain != 1 {
+				t.Fatalf("Dropped = %+v, want one certain span (the value)", d)
+			}
+		})
+	}
+	// A key without a credential word is untouched.
+	got, d := Clean("ENV NGINX_VERSION 1.27-alpine")
+	if got != "ENV NGINX_VERSION 1.27-alpine" || d != (Dropped{}) {
+		t.Fatalf("Clean(NGINX_VERSION) = %q dropped %+v, want unchanged", got, d)
+	}
 }
 
 // TestCleanKeepsIdentifiersAndPaths: identifiers and paths are not

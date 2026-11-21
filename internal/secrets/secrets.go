@@ -22,17 +22,29 @@ type Match struct {
 type rule struct {
 	name string
 	re   *regexp.Regexp
+	// dropGroup selects the capture group whose span is the match
+	// (0 = the whole match): the docker ENV/ARG rule names the whole
+	// line but drops only its value — the instruction and the key
+	// stay, so the reader sees what the line was.
+	dropGroup int
 }
 
 // rules lists every pattern memorAI treats as a secret.
 var rules = []rule{
-	{"pem_private_key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)},
-	{"aws_access_key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
-	{"openai_style_key", regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`)},
-	{"github_token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{36,}`)},
-	{"slack_token", regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`)},
-	{"url_credentials", regexp.MustCompile(`[a-z]+://[^/\s:@]+:[^@\s]+@`)},
-	{"assignment", regexp.MustCompile(`(?i)(api[_-]?key|secret|token|passw(or)?d)\s*[:=]\s*["']?[^\s"']{8,}`)},
+	{"pem_private_key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`), 0},
+	{"aws_access_key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`), 0},
+	{"openai_style_key", regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`), 0},
+	{"github_token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{36,}`), 0},
+	{"slack_token", regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`), 0},
+	{"url_credentials", regexp.MustCompile(`[a-z]+://[^/\s:@]+:[^@\s]+@`), 0},
+	{"assignment", regexp.MustCompile(`(?i)(api[_-]?key|secret|token|passw(or)?d)\s*[:=]\s*["']?[^\s"']{8,}`), 0},
+	// A Dockerfile ENV/ARG line in the whitespace form —
+	// "ENV DB_PASSWORD hunter2hunter2", no = or :, which the
+	// assignment rule does not see — whose key contains a
+	// credential word (api_key, apikey, api-key, secret, token,
+	// password, passwd, case-insensitive): the value, eight or more
+	// non-space chars, is a secret; the key stays.
+	{"docker_env_value", regexp.MustCompile(`(?im)^[ \t]*(?:ENV|ARG)[ \t]+[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Za-z0-9_.-]*[ \t]+(\S{8,})`), 1},
 }
 
 // Find returns every pattern detected in text, sorted by Start and
@@ -40,8 +52,18 @@ var rules = []rule{
 func Find(text string) []Match {
 	var out []Match
 	for _, r := range rules {
-		for _, idx := range r.re.FindAllStringIndex(text, -1) {
-			out = append(out, Match{Rule: r.name, Start: idx[0], End: idx[1]})
+		if r.dropGroup == 0 {
+			for _, idx := range r.re.FindAllStringIndex(text, -1) {
+				out = append(out, Match{Rule: r.name, Start: idx[0], End: idx[1]})
+			}
+			continue
+		}
+		for _, idx := range r.re.FindAllStringSubmatchIndex(text, -1) {
+			lo, hi := idx[2*r.dropGroup], idx[2*r.dropGroup+1]
+			if lo < 0 {
+				continue
+			}
+			out = append(out, Match{Rule: r.name, Start: lo, End: hi})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

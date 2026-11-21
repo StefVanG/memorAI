@@ -580,6 +580,52 @@ func TestEdgeQuoteCleaned(t *testing.T) {
 	}
 }
 
+// TestParseEndRefusesSecretSetting: the setting after # is a key
+// name, not free text — a pasted assignment carrying a token is
+// refused before anything is read or stored, and the error names the
+// problem without echoing the refused text (it would carry the
+// secret to the terminal).
+func TestParseEndRefusesSecretSetting(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	addRepo(t, d, root, "a", "a", map[string]string{
+		"Dockerfile": "ARG BASE=1.2\nARG OTHER=2\nFROM $BASE\n",
+	})
+	rs := loadRS(t, d)
+
+	// Built at runtime by concatenation: the committed source must
+	// not carry a credential-shaped literal.
+	token := "ghp_" + "Zq5" + "Zq5" + "Zq5" + "Zq5" + "Zq5" + "Zq5" +
+		"Zq5" + "Zq5" + "Zq5" + "Zq5" + "Zq5" + "Zq5"
+
+	_, err := edges.ParseEnd("a:Dockerfile:3#"+token, rs)
+	if err == nil {
+		t.Fatal("ParseEnd accepted a setting that carries a secret, want an error")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("refusal error echoes the refused setting: %q", err)
+	}
+	if !strings.Contains(err.Error(), "not a key name") {
+		t.Fatalf("refusal error = %q, want it to say the setting is not a key name", err)
+	}
+
+	// The same refusal on the add path: nothing is stored — no
+	// edge, no evidence, no audit row for the attempt.
+	_, err = addEnds(t, d, rs, "a:Dockerfile:3#"+token, "a:Dockerfile:1", "setting", "")
+	if err == nil {
+		t.Fatal("Add with a secret setting succeeded, want an error")
+	}
+	if n := tableCount(t, d, "edges"); n != 0 {
+		t.Fatalf("%d edge rows stored, want 0", n)
+	}
+	if n := tableCount(t, d, "evidence"); n != 0 {
+		t.Fatalf("%d evidence rows stored, want 0", n)
+	}
+	if n := tableCount(t, d, "audit"); n != 1 {
+		t.Fatalf("audit rows = %d after the refusal, want 1 (the repo save only)", n)
+	}
+}
+
 // TestSettingIgnoresBareArgRedeclare: inside a stage, a global arg is
 // re-declared with a bare "ARG V" (no =) to bring the value in; that
 // line is not a set of V, so the end #V resolves to the ARG V=1

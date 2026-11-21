@@ -18,19 +18,20 @@
 // is not then walked downstream, so a change in a repo does not list
 // its siblings (the other copies of its template). Every verified
 // edge that leaves an expanded node in the walk's direction is
-// emitted as a hop — also when its destination was already reached at
-// the same or a greater depth, so parallel edges between the same
-// files (a template, a setting, an image) all show, the precise ones
-// not hidden behind the first-seen — and no edge is emitted twice in
-// one walk (an image edge leaves both its compose file and its
-// UpVia Dockerfile). A hop is not emitted when its destination is
-// the target, was reached at a smaller depth of the same walk (a
-// cycle's back-edge), or was reached by the other walk. The walks run
-// one after the other, downstream first, so the second suppresses its
-// hops into the first's nodes: a two-node cycle shows its forward
-// edge, not the back one. The target's setting narrows only the
-// first hop to edges whose leaving end carries that setting or none;
-// later hops go by file.
+// emitted as a hop, once per edge — also when its destination was
+// already reached at a smaller depth, so the other side of a diamond
+// (base -> site and base -> svc -> site) still shows: the edge is a
+// dependency the change carries, not a repeat of a reach — and
+// parallel edges between the same files (a template, a setting, an
+// image) all show, the precise ones not hidden behind the
+// first-seen. No edge is emitted twice in one walk (an image edge
+// leaves both its compose file and its UpVia Dockerfile). A hop is
+// not emitted when its destination is the target, or was reached by
+// the other walk. The walks run one after the other, downstream
+// first, so the second suppresses its hops into the first's nodes: a
+// two-node cycle shows its forward edge, not the back one. The
+// target's setting narrows only the first hop to edges whose leaving
+// end carries that setting or none; later hops go by file.
 //
 // Every hop carries the resolved state of both ends — a followed edge
 // is never silently trusted: stale (re-check) and unresolved (repo
@@ -145,44 +146,85 @@ func ImpactOf(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, target E
 }
 
 // impactNode is one node the impact's walks can be about, for the
-// lesson matching: the target and every destination of a hop of
-// either walk, keyed by (repo, path). setting is the setting the
-// target was named with (empty for hop destinations); arriving holds
-// the settings of the arriving ends of the hops that reached the
-// node — a subject with a setting matches the node when a hop that
-// reached it carried that setting on its arriving end, even when the
-// target names no setting (the addendum's setting rule).
+// lesson matching: the target and every node of either walk, keyed
+// by (repo, path), with its setting context — the settings a lesson
+// subject may match on this node. The target's context is its own
+// setting, or the whole file when it names none; a node reached by a
+// hop gets, per arriving hop, the setting on its arriving end (a
+// setting hop), the context of the node the hop left (a template
+// hop — the copy follows its template's settings), or nothing (an
+// image hop — the inherited values are shown as Inherited lines, not
+// named settings).
 type impactNode struct {
 	repo     string
 	path     string
-	setting  string
-	arriving map[string]bool
+	whole    bool // the context is the whole file
+	settings map[string]bool
 }
 
 // nodesOf collects the nodes a lesson can match for im: the target
-// first (with its setting), then every hop destination of both
-// walks, merged by (repo, path) with the arriving settings unioned.
+// first (with its context), then every node of both walks, merged by
+// (repo, path), with the contexts grown per arriving hop. A
+// template hop's carry can itself grow from a deeper hop, so the
+// propagation runs to a fixed point — contexts only ever grow, so it
+// terminates.
 func nodesOf(im Impact) []impactNode {
-	byKey := map[string]int{}
 	var nodes []impactNode
-	add := func(repo, path, setting string, arriving ...string) {
+	byKey := map[string]int{}
+	get := func(repo, path string) int {
 		k := nodeKey(repo, path)
-		i, ok := byKey[k]
-		if !ok {
-			nodes = append(nodes, impactNode{repo: repo, path: path, setting: setting, arriving: map[string]bool{}})
-			i = len(nodes) - 1
-			byKey[k] = i
+		if i, ok := byKey[k]; ok {
+			return i
 		}
-		for _, a := range arriving {
-			nodes[i].arriving[a] = true
+		byKey[k] = len(nodes)
+		nodes = append(nodes, impactNode{repo: repo, path: path, settings: map[string]bool{}})
+		return len(nodes) - 1
+	}
+	t := get(im.Target.Repo, im.Target.Path)
+	if im.Target.Setting != "" {
+		nodes[t].settings[im.Target.Setting] = true
+	} else {
+		nodes[t].whole = true
+	}
+	type hopCtx struct {
+		from, to          int
+		relation, setting string
+	}
+	var hops []hopCtx
+	for _, list := range [][]Hop{im.Downstream, im.Upstream} {
+		for _, h := range list {
+			hops = append(hops, hopCtx{
+				from:     get(h.From.Repo, h.From.Path),
+				to:       get(h.To.Repo, h.To.Path),
+				relation: h.Edge.Relation,
+				setting:  h.To.Setting,
+			})
 		}
 	}
-	add(im.Target.Repo, im.Target.Path, im.Target.Setting)
-	for _, h := range im.Downstream {
-		add(h.To.Repo, h.To.Path, "", h.To.Setting)
-	}
-	for _, h := range im.Upstream {
-		add(h.To.Repo, h.To.Path, "", h.To.Setting)
+	for changed := true; changed; {
+		changed = false
+		for _, hp := range hops {
+			to := &nodes[hp.to]
+			switch hp.relation {
+			case "setting":
+				if hp.setting != "" && !to.settings[hp.setting] {
+					to.settings[hp.setting] = true
+					changed = true
+				}
+			case "template":
+				from := nodes[hp.from]
+				if from.whole && !to.whole {
+					to.whole = true
+					changed = true
+				}
+				for s := range from.settings {
+					if !to.settings[s] {
+						to.settings[s] = true
+						changed = true
+					}
+				}
+			}
+		}
 	}
 	return nodes
 }
@@ -213,7 +255,7 @@ func lessonsFor(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, im Imp
 	}
 	var out []string
 	for _, r := range recs {
-		if lessonMatches(r, nodes, im.Target.Setting) {
+		if lessonMatches(r, nodes) {
 			out = append(out, lessonLine(r, rs, res))
 		}
 	}
@@ -222,14 +264,16 @@ func lessonsFor(d *db.DB, rs map[string]repos.Repo, res resolve.Resolver, im Imp
 
 // lessonMatches reports whether the stored lesson r is about any of
 // the impact's nodes. A subject matches the node with its repo and
-// path: a subject without a setting matches unconditionally, a
-// subject with a setting S matches when the target named no setting,
-// named S, or a hop that reached the node carried S on its arriving
-// end. A whole-repo subject (<repo-id>:) matches every node of its
-// repo. A repo_file evidence row matches a node of its repo and
-// path; a repo_commit one matches every node of its repo (a lesson
-// mined from a revert carries only those).
-func lessonMatches(r records.Record, nodes []impactNode, targetSetting string) bool {
+// path: a subject without a setting matches the node, a subject with
+// a setting S matches when the node's context is the whole file or
+// contains S (the node's context: the target's own setting or the
+// whole file; a hop's arriving setting, or the context of the node a
+// template hop left, on a reached node). A whole-repo subject
+// (<repo-id>:) matches every node of its repo. A repo_file evidence
+// row matches a node of its repo and path; a repo_commit one matches
+// every node of its repo (a lesson mined from a revert carries only
+// those).
+func lessonMatches(r records.Record, nodes []impactNode) bool {
 	for _, s := range r.Subjects {
 		repoPart, rest, ok := strings.Cut(s, ":")
 		if !ok {
@@ -245,7 +289,7 @@ func lessonMatches(r records.Record, nodes []impactNode, targetSetting string) b
 		}
 		pathPart, setting, _ := strings.Cut(rest, "#")
 		for _, n := range nodes {
-			if n.repo == repoPart && n.path == pathPart && subjectHits(setting, n, targetSetting) {
+			if n.repo == repoPart && n.path == pathPart && subjectHits(setting, n) {
 				return true
 			}
 		}
@@ -272,26 +316,27 @@ func lessonMatches(r records.Record, nodes []impactNode, targetSetting string) b
 	return false
 }
 
-// subjectHits applies the addendum's setting rule to one subject of
-// a node: a subject without a setting matches the node; one with a
-// setting S matches when the target named no setting or named S, or
-// a hop that reached the node carried S on its arriving end.
-func subjectHits(setting string, n impactNode, targetSetting string) bool {
+// subjectHits applies the per-node setting context to one subject
+// of a node: a subject without a setting matches the node; one with
+// a setting S matches when the node's context is the whole file or
+// contains S.
+func subjectHits(setting string, n impactNode) bool {
 	if setting == "" {
 		return true
 	}
-	return targetSetting == "" || targetSetting == setting || n.arriving[setting]
+	return n.whole || n.settings[setting]
 }
 
 // lessonLine renders one matched lesson the way the brief's template
 // reads: "lesson <key>: <tried> → <outcome>; why: <reason>;
-// conditions: <conditions>; evidence: <summary> (<state>)". The
+// conditions: <conditions>; evidence: <summary>[ (<state>)]". The
 // reason falls back to "not recorded" (never invented, design §4);
 // the conditions part appears only when the lesson has any. The
 // evidence is the first repo-bound row (repo_file or repo_commit —
 // what the match was about), else the first row; its summary is
 // rendered with the repos' logical names, never the 40-hex identity,
-// and its resolved state is always shown.
+// and its resolved state is printed only when it is not ok — the
+// default, the way recall prints evidence states.
 func lessonLine(r records.Record, rs map[string]repos.Repo, res resolve.Resolver) string {
 	evIdx := 0
 	for i, e := range r.Evidence {
@@ -309,7 +354,10 @@ func lessonLine(r records.Record, rs map[string]repos.Repo, res resolve.Resolver
 	if r.Conditions != "" {
 		line += "; conditions: " + oneLine(r.Conditions)
 	}
-	line += "; evidence: " + oneLine(namedSummary(ev.Summary, rs)) + " (" + string(res.Resolve(ev)) + ")"
+	line += "; evidence: " + oneLine(namedSummary(ev.Summary, rs))
+	if st := res.Resolve(ev); st != resolve.OK {
+		line += " (" + string(st) + ")"
+	}
 	return line
 }
 
@@ -345,11 +393,11 @@ func namedSummary(text string, rs map[string]repos.Repo) string {
 // hop into one is not emitted, and the node is never expanded here
 // (a node reached by one walk is never expanded by the other). Every
 // edge that leaves an expanded node in this direction is emitted as a
-// hop, once per edge, also when its destination was already reached
-// at the same or a greater depth; a hop is not emitted when its
-// destination is the target or was reached at a smaller depth (a
-// cycle's back-edge). It returns the hops and the walk's reached
-// nodes (the target among them).
+// hop, once per edge — also when its destination was already reached
+// at a smaller depth, the other side of a diamond; a hop is not
+// emitted when its destination is the target, or was reached by the
+// other walk. It returns the hops and the walk's reached nodes (the
+// target among them).
 func walkDirection(es []Edge, rs map[string]repos.Repo, res resolve.Resolver, target End, downstream bool, other map[string]bool) ([]Hop, map[string]bool) {
 	targetKey := nodeKey(target.Repo, target.Path)
 	depth := map[string]int{targetKey: 0}
@@ -375,10 +423,11 @@ func walkDirection(es []Edge, rs map[string]repos.Repo, res resolve.Resolver, ta
 			if k == targetKey {
 				continue // the destination is the target: a cycle closing
 			}
-			seenDepth, seen := depth[k]
-			if seen && seenDepth < s.depth+1 {
-				continue // a back-edge to a shallower node of this walk
-			}
+			// The destination may already be reached at a smaller
+			// depth (the other side of a diamond): the edge is
+			// emitted anyway — every verified edge the walk's nodes
+			// carry is in the answer.
+			_, seen := depth[k]
 			if other[k] {
 				continue // reached by the other walk: claimed once
 			}

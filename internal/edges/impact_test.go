@@ -445,6 +445,74 @@ func TestImpactCycle(t *testing.T) {
 	}
 }
 
+// TestImpactDiamond: base feeds svc and site directly, and svc feeds
+// site — the walk of base reaches site at depth 1 and svc at depth
+// 1, and the verified hop svc -> site still shows, at depth 2: every
+// verified edge leaving an expanded node is in the answer, not only
+// the edges that first reach a node (the other side of a diamond is
+// a dependency the change carries, not a repeat of it).
+func TestImpactDiamond(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	addRepo(t, d, root, "dm-base", "dm-base", map[string]string{
+		"compose.yaml": "services:\n  base:\n    build: .\n    image: reg.example/base\n",
+		"Dockerfile":   "FROM scratch\n",
+	})
+	idSvc := addRepo(t, d, root, "dm-svc", "dm-svc", map[string]string{
+		"Dockerfile":   "FROM reg.example/base:1.2\n",
+		"compose.yaml": "services:\n  svc:\n    build: .\n    image: reg.example/svc\n",
+	})
+	idSite := addRepo(t, d, root, "dm-site", "dm-site", map[string]string{
+		"Dockerfile": "FROM reg.example/base:1.2\nFROM reg.example/svc:1.2\n",
+	})
+	rs := loadRS(t, d)
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 3 {
+		t.Fatalf("candidates = %d (%+v), want 3 (base->svc, base->site, svc->site)", len(cands), cands)
+	}
+	for i := range cands {
+		cands[i].SourceClass = "S2"
+		if _, err := edges.Add(d, rs, "user", cands[i], now); err != nil {
+			t.Fatalf("Add candidate %d: %v", i, err)
+		}
+	}
+	res := freshResolver(t, d)
+
+	target, err := edges.ParseEnd("dm-base:compose.yaml", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd: %v", err)
+	}
+	im, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Downstream) != 3 {
+		t.Fatalf("downstream = %d hops, want 3 (every edge the walk's nodes carry):\n%+v", len(im.Downstream), im.Downstream)
+	}
+	var diamond *edges.Hop
+	for i := range im.Downstream {
+		h := &im.Downstream[i]
+		if h.From.Repo == idSvc && h.To.Repo == idSite {
+			diamond = h
+		}
+	}
+	if diamond == nil {
+		t.Fatalf("the svc->site hop is missing (site was reached at a smaller depth, and the edge was dropped):\n%+v", im.Downstream)
+	}
+	if diamond.Depth != 2 {
+		t.Fatalf("svc->site hop depth = %d, want 2", diamond.Depth)
+	}
+	if diamond.To.Line != 2 {
+		t.Fatalf("svc->site hop to = %+v, want site's FROM reg.example/svc line (line 2)", diamond.To)
+	}
+	if len(im.Upstream) != 0 {
+		t.Fatalf("upstream = %+v, want none (base is a source)", im.Upstream)
+	}
+}
+
 // TestImpactFlagsEvidenceState: every hop carries the resolved state
 // of both ends, and Render flags them. A fresh edge follows with ok
 // states; the edge is still followed once its up file has changed
@@ -898,14 +966,18 @@ func TestImpactShowsLessons(t *testing.T) {
 	}
 }
 
-// TestImpactLessonSettingAware (phase 5, task 5): a lesson subject's
-// setting narrows the match: for a target with a setting, a subject
-// on the same file with another setting is left out (a change to A
-// does not touch B), a subject without a setting is shown (a
-// whole-file change touches every setting in it); for a target
-// without a setting both are shown. A subject's setting also
-// matches a node a hop reached carrying that setting on its
-// arriving end.
+// TestImpactLessonSettingAware (phase 5, task 5, re-ruled by fix L):
+// each node carries its own setting context, and a subject with a
+// setting matches a node only when that node's context is the whole
+// file or contains the setting. For a target with a setting, the
+// target's own node holds only that setting: a subject on the same
+// file with another setting is left out (a change to A does not
+// touch B), a subject without a setting is shown (a whole-file
+// change touches every setting in it); for a target without a
+// setting its own node is the whole file, so both are shown there.
+// A node a setting hop reached carries the setting on the hop's
+// arriving end — a subject's setting matches such a node when the
+// arriving end carried it, even when the target names no setting.
 func TestImpactLessonSettingAware(t *testing.T) {
 	d := newDB(t)
 	root := t.TempDir()
@@ -963,10 +1035,101 @@ func TestImpactLessonSettingAware(t *testing.T) {
 	check("la-a:f.txt#A",
 		[]string{"on-a", "bare", "b-on-b"},
 		[]string{"on-b", "b-on-c"})
-	// Target without a setting: a whole-file change touches every
-	// setting in it: all three lessons on a's file are shown.
+	// Target without a setting: its own node is the whole file, so
+	// every lesson on a's file is shown; the node the hops reached
+	// carries only the settings the hops arrived with (A and B),
+	// not the whole file — b's lesson on a setting the hops never
+	// carried (C) stays out.
 	check("la-a:f.txt",
-		[]string{"on-a", "on-b", "bare", "b-on-b", "b-on-c"}, nil)
+		[]string{"on-a", "on-b", "bare", "b-on-b"},
+		[]string{"b-on-c"})
+}
+
+// TestImpactLessonSettingPerNode (phase 5, fix L): every node the
+// walks reach gets its own setting context, and a subject with a
+// setting matches a node only when that node's context is the whole
+// file or contains the setting — the target's setting narrows only
+// the target's own node, never the hops' destinations. The target's
+// context is its own setting (or the whole file when it has none);
+// a node reached by a hop gets, per arriving hop, the setting on its
+// arriving end (a setting hop), the context of the node the hop left
+// (a template hop), or nothing (an image hop).
+func TestImpactLessonSettingPerNode(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// Scenario A: a setting hop carries RUNTIME_BASE onto the
+	// image's Dockerfile — GO_VERSION is the target's setting, not
+	// the Dockerfile's.
+	addRepo(t, d, root, "sp-host", "sp-host", map[string]string{
+		"hosts/host.env": "GO_VERSION=1.23\n",
+	})
+	idImg := addRepo(t, d, root, "sp-img", "sp-img", map[string]string{
+		"Dockerfile": "ARG RUNTIME_BASE=reg.example/rb\nFROM $RUNTIME_BASE\n",
+	})
+	// Scenarios B and C: a whole-repo template edge — the site's
+	// Dockerfile gets whatever context the template node left.
+	addRepo(t, d, root, "sp-tmpl", "sp-tmpl", map[string]string{
+		"Dockerfile": "COPY tmpl /app\n",
+	})
+	idSite := addRepo(t, d, root, "sp-site", "sp-site", map[string]string{
+		"Dockerfile": "COPY site /app\n",
+	})
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "sp-host:hosts/host.env#GO_VERSION", "sp-img:Dockerfile#RUNTIME_BASE", "setting", "the image's base comes from host's env"); err != nil {
+		t.Fatalf("setting edge: %v", err)
+	}
+	if _, err := addEnds(t, d, rs, "sp-tmpl:", "sp-site:", "template", "the site copies the template"); err != nil {
+		t.Fatalf("template edge: %v", err)
+	}
+	res := freshResolver(t, d)
+	addLesson(t, d, "on-go", "global", []string{idImg + ":Dockerfile#GO_VERSION"},
+		records.Record{Text: "change GO_VERSION in the image", Outcome: "mismatch"})
+	addLesson(t, d, "on-runtime", "global", []string{idImg + ":Dockerfile#RUNTIME_BASE"},
+		records.Record{Text: "change RUNTIME_BASE in the image", Outcome: "the base moved"})
+	addLesson(t, d, "site-v", "global", []string{idSite + ":Dockerfile#V"},
+		records.Record{Text: "change V in the site", Outcome: "fine"})
+	addLesson(t, d, "site-w", "global", []string{idSite + ":Dockerfile#W"},
+		records.Record{Text: "change W in the site", Outcome: "broke"})
+
+	check := func(targetStr string, want, absent []string) {
+		target, err := edges.ParseEnd(targetStr, rs)
+		if err != nil {
+			t.Fatalf("ParseEnd(%s): %v", targetStr, err)
+		}
+		im, err := edges.ImpactOf(d, rs, res, target, nil)
+		if err != nil {
+			t.Fatalf("ImpactOf(%s): %v", targetStr, err)
+		}
+		for _, k := range want {
+			if !hasLesson(im, k) {
+				t.Fatalf("impact of %s: lessons = %v, want %s among them", targetStr, im.Lessons, k)
+			}
+		}
+		for _, k := range absent {
+			if hasLesson(im, k) {
+				t.Fatalf("impact of %s: lessons = %v, want %s left out", targetStr, im.Lessons, k)
+			}
+		}
+	}
+	// Scenario A: the Dockerfile's context is the setting its hop
+	// arrived with (RUNTIME_BASE) — the target's own setting
+	// (GO_VERSION) does not reach it: the lesson on #GO_VERSION of
+	// the Dockerfile is left out, the one on #RUNTIME_BASE shows.
+	// The template's files are not reached from this target.
+	check("sp-host:hosts/host.env#GO_VERSION",
+		[]string{"on-runtime"},
+		[]string{"on-go", "site-v", "site-w"})
+	// Scenario B: the target names a setting, the template hop
+	// carries exactly that context over: #V shows, #W does not.
+	check("sp-tmpl:Dockerfile#V",
+		[]string{"site-v"},
+		[]string{"site-w", "on-go", "on-runtime"})
+	// Scenario C: the target names no setting — its node is the
+	// whole file, the template hop carries the whole over: both
+	// settings' lessons show.
+	check("sp-tmpl:Dockerfile",
+		[]string{"site-v", "site-w"},
+		[]string{"on-go", "on-runtime"})
 }
 
 // TestImpactLessonFromEvidence (phase 5, task 5): a lesson with no
@@ -1037,10 +1200,87 @@ func TestImpactLessonFromEvidence(t *testing.T) {
 	if strings.Contains(out, idA) {
 		t.Fatalf("the lesson render carries the repo identity %s, want the logical name:\n%s", idA, out)
 	}
-	if !strings.Contains(out, "evidence: line 1 of Dockerfile (repo le-a) (ok)") {
-		t.Fatalf("render lacks the repo_file evidence line with the repo name and its state:\n%s", out)
+	// The evidence state is printed only when it is not ok — the
+	// default, like recall: ok lines read without the noise.
+	if !strings.Contains(out, "evidence: line 1 of Dockerfile (repo le-a)\n") {
+		t.Fatalf("render lacks the repo_file evidence line with the repo name:\n%s", out)
 	}
-	if !strings.Contains(out, "evidence: commit "+sha+" was reverted (ok)") {
-		t.Fatalf("render lacks the repo_commit evidence line with its state:\n%s", out)
+	if !strings.Contains(out, "evidence: commit "+sha+" was reverted\n") {
+		t.Fatalf("render lacks the repo_commit evidence line:\n%s", out)
+	}
+	if strings.Contains(out, "(ok)") {
+		t.Fatalf("render prints an ok evidence state, want the state only when it is not:\n%s", out)
+	}
+	// The same answer after a file change: the repo_file evidence
+	// goes stale and its state is printed, the commit evidence
+	// stays clean (no state).
+	if err := os.WriteFile(filepath.Join(root, "le-a", "Dockerfile"),
+		[]byte("ARG V=9\nFROM reg.example/base\n"), 0o644); err != nil {
+		t.Fatalf("rewrite Dockerfile: %v", err)
+	}
+	im2, err := edges.ImpactOf(d, rs, res, target, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf (stale file): %v", err)
+	}
+	out2 := im2.Render(rs)
+	if !strings.Contains(out2, "evidence: line 1 of Dockerfile (repo le-a) (stale)") {
+		t.Fatalf("stale render lacks the repo_file evidence line with its state:\n%s", out2)
+	}
+	if !strings.Contains(out2, "evidence: commit "+sha+" was reverted\n") {
+		t.Fatalf("stale render lost the commit evidence line without a state:\n%s", out2)
+	}
+}
+
+// TestImpactInheritedEnvValueCleaned: a credential under eight-char
+// noise in the whitespace form (ENV DB_PASSWORD <value>) survives
+// neither the stored evidence quote nor the impact's inherited
+// lines: the value is dropped, the key stays, and the hop is still
+// followed with its inherited settings.
+func TestImpactInheritedEnvValueCleaned(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// Built at runtime by concatenation: the committed source must
+	// not carry a credential-shaped literal.
+	canary := "hunter2" + "hunter2"
+	addRepo(t, d, root, "ie-a", "ie-a", map[string]string{
+		"Dockerfile": "ARG BASE=1.2\nENV DB_PASSWORD " + canary + "\nFROM $BASE\n",
+	})
+	idB := addRepo(t, d, root, "ie-b", "ie-b", map[string]string{
+		"Dockerfile": "FROM reg.example/ie-a\n",
+	})
+	rs := loadRS(t, d)
+	if _, err := addEnds(t, d, rs, "ie-a:Dockerfile:2", "ie-b:Dockerfile:1", "image", "b builds from a"); err != nil {
+		t.Fatalf("image edge: %v", err)
+	}
+	res := freshResolver(t, d)
+
+	// The stored evidence quote of the ENV line is cleaned at
+	// capture time.
+	cur, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("Current: %v", err)
+	}
+	if len(cur) != 1 || strings.Contains(cur[0].Evidence[0].Quote, canary) {
+		t.Fatalf("stored quote = %v, want the cleaned ENV line without the canary", cur[0].Evidence)
+	}
+
+	im, err := edges.ImpactOf(d, rs, res, edges.End{Repo: idB, Path: "Dockerfile"}, nil)
+	if err != nil {
+		t.Fatalf("ImpactOf: %v", err)
+	}
+	if len(im.Upstream) != 1 {
+		t.Fatalf("upstream = %d hops, want 1:\n%+v", len(im.Upstream), im.Upstream)
+	}
+	var envLine string
+	for _, l := range im.Upstream[0].Inherited {
+		if strings.Contains(l, "ENV DB_PASSWORD") {
+			envLine = l
+		}
+		if strings.Contains(l, canary) {
+			t.Fatalf("inherited line carries the canary: %q", l)
+		}
+	}
+	if envLine == "" {
+		t.Fatalf("inherited = %v, want the ENV line (the key stays, the value goes)", im.Upstream[0].Inherited)
 	}
 }

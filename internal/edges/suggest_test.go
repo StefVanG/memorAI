@@ -10,6 +10,7 @@
 package edges_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/StefVanG/memorai/internal/db"
@@ -123,11 +124,17 @@ func TestSuggestFindsImageChain(t *testing.T) {
 // unresolvable references — ${UNSET} with no ARG default, an earlier
 // stage (FROM build AS x, then FROM x), scratch — and the
 // same-repo producer/consumer pair all yield no candidate: only the
-// control is proposed.
+// control is proposed. The produced image x makes the test able to
+// fail: without the stage-alias guard, the consumer's FROM x would
+// become a second candidate against the xp producer.
 func TestSuggestSkipsUnresolvable(t *testing.T) {
 	d := newDB(t)
 	root := t.TempDir()
 	idBase := baseProducer(t, d, root)
+	addRepo(t, d, root, "xp", "xp", map[string]string{
+		"compose.yaml": "services:\n  x:\n    build: .\n    image: x\n",
+		"Dockerfile":   "FROM scratch\n",
+	})
 	idU := addRepo(t, d, root, "u", "u", map[string]string{
 		"Dockerfile": "FROM reg.example/base\n" +
 			"FROM ${UNSET}\n" +
@@ -155,6 +162,147 @@ func TestSuggestSkipsUnresolvable(t *testing.T) {
 	}
 	if c.Relation != "image" {
 		t.Fatalf("control relation = %q, want image", c.Relation)
+	}
+}
+
+// TestComposeQuotedImage: a compose image: value in a matching quote
+// pair resolves to the bare name — the trim and the dequote must not
+// fight, so the quoted value matches the unquoted FROM it consumes
+// the same image with.
+func TestComposeQuotedImage(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idBase := baseProducer(t, d, root)
+	idC := addRepo(t, d, root, "cq-c", "cq-c", map[string]string{
+		"compose.yaml": "services:\n  c:\n    image: \"reg.example/base:1\"\n",
+	})
+	rs := loadRS(t, d)
+
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("candidates = %d (%+v), want 1 (the quoted image resolves to the produced name)", len(cands), cands)
+	}
+	c := cands[0]
+	if c.Up.Repo != idBase || c.Up.Path != "compose.yaml" || c.Up.Line != 4 {
+		t.Fatalf("up = %+v, want the base producer's image: line", c.Up)
+	}
+	if c.Down.Repo != idC || c.Down.Path != "compose.yaml" || c.Down.Line != 3 {
+		t.Fatalf("down = %+v, want the consumer's image: line (compose.yaml:3)", c.Down)
+	}
+}
+
+// TestComposeContextThenDockerfile: in a build map, context: and
+// dockerfile: are read in any order — the old parser stopped reading
+// once context: had filled the build, and a dockerfile: after it
+// was lost (the Via pointed at the default Dockerfile, or nowhere).
+func TestComposeContextThenDockerfile(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	addRepo(t, d, root, "ctd-p", "ctd-p", map[string]string{
+		"compose.yaml":     "services:\n  p:\n    build:\n      context: .\n      dockerfile: Build.Dockerfile\n    image: reg.example/p\n",
+		"Build.Dockerfile": "FROM scratch\n",
+	})
+	addRepo(t, d, root, "ctd-c", "ctd-c", map[string]string{
+		"Dockerfile": "FROM reg.example/p:1\n",
+	})
+	rs := loadRS(t, d)
+
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("candidates = %d (%+v), want 1", len(cands), cands)
+	}
+	if cands[0].UpVia != "Build.Dockerfile" {
+		t.Fatalf("UpVia = %q, want Build.Dockerfile (the dockerfile: after the context: must still be read)", cands[0].UpVia)
+	}
+}
+
+// TestComposeContextRelativeToFile: the build context is relative to
+// the compose file's directory, not the repo root — stack/compose.yaml
+// with context: .. reaches the repo root, with context: . stays in
+// stack/; a context that still leaves the repo is refused (the Via
+// is empty, not an escaping path).
+func TestComposeContextRelativeToFile(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idP1 := addRepo(t, d, root, "crc-p1", "crc-p1", map[string]string{
+		"stack/compose.yaml":      "services:\n  a:\n    build:\n      context: ..\n      dockerfile: .docker/site/Dockerfile\n    image: reg.example/p1\n",
+		".docker/site/Dockerfile": "FROM scratch\n",
+	})
+	idP2 := addRepo(t, d, root, "crc-p2", "crc-p2", map[string]string{
+		"stack/compose.yaml": "services:\n  a:\n    build:\n      context: .\n    image: reg.example/p2\n",
+		"stack/Dockerfile":   "FROM scratch\n",
+	})
+	idP3 := addRepo(t, d, root, "crc-p3", "crc-p3", map[string]string{
+		"stack/compose.yaml": "services:\n  a:\n    build:\n      context: ../..\n      dockerfile: Dockerfile\n    image: reg.example/p3\n",
+		"Dockerfile":         "FROM scratch\n",
+	})
+	addRepo(t, d, root, "crc-c", "crc-c", map[string]string{
+		"Dockerfile": "FROM reg.example/p1:1\nFROM reg.example/p2:1\nFROM reg.example/p3:1\n",
+	})
+	rs := loadRS(t, d)
+
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 3 {
+		t.Fatalf("candidates = %d (%+v), want 3 (one per producer; the escaping context only empties the Via)", len(cands), cands)
+	}
+	byRepo := map[string]edges.Edge{}
+	for _, c := range cands {
+		byRepo[c.Up.Repo] = c
+	}
+	if c := byRepo[idP1]; c.UpVia != ".docker/site/Dockerfile" {
+		t.Fatalf("p1 UpVia = %q, want .docker/site/Dockerfile (context .. from stack/)", c.UpVia)
+	}
+	if c := byRepo[idP2]; c.UpVia != "stack/Dockerfile" {
+		t.Fatalf("p2 UpVia = %q, want stack/Dockerfile (context . from stack/)", c.UpVia)
+	}
+	if c := byRepo[idP3]; c.UpVia != "" {
+		t.Fatalf("p3 UpVia = %q, want empty (context ../.. leaves the repo: the Via is refused)", c.UpVia)
+	}
+	for _, c := range cands {
+		if c.UpVia == ".." || strings.HasPrefix(c.UpVia, "../") {
+			t.Fatalf("UpVia %q leaves the repo: %+v", c.UpVia, c)
+		}
+	}
+}
+
+// TestConsumedFromUsesGlobalArgsOnly: an ARG set before the first
+// FROM is a global build arg, the only form a FROM may use; an ARG
+// set after a FROM is stage-local — it names a value for that
+// stage's instructions, not for a FROM — so the later FROM resolves
+// the name from the global default alone (reg/a), not the
+// stage-local re-set (reg/b).
+func TestConsumedFromUsesGlobalArgsOnly(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	id := addRepo(t, d, root, "a", "a", map[string]string{
+		"Dockerfile": "ARG BASE=reg/a\nFROM x AS build\nARG BASE=reg/b\nFROM ${BASE}\n",
+	})
+	rs := loadRS(t, d)
+	re, ok := rs[id]
+	if !ok {
+		t.Fatalf("repo %s not loaded", id)
+	}
+	refs, err := edges.Consumed(re)
+	if err != nil {
+		t.Fatalf("Consumed: %v", err)
+	}
+	if len(refs) != 2 {
+		t.Fatalf("consumed refs = %d (%+v), want 2 (both FROMs are image references)", len(refs), refs)
+	}
+	if refs[0].Line != 2 || refs[0].Name != "x" {
+		t.Fatalf("ref 0 = %+v, want the first FROM (x on line 2)", refs[0])
+	}
+	if refs[1].Line != 4 || refs[1].Name != "reg/a" {
+		t.Fatalf("ref 1 = %+v, want the global default reg/a on line 4 (the stage-local ARG BASE=reg/b is not a FROM value)", refs[1])
 	}
 }
 

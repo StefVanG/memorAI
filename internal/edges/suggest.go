@@ -258,20 +258,23 @@ func Consumed(r repos.Repo) ([]ImageRef, error) {
 }
 
 // consumedDockerfile reads the FROM lines of one Dockerfile, in
-// order, keeping the ARG defaults the file states — a bare "ARG X"
-// re-declaration is not a set: the earlier default is kept, the same
-// rule setOnLine applies to an end — and the stage names the file
-// declares. A FROM naming an earlier stage builds on it, it does
-// not pull an image, and is left out.
+// order, keeping the ARG defaults the file states before the first
+// FROM (the global build args — the only ARG form a FROM may use; an
+// ARG set after a FROM is stage-local and never reaches a FROM),
+// where a bare "ARG X" re-declaration is not a set: the earlier
+// default is kept, the same rule setOnLine applies to an end — and
+// the stage names the file declares. A FROM naming an earlier stage
+// builds on it, it does not pull an image, and is left out.
 func consumedDockerfile(r repos.Repo, rel string) ([]ImageRef, error) {
 	lines, err := readImageFile(r.Path, rel)
 	if err != nil {
 		return nil, err
 	}
 	var (
-		out    []ImageRef
-		args   = map[string]string{}
-		stages = map[string]bool{}
+		out       []ImageRef
+		args      = map[string]string{} // global only: set before the first FROM
+		stages    = map[string]bool{}
+		firstFrom bool
 	)
 	for n, line := range lines {
 		fields := strings.Fields(line)
@@ -280,12 +283,18 @@ func consumedDockerfile(r repos.Repo, rel string) ([]ImageRef, error) {
 		}
 		switch {
 		case strings.EqualFold(fields[0], "ARG"):
+			if firstFrom {
+				// stage-local: it sets a value for this stage's
+				// instructions, not for a FROM
+				continue
+			}
 			for _, f := range fields[1:] {
 				if name, value, hasEq := strings.Cut(f, "="); hasEq {
 					args[name] = value
 				}
 			}
 		case strings.EqualFold(fields[0], "FROM"):
+			firstFrom = true
 			rest := fields[1:]
 			for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
 				rest = rest[1:]
@@ -341,7 +350,8 @@ func Produced(r repos.Repo) ([]ImageRef, error) {
 			if !ok {
 				continue
 			}
-			out = append(out, ImageRef{Repo: r.ID, Path: rel, Line: s.imageLine, Name: name, Via: s.via(r.Path)})
+			out = append(out, ImageRef{Repo: r.ID, Path: rel, Line: s.imageLine, Name: name,
+				Via: s.via(r.Path, filepath.Dir(rel))})
 		}
 	}
 	return out, nil
@@ -356,20 +366,28 @@ type composeService struct {
 	build      string // the build context; "" when build: is a map without context:
 	dockerfile string // "" = the default Dockerfile
 	hasBuild   bool
+	buildMap   bool // build: had no inline value: its keys are context: / dockerfile:
 	image      string
 	imageLine  int
 }
 
-// via is the Dockerfile the service builds — context + (dockerfile or
-// the default Dockerfile), cleaned — kept only when that file is
-// tracked in the checkout: a Via that is not a tracked file cannot
-// be quoted, and the join would point nowhere.
-func (s composeService) via(top string) string {
+// via is the Dockerfile the service builds — the build context
+// (the directory the compose file sits in when the context is
+// empty), then the dockerfile or the default Dockerfile, cleaned
+// relative to the repo root — kept only when that file is tracked
+// in the checkout: a Via that is not a tracked file cannot be
+// quoted, and a context that walks out of the repo refuses the
+// join.
+func (s composeService) via(top, composeDir string) string {
 	dockerfile := s.dockerfile
 	if dockerfile == "" {
 		dockerfile = "Dockerfile"
 	}
-	via := filepath.Clean(filepath.Join(s.build, dockerfile))
+	ctx := s.build
+	if ctx == "" {
+		ctx = "."
+	}
+	via := filepath.Clean(filepath.Join(composeDir, ctx, dockerfile))
 	if filepath.IsAbs(via) || via == ".." || strings.HasPrefix(via, ".."+string(filepath.Separator)) {
 		return ""
 	}
@@ -401,18 +419,21 @@ func cutKey(s string) (key, value string, ok bool) {
 	return s[:i], cleanComposeValue(rest), true
 }
 
-// cleanComposeValue strips a matching quote pair and a trailing
-// comment from an inline YAML value: enough for the keys the parser
-// reads, nothing more.
+// cleanComposeValue strips the surrounding whitespace, a trailing
+// comment, and a matching quote pair from an inline YAML value — the
+// trim before the dequote is what lets a quoted value ("image:
+// "reg/x:1"") resolve to the bare name: enough for the keys the
+// parser reads, nothing more.
 func cleanComposeValue(v string) string {
+	v = strings.TrimSpace(v)
+	if i := strings.Index(v, " #"); i >= 0 {
+		v = strings.TrimSpace(v[:i])
+	}
 	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') ||
 		(v[0] == '\'' && v[len(v)-1] == '\'')) {
 		return v[1 : len(v)-1]
 	}
-	if i := strings.Index(v, " #"); i >= 0 {
-		v = v[:i]
-	}
-	return strings.TrimSpace(v)
+	return v
 }
 
 // parseCompose parses a compose file line by line, no YAML
@@ -486,11 +507,12 @@ func parseCompose(top, rel string) ([]composeService, error) {
 				case "build":
 					cur.hasBuild = true
 					cur.build = value
+					cur.buildMap = value == ""
 				case "image":
 					cur.image = value
 					cur.imageLine = n + 1
 				}
-			} else if cur.hasBuild && cur.build == "" && indent > keyIndent {
+			} else if cur.hasBuild && cur.buildMap && indent > keyIndent {
 				if buildIndent == 0 {
 					buildIndent = indent
 				}
