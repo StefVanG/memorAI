@@ -176,7 +176,15 @@ func ParseEnd(s string, rs map[string]repos.Repo) (End, error) {
 	if rest == "" {
 		return End{Repo: r.ID}, nil
 	}
-	pathPart, setting, _ := strings.Cut(rest, "#")
+	pathPart, setting, hasSetting := strings.Cut(rest, "#")
+	if hasSetting && (setting == "" || !keyNameRe.MatchString(setting) || secrets.Contains(setting)) {
+		// The selector is checked first, before the path checks: a
+		// later error prints the refused end, and the refusal must
+		// never carry a pasted secret in the selector to the
+		// terminal or the audit. An empty selector is not a key
+		// name: the # says a setting follows.
+		return End{}, fmt.Errorf("memorai: the setting after # is not a key name")
+	}
 	line := 0
 	if i := strings.LastIndex(pathPart, ":"); i >= 0 {
 		tail := pathPart[i+1:]
@@ -202,13 +210,6 @@ func ParseEnd(s string, rs map[string]repos.Repo) (End, error) {
 	}
 	if line < 0 {
 		return End{}, fmt.Errorf("memorai: line %d in end %q is not 1-based", line, s)
-	}
-	if setting != "" && (!keyNameRe.MatchString(setting) || secrets.Contains(setting)) {
-		// A secret-bearing selector is refused before any file is
-		// read or stored, and the error does not echo the refused
-		// text: the refusal itself must not carry the secret to the
-		// terminal or the audit.
-		return End{}, fmt.Errorf("memorai: the setting after # is not a key name")
 	}
 	return End{Repo: r.ID, Path: cleaned, Setting: setting, Line: line}, nil
 }
@@ -393,16 +394,18 @@ func openInRepo(top, rel string) (*os.File, error) {
 // tracked reports whether the repo-relative path is in the repo's
 // index — git ls-files with the literal pathspec, run with the
 // controlled environment (repos.GitEnv), never the inherited one.
-// The literal pathspec and the exact-line check keep the match
+// The literal pathspec and the exact-output check keep the match
 // exact: a plain pathspec also matches a directory that holds
 // tracked files and glob characters in the name, and either would
-// stand in for the file the edge quotes.
+// stand in for the file the edge quotes. -z (NUL-separated,
+// unquoted) is required: git quotes non-ASCII paths in its default
+// output and the quote would break the exact match.
 func tracked(top, rel string) bool {
-	out, err := gitOutput(top, "ls-files", "--", ":(literal)"+rel)
+	out, err := gitOutput(top, "ls-files", "-z", "--", ":(literal)"+rel)
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(out) == rel
+	return out == rel+"\x00"
 }
 
 // gitOutput runs a read-only git command in dir and returns its

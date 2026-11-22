@@ -41,11 +41,20 @@ func TestTrackedRequiresTheExactPath(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "pkg", "inner.txt"), []byte("inner\n"), 0o644); err != nil {
 		t.Fatalf("write inner: %v", err)
 	}
+	// A non-ASCII name: git quotes it in ls-files output by default
+	// ("caf\303\251.txt"), so the exact match must run on the -z
+	// (NUL-separated, unquoted) output, not the quoted line.
+	if err := os.WriteFile(filepath.Join(dir, "café.txt"), []byte("accents\n"), 0o644); err != nil {
+		t.Fatalf("write café: %v", err)
+	}
 	gitIn(t, dir, "add", "-A")
 	gitIn(t, dir, "commit", "-m", "initial")
 
 	if !tracked(dir, "pkg/inner.txt") {
 		t.Fatal("tracked(the exact file) = false, want true")
+	}
+	if !tracked(dir, "café.txt") {
+		t.Fatal("tracked(a tracked non-ASCII file) = false, want true (git quotes it by default; -z must not)")
 	}
 	if tracked(dir, "pkg") {
 		t.Fatal("tracked(a directory holding tracked files) = true, want false")

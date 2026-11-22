@@ -222,6 +222,104 @@ func TestComposeContextThenDockerfile(t *testing.T) {
 	}
 }
 
+// TestComposeSiblingMapNotBuild (Codex re-review): a key at the
+// service level other than build ends the build map — a sibling
+// environment: map that holds a dockerfile: key is its own
+// substructure, not the build map's, so the dockerfile stays the
+// default (both Dockerfiles are tracked, so the wrong read would be
+// visible in the Via).
+func TestComposeSiblingMapNotBuild(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idP := addRepo(t, d, root, "sb-p", "sb-p", map[string]string{
+		"compose.yaml":     "services:\n  p:\n    build:\n      context: .\n    environment:\n      dockerfile: Wrong.Dockerfile\n    image: reg.example/sb\n",
+		"Dockerfile":       "FROM scratch\n",
+		"Wrong.Dockerfile": "FROM scratch\n",
+	})
+	addRepo(t, d, root, "sb-c", "sb-c", map[string]string{
+		"Dockerfile": "FROM reg.example/sb:1\n",
+	})
+	rs := loadRS(t, d)
+
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("candidates = %d (%+v), want 1", len(cands), cands)
+	}
+	if cands[0].Up.Repo != idP {
+		t.Fatalf("up repo = %s, want the producer", cands[0].Up.Repo)
+	}
+	if cands[0].UpVia != "Dockerfile" {
+		t.Fatalf("UpVia = %q, want the default Dockerfile (the sibling environment: map is not the build map)", cands[0].UpVia)
+	}
+}
+
+// TestComposeBuildComment (Codex re-review): a build: line whose
+// value is only a comment (build: # local) has no inline value —
+// the nested map below it is the build map (context: .), not
+// substructure the parser skips: the Via is the default Dockerfile,
+// not the comment read as a context.
+func TestComposeBuildComment(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idP := addRepo(t, d, root, "bc-p", "bc-p", map[string]string{
+		"compose.yaml": "services:\n  p:\n    build: # local\n      context: .\n    image: reg.example/bc\n",
+		"Dockerfile":   "FROM scratch\n",
+	})
+	addRepo(t, d, root, "bc-c", "bc-c", map[string]string{
+		"Dockerfile": "FROM reg.example/bc:1\n",
+	})
+	rs := loadRS(t, d)
+
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("candidates = %d (%+v), want 1", len(cands), cands)
+	}
+	if cands[0].Up.Repo != idP {
+		t.Fatalf("up repo = %s, want the producer", cands[0].Up.Repo)
+	}
+	if cands[0].UpVia != "Dockerfile" {
+		t.Fatalf("UpVia = %q, want the default Dockerfile (a comment-only value is empty, so the nested map is the build map)", cands[0].UpVia)
+	}
+}
+
+// TestComposeAbsoluteContext (Codex re-review): an absolute build
+// context points outside the checkout: the Via is empty, not a
+// repo-relative file (a naive join would fold /outside into
+// outside/Dockerfile, which is tracked and would stand in for a file
+// the service never builds).
+func TestComposeAbsoluteContext(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	idP := addRepo(t, d, root, "ac-p", "ac-p", map[string]string{
+		"compose.yaml":       "services:\n  p:\n    build: /outside\n    image: reg.example/ac\n",
+		"outside/Dockerfile": "FROM scratch\n",
+	})
+	addRepo(t, d, root, "ac-c", "ac-c", map[string]string{
+		"Dockerfile": "FROM reg.example/ac:1\n",
+	})
+	rs := loadRS(t, d)
+
+	cands, err := edges.Candidates(rs)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("candidates = %d (%+v), want 1 (an absolute context only empties the Via)", len(cands), cands)
+	}
+	if cands[0].Up.Repo != idP {
+		t.Fatalf("up repo = %s, want the producer", cands[0].Up.Repo)
+	}
+	if cands[0].UpVia != "" {
+		t.Fatalf("UpVia = %q, want empty (an absolute context leaves the checkout: the Via is refused)", cands[0].UpVia)
+	}
+}
+
 // TestComposeContextRelativeToFile: the build context is relative to
 // the compose file's directory, not the repo root — stack/compose.yaml
 // with context: .. reaches the repo root, with context: . stays in

@@ -814,6 +814,75 @@ func TestDetailShowsLessonSubjects(t *testing.T) {
 	}
 }
 
+// TestDetailLessonSubjectsExactIDs (Codex re-review): a subject's
+// repo part is replaced only when it equals a tracked ID exactly.
+// Two IDs that overlap as prefixes — a template repo's plain root
+// commit H and the same root's named checkout H-mirror (a real
+// shape: the identity is the root commit plus -name) — must not
+// mangle each other's subjects: a prefix replacement would render
+// H-mirror:Dockerfile as base-mirror:Dockerfile when H is named
+// base.
+func TestDetailLessonSubjectsExactIDs(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	// H: the template repo at its plain root commit, named base.
+	dirH := filepath.Join(root, "base")
+	if err := os.MkdirAll(dirH, 0o755); err != nil {
+		t.Fatalf("mkdir base: %v", err)
+	}
+	git(t, dirH, "init")
+	if err := os.WriteFile(filepath.Join(dirH, "Dockerfile"), []byte("ARG V=1\nFROM reg.example/base\n"), 0o644); err != nil {
+		t.Fatalf("write Dockerfile: %v", err)
+	}
+	git(t, dirH, "add", "-A")
+	git(t, dirH, "commit", "-m", "initial")
+	idH := git(t, dirH, "rev-list", "--max-parents=0", "HEAD")
+	if err := repos.Save(d, "test", []repos.Repo{{ID: idH, Name: "base", Path: dirH, Role: "unknown"}}); err != nil {
+		t.Fatalf("repos.Save base: %v", err)
+	}
+	// H-mirror: a second checkout of the same root, named in the
+	// scan, so its identity is the root commit plus -mirror.
+	dirM := filepath.Join(root, "mirror")
+	cmd := exec.Command("cp", "-R", dirH, dirM)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cp: %v: %s", err, out)
+	}
+	idM, err := repos.Identity(dirM, map[string]string{dirM: "mirror"})
+	if err != nil {
+		t.Fatalf("repos.Identity(mirror): %v", err)
+	}
+	if !strings.HasPrefix(idM, idH+"-") {
+		t.Fatalf("mirror id %q, want the root commit %q plus a -name suffix", idM, idH)
+	}
+	if err := repos.Save(d, "test", []repos.Repo{{ID: idM, Name: "mirror", Path: dirM, Role: "unknown"}}); err != nil {
+		t.Fatalf("repos.Save mirror: %v", err)
+	}
+
+	now := time.Now()
+	r := records.Record{
+		Kind: "lesson", Key: "mirror-bump", Scope: "global",
+		Text: "bumped the mirror", Outcome: "the build broke",
+		Subjects:    []string{idM + ":Dockerfile", idH + ":Dockerfile#V"},
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}},
+	}
+	it, err := ProposeRecord(d, "mcp", r, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	rs := loadRS(t, d)
+	text, err := Detail(d, it, rs)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	if !strings.Contains(text, "subjects: mirror:Dockerfile, base:Dockerfile#V") {
+		t.Errorf("Detail lacks the exact-id subjects line:\n%s", text)
+	}
+	if strings.Contains(text, "base-mirror") {
+		t.Errorf("Detail mangled the mirror id by prefix replacement:\n%s", text)
+	}
+}
+
 // --- edge items (phase 5, task 2) ---
 
 // git runs a git command in dir with a fixed test author and signing

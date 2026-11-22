@@ -376,8 +376,10 @@ type composeService struct {
 // empty), then the dockerfile or the default Dockerfile, cleaned
 // relative to the repo root — kept only when that file is tracked
 // in the checkout: a Via that is not a tracked file cannot be
-// quoted, and a context that walks out of the repo refuses the
-// join.
+// quoted, a context that walks out of the repo refuses the join,
+// and an absolute context points outside the checkout altogether —
+// no tracked repo-relative file can be the Via (a naive join would
+// fold it into a repo-relative path).
 func (s composeService) via(top, composeDir string) string {
 	dockerfile := s.dockerfile
 	if dockerfile == "" {
@@ -386,6 +388,9 @@ func (s composeService) via(top, composeDir string) string {
 	ctx := s.build
 	if ctx == "" {
 		ctx = "."
+	}
+	if filepath.IsAbs(ctx) {
+		return ""
 	}
 	via := filepath.Clean(filepath.Join(composeDir, ctx, dockerfile))
 	if filepath.IsAbs(via) || via == ".." || strings.HasPrefix(via, ".."+string(filepath.Separator)) {
@@ -423,9 +428,14 @@ func cutKey(s string) (key, value string, ok bool) {
 // comment, and a matching quote pair from an inline YAML value — the
 // trim before the dequote is what lets a quoted value ("image:
 // "reg/x:1"") resolve to the bare name: enough for the keys the
-// parser reads, nothing more.
+// parser reads, nothing more. A value that is only a comment is the
+// null value: the key takes its value from the nested block below
+// it, so the result is empty.
 func cleanComposeValue(v string) string {
 	v = strings.TrimSpace(v)
+	if strings.HasPrefix(v, "#") {
+		return ""
+	}
 	if i := strings.Index(v, " #"); i >= 0 {
 		v = strings.TrimSpace(v[:i])
 	}
@@ -511,6 +521,11 @@ func parseCompose(top, rel string) ([]composeService, error) {
 				case "image":
 					cur.image = value
 					cur.imageLine = n + 1
+				default:
+					// Any other service-level key ends the build
+					// map: its nested keys belong to it, not to
+					// build.
+					cur.buildMap = false
 				}
 			} else if cur.hasBuild && cur.buildMap && indent > keyIndent {
 				if buildIndent == 0 {

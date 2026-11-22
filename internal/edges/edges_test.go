@@ -626,6 +626,48 @@ func TestParseEndRefusesSecretSetting(t *testing.T) {
 	}
 }
 
+// TestParseEndChecksSettingFirst (Codex re-review): the #selector is
+// checked before any other part of the end is validated — an end
+// that also fails a path check is refused with the selector's
+// non-echoing error, never with a path error that prints the whole
+// end (and with it the pasted secret in the selector). An empty
+// selector is refused too: the # says a setting follows, and nothing
+// after it is not a key name.
+func TestParseEndChecksSettingFirst(t *testing.T) {
+	d := newDB(t)
+	root := t.TempDir()
+	addRepo(t, d, root, "a", "a", map[string]string{
+		"Dockerfile": "FROM x\n",
+	})
+	rs := loadRS(t, d)
+
+	// Built at runtime by concatenation: the committed source must
+	// not carry a credential-shaped literal.
+	selector := "TOKEN=" + "demo1234"
+
+	// An absolute path AND a secret selector: the refusal is the
+	// selector's (checked first), and it must not echo the end.
+	_, err := edges.ParseEnd("a:/Dockerfile:1#"+selector, rs)
+	if err == nil {
+		t.Fatal("ParseEnd accepted an absolute path with a secret selector, want an error")
+	}
+	if strings.Contains(err.Error(), "demo1234") {
+		t.Fatalf("refusal error echoes the secret: %q", err)
+	}
+	if !strings.Contains(err.Error(), "not a key name") {
+		t.Fatalf("refusal error = %q, want the selector refusal (checked before the path)", err)
+	}
+
+	// The empty selector: nothing after the # is not a key name.
+	_, err = edges.ParseEnd("a:Dockerfile:1#", rs)
+	if err == nil {
+		t.Fatal("ParseEnd accepted an empty selector, want an error")
+	}
+	if !strings.Contains(err.Error(), "not a key name") {
+		t.Fatalf("empty-selector error = %q, want the selector refusal", err)
+	}
+}
+
 // TestSettingIgnoresBareArgRedeclare: inside a stage, a global arg is
 // re-declared with a bare "ARG V" (no =) to bring the value in; that
 // line is not a set of V, so the end #V resolves to the ARG V=1

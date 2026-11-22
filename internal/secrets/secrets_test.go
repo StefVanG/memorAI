@@ -204,6 +204,34 @@ func TestCleanDockerEnvWhitespaceValue(t *testing.T) {
 	}
 }
 
+// TestCleanDockerEnvOwnMarker (Codex re-review): the docker ENV/ARG
+// rule must not match its own replacement marker — a stored,
+// already-cleaned quote (ENV DB_PASSWORD [dropped]) is not a secret:
+// a marker is not a value, and a rule that matched it would refuse a
+// clean backup restore and let repeated doctor runs grow the quote
+// with the scrub marker. Cleaning the real line is idempotent: a
+// second pass changes nothing.
+func TestCleanDockerEnvOwnMarker(t *testing.T) {
+	if got := Find("ENV DB_PASSWORD " + "[dropped]"); len(got) != 0 {
+		t.Fatalf("Find(cleaned quote) = %v, want no match (the marker is not a value)", got)
+	}
+	val := "hunter2" + "hunter2"
+	once, d1 := Clean("ENV DB_PASSWORD " + val)
+	if once != "ENV DB_PASSWORD "+"[dropped]" {
+		t.Fatalf("Clean = %q, want the value dropped and the marker kept", once)
+	}
+	if d1.Certain != 1 || d1.Uncertain != 0 {
+		t.Fatalf("Dropped = %+v, want one certain span", d1)
+	}
+	twice, d2 := Clean(once)
+	if twice != once {
+		t.Fatalf("Clean is not idempotent on the cleaned line:\n first  %q\n second %q", once, twice)
+	}
+	if d2 != (Dropped{}) {
+		t.Fatalf("second pass dropped %+v, want zero", d2)
+	}
+}
+
 // TestCleanKeepsIdentifiersAndPaths: identifiers and paths are not
 // secrets. Long letters-only names, plain paths, module paths and
 // date-stamped spec paths come back unchanged with nothing dropped.

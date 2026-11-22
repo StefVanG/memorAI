@@ -681,6 +681,40 @@ func TestDoctorStoreIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestDoctorLeavesCleanedQuotesAlone (Codex re-review): a stored
+// quote Clean already marked — ENV DB_PASSWORD [dropped] — is not a
+// secret to the store scan: the docker ENV/ARG rule must not match
+// its own marker, or the scrub would rewrite a clean quote on every
+// run and the quote would grow with the scrub marker.
+func TestDoctorLeavesCleanedQuotesAlone(t *testing.T) {
+	home := t.TempDir()
+	d := testHome(t, home)
+	defer d.Close()
+
+	quote := "ENV DB_PASSWORD " + "[dropped]"
+	plantRecord(t, home, "cleaned-quote", quote)
+	for i := 1; i <= 2; i++ {
+		rep, err := doctor.Run(d, home, store.Config{}, time.Now())
+		if err != nil {
+			t.Fatalf("doctor.Run %d: %v", i, err)
+		}
+		total := 0
+		for _, n := range rep.Scrubbed {
+			total += n
+		}
+		if total != 0 {
+			t.Errorf("run %d scrubbed %d spans over an already-cleaned quote, want 0", i, total)
+		}
+		var text string
+		if err := d.SQL().QueryRow(`SELECT text FROM records WHERE key=?`, "cleaned-quote").Scan(&text); err != nil {
+			t.Fatalf("read record: %v", err)
+		}
+		if text != quote {
+			t.Errorf("run %d changed the cleaned quote:\n got  %q\n want %q", i, text, quote)
+		}
+	}
+}
+
 // TestDoctorUsesItsOwnMarker: a scrubbed value carries the doctor's
 // marker, never the [dropped] marker that belongs to the Clean
 // boundary.

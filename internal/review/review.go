@@ -1392,20 +1392,21 @@ func recordDetailFields(b *strings.Builder, indent string, r records.Record, rs 
 // lessonSubjects renders a lesson's subjects (empty renders (none)
 // through detailField), with each subject's repo identity replaced
 // by the repo's logical name; a registry without the subject's repo
-// leaves it verbatim — the names are unknown, not invented.
+// leaves it verbatim — the names are unknown, not invented. A
+// subject is <repo id>:<rest>: the repo part is replaced only when
+// it equals a tracked ID exactly — a prefix replacement would mangle
+// IDs that overlap as prefixes (a root commit and the same root's
+// -name checkout).
 func lessonSubjects(subjects []string, rs map[string]repos.Repo) string {
 	if len(subjects) == 0 {
 		return ""
 	}
-	var ids []string
-	for id := range rs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
 	out := make([]string, 0, len(subjects))
 	for _, s := range subjects {
-		for _, id := range ids {
-			s = strings.ReplaceAll(s, id, rs[id].Name)
+		if repoID, rest, ok := strings.Cut(s, ":"); ok {
+			if r, ok := rs[repoID]; ok && r.Name != "" {
+				s = r.Name + ":" + rest
+			}
 		}
 		out = append(out, s)
 	}

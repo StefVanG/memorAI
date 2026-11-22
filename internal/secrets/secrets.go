@@ -43,8 +43,12 @@ var rules = []rule{
 	// assignment rule does not see — whose key contains a
 	// credential word (api_key, apikey, api-key, secret, token,
 	// password, passwd, case-insensitive): the value, eight or more
-	// non-space chars, is a secret; the key stays.
-	{"docker_env_value", regexp.MustCompile(`(?im)^[ \t]*(?:ENV|ARG)[ \t]+[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Za-z0-9_.-]*[ \t]+(\S{8,})`), 1},
+	// non-space chars, is a secret; the key stays. The value never
+	// starts with [: a marker ([dropped], the doctor's) is not a
+	// value, and a rule that matched its own marker would re-scrub
+	// a clean quote on every run (a credential value starting with
+	// [ is not a case we handle).
+	{"docker_env_value", regexp.MustCompile(`(?im)^[ \t]*(?:ENV|ARG)[ \t]+[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Za-z0-9_.-]*[ \t]+([^\s\[]\S{7,})`), 1},
 }
 
 // Find returns every pattern detected in text, sorted by Start and
