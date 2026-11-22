@@ -6,10 +6,10 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: design phases 0–3 of [`docs/design.md`](docs/design.md)
-complete** (the model mining from phase 5 ships with them — the
-**Model (optional)** and **Batch quality** below — and, from this
-phase 5, awareness of the code: the **Awareness (`impact`)** below;
+**Status: design phases 0–3 and 5 of [`docs/design.md`](docs/design.md)
+complete** (phase 3 with awareness of the code — the **Awareness
+(`impact`)** below — and phase 5 with the optional model mining —
+the **Model (optional)** and **Batch quality** below;
 phase 4 is next) — the store is SQLite with a transactional audit,
 the read-only history adapters report on agent sessions
 (docs/history-formats.md), records
