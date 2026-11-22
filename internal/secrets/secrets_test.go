@@ -232,6 +232,42 @@ func TestCleanDockerEnvOwnMarker(t *testing.T) {
 	}
 }
 
+// TestCleanDockerEnvValueStartingWithBracket (Codex fix N): a real
+// credential may start with [: [demo1234] is a value, not a marker,
+// and the docker rule must still drop it. Only memorAI's own markers
+// are not values — [dropped] and the doctor's scrub marker give no
+// match — and Clean stays idempotent on the cleaned line.
+func TestCleanDockerEnvValueStartingWithBracket(t *testing.T) {
+	val := "[" + "demo1234" + "]"
+	in := "ENV DB_PASSWORD " + val
+	got := Find(in)
+	if len(got) != 1 || got[0].Rule != "docker_env_value" {
+		t.Fatalf("Find(%q) = %v, want the single docker_env_value match", in, ruleNames(got))
+	}
+	once, d1 := Clean(in)
+	if once != "ENV DB_PASSWORD "+"[dropped]" {
+		t.Fatalf("Clean(%q) = %q, want the value dropped and the marker kept", in, once)
+	}
+	if d1.Certain != 1 || d1.Uncertain != 0 {
+		t.Fatalf("Dropped = %+v, want one certain span", d1)
+	}
+	twice, d2 := Clean(once)
+	if twice != once || d2 != (Dropped{}) {
+		t.Fatalf("Clean not idempotent on the cleaned line: second pass %q dropped %+v", twice, d2)
+	}
+
+	for _, marker := range []string{"[dropped]", "[removed by doctor]"} {
+		cleaned := "ENV DB_PASSWORD " + marker
+		if got := Find(cleaned); len(got) != 0 {
+			t.Fatalf("Find(%q) = %v, want no match (the marker is not a value)", cleaned, ruleNames(got))
+		}
+		out, d := Clean(cleaned)
+		if out != cleaned || d != (Dropped{}) {
+			t.Fatalf("Clean(%q) = %q dropped %+v, want unchanged", cleaned, out, d)
+		}
+	}
+}
+
 // TestCleanKeepsIdentifiersAndPaths: identifiers and paths are not
 // secrets. Long letters-only names, plain paths, module paths and
 // date-stamped spec paths come back unchanged with nothing dropped.

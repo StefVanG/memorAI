@@ -27,28 +27,34 @@ type rule struct {
 	// line but drops only its value — the instruction and the key
 	// stay, so the reader sees what the line was.
 	dropGroup int
+	// skipPrefixes lists memorAI's own replacement markers: a value
+	// that starts with one is a marker, not a secret. The prefix is
+	// checked against the text at the match start, not the captured
+	// group: the doctor's marker spans spaces, and the value group
+	// stops at the first one.
+	skipPrefixes []string
 }
 
 // rules lists every pattern memorAI treats as a secret.
 var rules = []rule{
-	{"pem_private_key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`), 0},
-	{"aws_access_key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`), 0},
-	{"openai_style_key", regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`), 0},
-	{"github_token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{36,}`), 0},
-	{"slack_token", regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`), 0},
-	{"url_credentials", regexp.MustCompile(`[a-z]+://[^/\s:@]+:[^@\s]+@`), 0},
-	{"assignment", regexp.MustCompile(`(?i)(api[_-]?key|secret|token|passw(or)?d)\s*[:=]\s*["']?[^\s"']{8,}`), 0},
+	{"pem_private_key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`), 0, nil},
+	{"aws_access_key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`), 0, nil},
+	{"openai_style_key", regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`), 0, nil},
+	{"github_token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{36,}`), 0, nil},
+	{"slack_token", regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`), 0, nil},
+	{"url_credentials", regexp.MustCompile(`[a-z]+://[^/\s:@]+:[^@\s]+@`), 0, nil},
+	{"assignment", regexp.MustCompile(`(?i)(api[_-]?key|secret|token|passw(or)?d)\s*[:=]\s*["']?[^\s"']{8,}`), 0, nil},
 	// A Dockerfile ENV/ARG line in the whitespace form —
 	// "ENV DB_PASSWORD hunter2hunter2", no = or :, which the
 	// assignment rule does not see — whose key contains a
 	// credential word (api_key, apikey, api-key, secret, token,
 	// password, passwd, case-insensitive): the value, eight or more
-	// non-space chars, is a secret; the key stays. The value never
-	// starts with [: a marker ([dropped], the doctor's) is not a
-	// value, and a rule that matched its own marker would re-scrub
-	// a clean quote on every run (a credential value starting with
-	// [ is not a case we handle).
-	{"docker_env_value", regexp.MustCompile(`(?im)^[ \t]*(?:ENV|ARG)[ \t]+[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Za-z0-9_.-]*[ \t]+([^\s\[]\S{7,})`), 1},
+	// non-space chars, is a secret; the key stays. A value that
+	// starts with one of the markers in skipPrefixes is not a value
+	// and Find skips it: a rule that matched its own marker would
+	// re-scrub a clean quote on every run. A credential that starts
+	// with [ but is not a marker is still caught.
+	{"docker_env_value", regexp.MustCompile(`(?im)^[ \t]*(?:ENV|ARG)[ \t]+[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Za-z0-9_.-]*[ \t]+(\S{8,})`), 1, []string{droppedSpan, doctorScrubMarker}},
 }
 
 // Find returns every pattern detected in text, sorted by Start and
@@ -67,6 +73,9 @@ func Find(text string) []Match {
 			if lo < 0 {
 				continue
 			}
+			if hasAnyPrefix(text[lo:], r.skipPrefixes) {
+				continue
+			}
 			out = append(out, Match{Rule: r.name, Start: lo, End: hi})
 		}
 	}
@@ -77,6 +86,16 @@ func Find(text string) []Match {
 		return out[i].Rule < out[j].Rule
 	})
 	return out
+}
+
+// hasAnyPrefix reports whether s begins with one of prefixes.
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains reports whether text matches any rule.
@@ -101,6 +120,12 @@ type Dropped struct {
 }
 
 const droppedSpan = "[dropped]"
+
+// doctorScrubMarker is the span the doctor's scrub writes over a
+// removed secret: FIXTURE secrets must not import doctor
+// (doctor imports secrets), so the literal lives here too — keep the
+// two in sync if doctor changes it.
+const doctorScrubMarker = "[removed by doctor]"
 
 type span struct {
 	start   int

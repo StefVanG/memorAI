@@ -658,6 +658,20 @@ func TestParseEndChecksSettingFirst(t *testing.T) {
 		t.Fatalf("refusal error = %q, want the selector refusal (checked before the path)", err)
 	}
 
+	// The empty repo part AND a secret selector: the refusal is the
+	// selector's (checked before the repo), and it must not echo the
+	// end.
+	_, err = edges.ParseEnd(":Dockerfile:1#"+selector, rs)
+	if err == nil {
+		t.Fatal("ParseEnd accepted an empty repo part with a secret selector, want an error")
+	}
+	if strings.Contains(err.Error(), "demo1234") {
+		t.Fatalf("refusal error echoes the secret: %q", err)
+	}
+	if !strings.Contains(err.Error(), "not a key name") {
+		t.Fatalf("empty-repo error = %q, want the selector refusal (checked before the repo)", err)
+	}
+
 	// The empty selector: nothing after the # is not a key name.
 	_, err = edges.ParseEnd("a:Dockerfile:1#", rs)
 	if err == nil {

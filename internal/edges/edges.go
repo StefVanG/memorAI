@@ -165,6 +165,15 @@ func ResolveRepo(s string, rs map[string]repos.Repo) (repos.Repo, error) {
 // line is the last colon-separated piece when it is all digits, so a
 // colon inside an earlier path component stays part of the path.
 func ParseEnd(s string, rs map[string]repos.Repo) (End, error) {
+	// The selector is checked before any other part of the end — the
+	// repo included: a later error prints the refused end, and the
+	// refusal must never carry a pasted secret in the selector to
+	// the terminal or the audit. An empty selector is not a key
+	// name: the # says a setting follows.
+	_, setting, hasSetting := strings.Cut(s, "#")
+	if hasSetting && (setting == "" || !keyNameRe.MatchString(setting) || secrets.Contains(setting)) {
+		return End{}, fmt.Errorf("memorai: the setting after # is not a key name")
+	}
 	repoPart, rest, ok := strings.Cut(s, ":")
 	if !ok || repoPart == "" {
 		return End{}, fmt.Errorf("memorai: bad end %q (want <repo>:<path>[:<line>][#SETTING] or <repo>:)", s)
@@ -176,15 +185,8 @@ func ParseEnd(s string, rs map[string]repos.Repo) (End, error) {
 	if rest == "" {
 		return End{Repo: r.ID}, nil
 	}
-	pathPart, setting, hasSetting := strings.Cut(rest, "#")
-	if hasSetting && (setting == "" || !keyNameRe.MatchString(setting) || secrets.Contains(setting)) {
-		// The selector is checked first, before the path checks: a
-		// later error prints the refused end, and the refusal must
-		// never carry a pasted secret in the selector to the
-		// terminal or the audit. An empty selector is not a key
-		// name: the # says a setting follows.
-		return End{}, fmt.Errorf("memorai: the setting after # is not a key name")
-	}
+	// The selector was checked above; cut it off the path.
+	pathPart, _, _ := strings.Cut(rest, "#")
 	line := 0
 	if i := strings.LastIndex(pathPart, ":"); i >= 0 {
 		tail := pathPart[i+1:]
