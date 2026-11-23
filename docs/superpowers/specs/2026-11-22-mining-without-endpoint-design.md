@@ -39,12 +39,12 @@ The model block gains two optional fields, `agent` and `key_command`:
 ```json
 "model": {"enabled": true, "agent": "claude"}
 "model": {"enabled": true, "agent": "codex", "model": "<optional model name>"}
-"model": {"enabled": true, "base_url": "http://127.0.0.1:8000/v1", "model": "Qwen3.8:instruct", "key_command": "security find-generic-password -s omlx -a memorai -w"}
+"model": {"enabled": true, "base_url": "http://127.0.0.1:8000/v1", "model": "Qwen3.8:instruct", "key_command": ["security", "find-generic-password", "-s", "omlx", "-a", "memorai", "-w"]}
 ```
 
 - `agent` names the CLI: `claude`, `codex`, `qwen` (the verified ones). The binary is looked up on `PATH`.
 - A block with both `base_url` and `agent` is refused at config read: one path, no hidden precedence. The "endpoint first" rule lives in setup, which picks.
-- `key_command` is a command run without a shell (split into arguments, like `exec`), whose first stdout line is the key. It runs once per `mine` run (a keychain may ask for permission each time it runs, which would break unattended runs); the key stays in process memory for that run only and is never written anywhere. A failing or empty command is the fixed error `key command failed`, never its output. `key_env` stays; both set is refused at config read.
+- `key_command` is a command as a list of arguments (run without a shell, so there are no quoting rules to get wrong), whose first stdout line is the key. It runs once per `mine` run (a keychain may ask for permission each time it runs, which would break unattended runs); the key stays in process memory for that run only and is never written anywhere. A failing or empty command is the fixed error `key command failed`, never its output. `key_env` stays; both set is refused at config read.
 - Existing fields (`model`, `timeout_seconds`, `max_windows`, `allow_remote`) keep their meaning. `allow_remote` does not apply to `agent`: naming an agent is the user's consent that their secret-cleaned chats go to that agent's provider (owner's rule: private non-secret text may reach cloud agents; secrets never).
 
 ## 4. The agent path
@@ -70,7 +70,7 @@ The model block gains two optional fields, `agent` and `key_command`:
 3b. **Environment** (*Claude's call*): the CLI gets the user's environment unchanged, so it logs in exactly as it does in the user's own terminal. If `ANTHROPIC_API_KEY` (claude) or `OPENAI_API_KEY` (codex) is set, setup and `mine` print one line that the CLI may bill that API key instead of the subscription. Variables that move the agent's config or history folder are the user's own setup; pass 1 already reads histories where the adapters find them.
 4. **No new history.** The no-persistence flag of each CLI, plus a second guard: pass 1 skips any session whose working folder is under memorAI's own run folder.
 5. **One process at a time**, killed (with its children) on timeout; a timeout stops the run, as today.
-6. **Fixed error codes**, never raw stderr or stdout in stored reasons: `timeout`, `not logged in`, `usage limit`, `agent can use tools`, `bad response`, `too large`, `other`. A usage limit or an unknown failure stops the run (fail closed); the next run continues where this one stopped.
+6. **Fixed error codes**, never raw stderr or stdout in stored reasons: `timeout`, `not logged in`, `agent can use tools`, `agent failed`, `agent missing`, `bad response`, `too large`. A usage limit cannot be produced on purpose to learn its shape, so it falls under `agent failed`: any unclassified failure stops the run (fail closed); the next run continues where this one stopped.
 7. **Output** is read up to the same 1 MiB cap, reasoning blocks stripped, then the existing parser, cleaning and review flow.
 
 ## 5. `memorai setup model`
