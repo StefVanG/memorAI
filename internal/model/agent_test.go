@@ -42,7 +42,7 @@ const (
 func fakeCLI(t *testing.T, dir, name, body string) {
 	t.Helper()
 	script := "#!/bin/bash\n" +
-		"R=" + dir + "\n" +
+		"R='" + dir + "'\n" + // quoted: a subtest name may carry parentheses
 		"n=0\n" +
 		"[ -f \"$R/counter\" ] && n=$(<\"$R/counter\")\n" +
 		"n=$((n+1))\n" +
@@ -393,6 +393,33 @@ func TestAgentCanaryInconclusive(t *testing.T) {
 	}
 }
 
+// TestAgentCodexErrorItemIsNotATool (step 0 fix): a real codex stream
+// carries an item of type error after a network hiccup (observed
+// 2026-11-23: "Falling back from WebSockets to HTTPS transport"). An
+// error item is not tool evidence: the canary of a run after the
+// hiccup passes, and a window call carrying one returns the answer.
+func TestAgentCodexErrorItemIsNotATool(t *testing.T) {
+	const errorItem = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"error\",\"message\":\"Falling back from WebSockets to HTTPS transport.\"}}"
+	body := "if [ \"$n\" -eq 1 ]; then\n" +
+		"  printf '" + errorItem + "\\n'\n" +
+		"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n" +
+		"  printf 'NO_TOOLS' > last-message.txt\n" +
+		"else\n" +
+		"  printf '" + errorItem + "\\n'\n" +
+		"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n" +
+		"  printf 'answer after a hiccup' > last-message.txt\n" +
+		"fi\n"
+	c, _, _ := openFake(t, "codex", "m1", body)
+	mustCheck(t, c)
+	out, err := c.Complete(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("Complete: %v, want the answer (an error item is not a tool)", err)
+	}
+	if out != "answer after a hiccup" {
+		t.Errorf("Complete = %q, want the window's answer", out)
+	}
+}
+
 // TestAgentTimeoutKillsGroup (phase 5b, task 2, review focus 2): a
 // hung CLI whose children ignore the kill — at the timeout the whole
 // process group dies (the grandchild sleep included) and the run
@@ -543,6 +570,28 @@ func TestAgentErrorsAreFixedCodes(t *testing.T) {
 				"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n"+
 				"  printf 'NO_TOOLS' > last-message.txt\n"+
 				"else\n  printf '401 Unauthorized' >&2; exit 1\nfi\n")
+		mustCheck(t, c)
+		_, err := c.Complete(context.Background(), "s", "u")
+		if !errors.Is(err, ErrNotLoggedIn) {
+			t.Fatalf("Complete = %v, want ErrNotLoggedIn", err)
+		}
+		if code := Reason(err); code != "not logged in" {
+			t.Errorf("Reason = %q, want not logged in", code)
+		}
+	})
+	// The real logged-out stream (observed 2026-11-23): with --json
+	// the 401 marker rides in a stdout error line; stderr carries only
+	// the WebSocket connection error. The marker in stdout is the
+	// marker.
+	t.Run("codex not logged in (marker in stdout)", func(t *testing.T) {
+		c, _, _ := openFake(t, "codex", "",
+			"if [ \"$n\" -eq 1 ]; then\n"+
+				"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n"+
+				"  printf 'NO_TOOLS' > last-message.txt\n"+
+				"else\n"+
+				"  printf '{\"type\":\"error\",\"message\":\"Reconnecting... 2/5 (unexpected status 401 Unauthorized: ...)\"}\\n'\n"+
+				"  printf 'ERROR codex_api::websocket: failed to connect to Responses WebSocket' >&2\n"+
+				"  exit 1\nfi\n")
 		mustCheck(t, c)
 		_, err := c.Complete(context.Background(), "s", "u")
 		if !errors.Is(err, ErrNotLoggedIn) {

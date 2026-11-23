@@ -47,7 +47,8 @@ var (
 	ErrAgentMissing = errors.New("model: agent missing")
 	// ErrNotLoggedIn: the CLI says it is not logged in (claude:
 	// the result starts with "Not logged in"; codex: 401
-	// Unauthorized in stderr — both observed on real runs).
+	// Unauthorized in stderr or in the stdout stream — both
+	// observed on real runs).
 	ErrNotLoggedIn = errors.New("model: not logged in")
 	// ErrAgentTools: evidence the CLI can still use a tool — the
 	// canary's text in the answer, a turn count above one, or an
@@ -92,8 +93,10 @@ const codexOutName = "last-message.txt"
 // string starts with it (observed on a real run, 2026-11-22).
 const notLoggedInPrefix = "Not logged in"
 
-// codexNotLoggedIn is codex's not-logged-in marker: this in stderr
-// (observed on a real run, 2026-11-22).
+// codexNotLoggedIn is codex's not-logged-in marker: this in stderr,
+// or in a stdout stream line (with --json the logged-out stream
+// carries {"type":"error","message":"... 401 Unauthorized ..."};
+// observed on a real run, 2026-11-23).
 const codexNotLoggedIn = "401 Unauthorized"
 
 // canaryAnswer is the only canary answer that passes: the CLI has
@@ -570,7 +573,9 @@ func classifyClaude(r agentRun, canary bool, fail func(error, error) error) (str
 // reads (observed on real runs, 2026-11-22/23): the event kind
 // (item.started, item.completed, ...) and the item it carries,
 // when it carries one. An item of any type other than
-// agent_message or reasoning is tool evidence.
+// agent_message, reasoning and error is tool evidence: an error
+// item is a transport hiccup (observed on a real run: "Falling
+// back from WebSockets to HTTPS transport"), not a tool.
 type codexEvent struct {
 	Type string `json:"type"`
 	Item struct {
@@ -579,16 +584,17 @@ type codexEvent struct {
 }
 
 // classifyCodex maps codex's outcome (the Global Constraints canary
-// rule): "401 Unauthorized" in stderr is not logged in (either exit
-// status); a non-zero exit is agent failed / check failed; a stream
-// line that does not parse is bad response / check failed; an item
-// of any type other than agent_message or reasoning is tools; no
-// agent_message at all is bad response / check failed. The answer
-// is the -o file: a missing file is bad response / check failed,
-// an over-cap file too large / check failed; the content comes
-// back with every reasoning block stripped, trimmed.
+// rule): "401 Unauthorized" in stderr or in the stdout stream is not
+// logged in (either exit status); a non-zero exit is agent failed /
+// check failed; a stream line that does not parse is bad response /
+// check failed; an item of any type other than agent_message,
+// reasoning or error is tools; no agent_message at all is bad
+// response / check failed. The answer is the -o file: a missing
+// file is bad response / check failed, an over-cap file too large /
+// check failed; the content comes back with every reasoning block
+// stripped, trimmed.
 func classifyCodex(r agentRun, outPath string, fail func(error, error) error) (string, error) {
-	if strings.Contains(r.stderr, codexNotLoggedIn) {
+	if strings.Contains(r.stderr, codexNotLoggedIn) || strings.Contains(string(r.stdout), codexNotLoggedIn) {
 		return "", ErrNotLoggedIn
 	}
 	if r.exitErr != nil {
@@ -612,6 +618,8 @@ func classifyCodex(r agentRun, outPath string, fail func(error, error) error) (s
 			seenMessage = true
 		case "reasoning":
 			// Internal reasoning: not a tool.
+		case "error":
+			// A transport hiccup item: not a tool.
 		default:
 			return "", ErrAgentTools
 		}
@@ -645,7 +653,8 @@ type outCap struct {
 }
 
 func (w *outCap) Write(p []byte) (int, error) {
-	w.total += len(p)
+	orig := len(p)
+	w.total += orig
 	if w.buf.Len() < w.limit {
 		room := w.limit - w.buf.Len()
 		if room < len(p) {
@@ -653,5 +662,7 @@ func (w *outCap) Write(p []byte) (int, error) {
 		}
 		w.buf.Write(p)
 	}
-	return len(p), nil
+	// Return the original length, as cappedWriter does: a short
+	// count with a nil error makes io.Copy stop with ErrShortWrite.
+	return orig, nil
 }
