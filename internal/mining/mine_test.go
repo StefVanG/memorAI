@@ -189,7 +189,7 @@ func TestMineOffMakesNoRequest(t *testing.T) {
 		t.Fatalf("model.New(disabled) err = %v, want ErrDisabled", err)
 	}
 	_, err := Mine(context.Background(), d, cfg, nil, "", MineOptions{}, func() time.Time { return mineNow })
-	if err == nil || err.Error() != "mining is off: set model.enabled, model.base_url and model.model in config.json" {
+	if err == nil || err.Error() != "mining is off: run memorai setup model, or set model.enabled with model.base_url and model.model, or with model.agent, in config.json" {
 		t.Fatalf("Mine err = %v, want the exact off message", err)
 	}
 	if got := atomic.LoadInt32(&m.requests); got != 0 {

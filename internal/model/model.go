@@ -7,10 +7,11 @@
 // The safety rules this package enforces (design §8):
 //   - one request at a time — Complete is a single blocking POST;
 //     there is no concurrency;
-//   - the endpoint key is never stored or printed — it is read from
-//     the environment variable named by KeyEnv at request time, and an
-//     error carries the HTTP status, never the response body, never
-//     the key;
+//   - the endpoint key is never stored in the config nor printed —
+//     it comes from the environment variable named by KeyEnv or the
+//     first stdout line of the KeyCommand (phase 5b), resolved at most
+//     once per client, and an error carries the HTTP status, never the
+//     response body, never the key;
 //   - the client never follows a redirect, so a local endpoint cannot
 //     forward chat text to another host;
 //   - with allow_remote off, every dial checks that the endpoint
@@ -40,8 +41,10 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -58,6 +61,14 @@ var ErrDisabled = errors.New("model: disabled")
 // reading. The mining job stops the whole run on it: a slow local
 // model will only slow every later request too.
 var ErrTimeout = errors.New("model: timeout")
+
+// ErrKeyCommand is returned by Complete when the key command
+// (key_command, phase 5b) cannot be run or prints no key: the binary
+// is missing, the command fails or times out, or its first stdout
+// line is empty. The command's output is never part of the error.
+// The mining job stops the whole run on it: the later requests would
+// fail the same way.
+var ErrKeyCommand = errors.New("model: key command failed")
 
 // Sentinel errors Complete can return. Each carries the reason and
 // nothing about the response body or the key.
@@ -77,17 +88,20 @@ type statusErr struct{ code int }
 func (e *statusErr) Error() string { return fmt.Sprintf("model: status %d", e.code) }
 
 // Reason maps a model error to a fixed diagnostic code: timeout,
-// connection refused, http <status>, bad response, too large, other.
-// It never returns the raw error text (which Go's HTTP parser can
-// fill with fragments of a malformed response), so a stored or
-// printed reason stays a small, stable set. The parser's own invalid
-// codes are not model errors and are not remapped here.
+// key command failed, connection refused, http <status>, bad
+// response, too large, other. It never returns the raw error text
+// (which Go's HTTP parser can fill with fragments of a malformed
+// response), so a stored or printed reason stays a small, stable
+// set. The parser's own invalid codes are not model errors and are
+// not remapped here.
 func Reason(err error) string {
 	switch {
 	case err == nil:
 		return "other"
 	case errors.Is(err, ErrTimeout):
 		return "timeout"
+	case errors.Is(err, ErrKeyCommand):
+		return "key command failed"
 	case errors.Is(err, errConnRefused):
 		return "connection refused"
 	case errors.Is(err, errTooLarge):
@@ -100,6 +114,77 @@ func Reason(err error) string {
 		return fmt.Sprintf("http %d", se.code)
 	}
 	return "other"
+}
+
+// keyCommandTimeout is the kill deadline of the key command (phase
+// 5b): a keychain that hangs must not hang the run.
+const keyCommandTimeout = 30 * time.Second
+
+// keyCommandMaxOut caps the key command's stdout (phase 5b): the key
+// is its first line, and the rest of a longer output is discarded,
+// never kept (it may carry more than the key). 4 KiB.
+const keyCommandMaxOut = 4 << 10
+
+// cappedWriter keeps at most its limit of bytes and silently
+// discards the rest, so reading a capped stream never fails the
+// command.
+type cappedWriter struct {
+	buf  bytes.Buffer
+	left int
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if w.left > 0 {
+		n := len(p)
+		if n > w.left {
+			n = w.left
+		}
+		w.buf.Write(p[:n])
+		w.left -= n
+	}
+	return len(p), nil
+}
+
+// runKeyCommand runs the key command (phase 5b): no shell, the
+// user's environment unchanged, a 30 s deadline, stdout capped at
+// 4 KiB and stderr discarded — none of its output is ever kept. Its
+// first stdout line is the key; a missing binary, a non-zero exit,
+// or an empty first line is ErrKeyCommand and nothing else.
+func runKeyCommand(ctx context.Context, argv []string) (string, error) {
+	if _, err := exec.LookPath(argv[0]); err != nil {
+		return "", ErrKeyCommand
+	}
+	cctx, cancel := context.WithTimeout(ctx, keyCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
+	cmd.Env = os.Environ()
+	var out cappedWriter
+	out.left = keyCommandMaxOut
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return "", ErrKeyCommand
+	}
+	line := out.buf.String()
+	if i := strings.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	if key := strings.TrimSpace(line); key != "" {
+		return key, nil
+	}
+	return "", ErrKeyCommand
+}
+
+// ResolveKey returns the endpoint key: from key_command (run once,
+// bounded, fixed errors) or from key_env; "" when neither is set.
+// The client calls it once per lifetime; setup model reuses it.
+func ResolveKey(ctx context.Context, c store.ModelConfig) (string, error) {
+	if len(c.KeyCommand) > 0 {
+		return runKeyCommand(ctx, c.KeyCommand)
+	}
+	if c.KeyEnv != "" {
+		return os.Getenv(c.KeyEnv), nil
+	}
+	return "", nil
 }
 
 // maxResponseBytes caps the model response the client is willing to
@@ -181,12 +266,24 @@ func loopbackDialContext(ctx context.Context, network, addr string) (net.Conn, e
 }
 
 // Client is a chat client bound to one configured endpoint. It is
-// built by New from the config's model block; the endpoint key is read
-// from the environment on every request and is not held here.
+// built by New from the config's model block; the endpoint key is
+// resolved at most once, on the first request that needs it (the
+// environment variable named by KeyEnv, or the first stdout line of
+// the KeyCommand), and is then held on the client for its lifetime —
+// never in the config, never logged.
 type Client struct {
 	cfg      store.ModelConfig
 	http     *http.Client
 	requests int
+
+	// The resolved key, guarded by keyMu: at most one resolution
+	// per client (a keychain may ask for permission on every run,
+	// which would break unattended ones), and the key never leaves
+	// the process.
+	keyMu   sync.Mutex
+	keyDone bool
+	key     string
+	keyErr  error
 }
 
 // New builds a client for the model block c. It refuses, with
@@ -225,6 +322,20 @@ func (c *Client) Requests() int {
 	return c.requests
 }
 
+// resolveKey returns the endpoint key, running the key command at
+// most once per client: the key is kept on the client for its
+// lifetime (one mine run) and never logged.
+func (c *Client) resolveKey(ctx context.Context) (string, error) {
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+	if c.keyDone {
+		return c.key, c.keyErr
+	}
+	key, err := ResolveKey(ctx, c.cfg)
+	c.key, c.keyErr, c.keyDone = key, err, true
+	return key, err
+}
+
 // Complete sends one chat completion request — a system and a user
 // message — to <base_url>/chat/completions and returns the model's
 // message, stripped of every reasoning block and trimmed.
@@ -232,10 +343,10 @@ func (c *Client) Requests() int {
 // The request carries temperature 0 and stream false. The context
 // deadline is the block's timeout_seconds (when positive). Errors are
 // the fixed set mapped by Reason — model: status <n>, model: timeout,
-// model: response too large, model: connection refused, model: bad
-// response, model: request failed, model: endpoint not loopback,
-// model: redirect refused, model: no choices — never the response
-// body, never the key.
+// model: key command failed, model: response too large, model:
+// connection refused, model: bad response, model: request failed,
+// model: endpoint not loopback, model: redirect refused, model: no
+// choices — never the response body, never the key.
 func (c *Client) Complete(ctx context.Context, system, user string) (string, error) {
 	if c.cfg.TimeoutSeconds > 0 {
 		var cancel context.CancelFunc
@@ -262,11 +373,17 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 		return "", fmt.Errorf("model: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// The key is read at request time from the environment variable
-	// named by key_env; it is never stored on the client. An empty
-	// key_env (or an empty variable) sends no Authorization header.
-	if c.cfg.KeyEnv != "" {
-		if key := os.Getenv(c.cfg.KeyEnv); key != "" {
+	// The key is resolved at most once per client (the environment
+	// variable named by key_env, or the first stdout line of the key
+	// command) and never logged. It is checked before the request is
+	// sent, so a failing key command spends no request. An empty key
+	// sends no Authorization header.
+	if c.cfg.KeyEnv != "" || len(c.cfg.KeyCommand) > 0 {
+		key, err := c.resolveKey(ctx)
+		if err != nil {
+			return "", err
+		}
+		if key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
 		}
 	}

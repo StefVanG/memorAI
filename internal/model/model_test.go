@@ -618,3 +618,96 @@ func TestCompleteLoopbackAtDial(t *testing.T) {
 		})
 	}
 }
+
+// TestKeyCommandOncePerClient (phase 5b, task 1): the key command
+// runs once per client — its first stdout line becomes the
+// Authorization header of every request the client sends, and the
+// command itself sees exactly one run over the client's lifetime.
+func TestKeyCommandOncePerClient(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "counter")
+	script := filepath.Join(dir, "keycmd")
+	if err := os.WriteFile(script,
+		[]byte("#!/bin/sh\necho x >> "+counter+"\nprintf 'k-123\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write keycmd: %v", err)
+	}
+	t.Setenv("PATH", dir)
+
+	var mu sync.Mutex
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		respond(t, w, "ok")
+	}))
+	defer srv.Close()
+
+	c := newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: srv.URL, Model: "m",
+		KeyCommand: []string{"keycmd"}, TimeoutSeconds: 30,
+	})
+	for i := 0; i < 2; i++ {
+		if _, err := c.Complete(context.Background(), "s", "u"); err != nil {
+			t.Fatalf("Complete %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) != 2 || auths[0] != "Bearer k-123" || auths[1] != "Bearer k-123" {
+		t.Errorf("Authorization headers = %v, want Bearer k-123 twice", auths)
+	}
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("read counter: %v", err)
+	}
+	if n := strings.Count(string(data), "\n"); n != 1 {
+		t.Errorf("the key command ran %d time(s), want 1 (once per client)", n)
+	}
+}
+
+// TestKeyCommandFailureFixed (phase 5b, task 1): a key command that
+// fails, or whose first stdout line is empty, is the fixed error
+// ErrKeyCommand (Reason "key command failed") — its output appears
+// in no error, and the endpoint sees no request.
+func TestKeyCommandFailureFixed(t *testing.T) {
+	const canary = "SECRETCANARY-77"
+	dir := t.TempDir()
+	script := filepath.Join(dir, "keycmd")
+	t.Setenv("PATH", dir)
+
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		respond(t, w, "ok")
+	}))
+	defer srv.Close()
+
+	for name, body := range map[string]string{
+		"non-zero exit with output": "#!/bin/sh\necho " + canary + "\necho " + canary + " >&2\nexit 1\n",
+		"empty first line":          "#!/bin/sh\nprintf '\\n'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+				t.Fatalf("write keycmd: %v", err)
+			}
+			c := newClient(t, store.ModelConfig{
+				Enabled: true, BaseURL: srv.URL, Model: "m",
+				KeyCommand: []string{"keycmd"}, TimeoutSeconds: 30,
+			})
+			_, err := c.Complete(context.Background(), "s", "u")
+			if !errors.Is(err, ErrKeyCommand) {
+				t.Fatalf("Complete error = %v, want ErrKeyCommand", err)
+			}
+			if code := Reason(err); code != "key command failed" {
+				t.Errorf("Reason = %q, want key command failed (error %v)", code, err)
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Errorf("error %q carries the command output", err)
+			}
+		})
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Errorf("the endpoint saw %d request(s), want 0", got)
+	}
+}

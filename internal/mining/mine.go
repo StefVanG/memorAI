@@ -55,7 +55,7 @@ const consecutiveFailureStop = 3
 // ErrMiningOff is what Mine reports when the model block is disabled
 // or incomplete: no client was built, so no request was made, by
 // design. The CLI prints it verbatim and exits 1.
-var ErrMiningOff = errors.New("mining is off: set model.enabled, model.base_url and model.model in config.json")
+var ErrMiningOff = errors.New("mining is off: run memorai setup model, or set model.enabled with model.base_url and model.model, or with model.agent, in config.json")
 
 // ErrMineBusy is what a second run gets while the first holds the
 // lock: it exits at once and sends nothing.

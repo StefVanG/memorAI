@@ -2046,7 +2046,7 @@ func TestMineCLI(t *testing.T) {
 	if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 1 {
 		t.Fatalf("mine exited %d, want 1: %s%s", rc, out.String(), errOut.String())
 	}
-	want := "mining is off: set model.enabled, model.base_url and model.model in config.json\n"
+	want := "mining is off: run memorai setup model, or set model.enabled with model.base_url and model.model, or with model.agent, in config.json\n"
 	if out.String() != want {
 		t.Errorf("mine off output = %q, want %q", out.String(), want)
 	}

@@ -508,3 +508,125 @@ func TestLoadConfigFileSourcesDoNotAliasDefaults(t *testing.T) {
 		t.Errorf("DefaultMemoryFiles = %v after the load, want the untouched 6-entry default", DefaultMemoryFiles)
 	}
 }
+
+// TestModelConfigAgentRules (phase 5b, task 1): agent names the CLI
+// that carries the windows (the verified ones: claude, codex) and the
+// key rules — agent with base_url, and key_env with key_command, are
+// refused even when the block is disabled; a disabled block is
+// otherwise never an error; a key_command argument that looks like a
+// credential is refused at read, enabled or not.
+func TestModelConfigAgentRules(t *testing.T) {
+	home := t.TempDir()
+	write := func(body string) {
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+	}
+
+	// Accepted: the two verified agents; the model name is optional
+	// for an agent block, and the numeric defaults still apply.
+	for name, body := range map[string]string{
+		"claude":        `{"model":{"enabled":true,"agent":"claude"}}`,
+		"codex + model": `{"model":{"enabled":true,"agent":"codex","model":"x"}}`,
+	} {
+		write(body)
+		cfg, err := LoadConfig(home)
+		if err != nil {
+			t.Errorf("%s: LoadConfig: %v, want it to load", name, err)
+			continue
+		}
+		if !cfg.Model.Enabled || cfg.Model.BaseURL != "" {
+			t.Errorf("%s: Model = %+v, want the enabled agent block as written", name, cfg.Model)
+		}
+		if cfg.Model.TimeoutSeconds != 300 || cfg.Model.WindowChars != 24000 || cfg.Model.MaxWindows != 12 {
+			t.Errorf("%s: defaults = %d/%d/%d, want 300/24000/12", name,
+				cfg.Model.TimeoutSeconds, cfg.Model.WindowChars, cfg.Model.MaxWindows)
+		}
+	}
+
+	// Refused, each error naming the rule it breaks.
+	for _, tc := range []struct{ name, body, want string }{
+		{"agent not claude or codex",
+			`{"model":{"enabled":true,"agent":"gemini"}}`,
+			"model.agent must be claude or codex"},
+		{"agent and base_url",
+			`{"model":{"enabled":true,"agent":"claude","base_url":"http://127.0.0.1:8080/v1"}}`,
+			"model.agent and model.base_url cannot both be set"},
+		{"agent and key_env",
+			`{"model":{"enabled":true,"agent":"claude","key_env":"MY_KEY"}}`,
+			"model.agent takes no key"},
+		{"agent and key_command",
+			`{"model":{"enabled":true,"agent":"claude","key_command":["security"]}}`,
+			"model.agent takes no key"},
+		{"key_env and key_command",
+			`{"model":{"enabled":true,"base_url":"http://127.0.0.1:8080/v1","model":"m","key_env":"MY_KEY","key_command":["security"]}}`,
+			"model.key_env and model.key_command cannot both be set"},
+		{"key_command is an empty list",
+			`{"model":{"enabled":true,"base_url":"http://127.0.0.1:8080/v1","model":"m","key_command":[]}}`,
+			"model.key_command must name a command"},
+		{"key_command names no command",
+			`{"model":{"enabled":true,"base_url":"http://127.0.0.1:8080/v1","model":"m","key_command":[""]}}`,
+			"model.key_command must name a command"},
+	} {
+		write(tc.body)
+		_, err := LoadConfig(home)
+		if err == nil {
+			t.Errorf("%s: LoadConfig accepted the block", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %q does not name the rule %q", tc.name, err.Error(), tc.want)
+		}
+	}
+
+	// A key_command argument that looks like a credential is refused
+	// at read, enabled or not: the key the command prints is not a
+	// key the config stores.
+	cred := "sk-" + "synthetic1234567890abcdef"
+	for name, body := range map[string]string{
+		"enabled key_command credential":  `{"model":{"enabled":true,"base_url":"http://127.0.0.1:8080/v1","model":"m","key_command":["security","-w","` + cred + `"]}}`,
+		"disabled key_command credential": `{"model":{"enabled":false,"key_command":["` + cred + `"]}}`,
+	} {
+		write(body)
+		_, err := LoadConfig(home)
+		if err == nil {
+			t.Errorf("%s: LoadConfig accepted a key_command holding a credential", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "model.key_command must not hold a credential") {
+			t.Errorf("%s: error %q does not name the credential rule", name, err.Error())
+		}
+	}
+
+	// A disabled block is checked only for the two exclusions, which
+	// are refused even when disabled; the rest is never an error.
+	for _, tc := range []struct{ name, body, want string }{
+		{"disabled: agent and base_url",
+			`{"model":{"enabled":false,"agent":"claude","base_url":"http://127.0.0.1:8080/v1"}}`,
+			"model.agent and model.base_url cannot both be set"},
+		{"disabled: key_env and key_command",
+			`{"model":{"enabled":false,"key_env":"MY_KEY","key_command":["security"]}}`,
+			"model.key_env and model.key_command cannot both be set"},
+	} {
+		write(tc.body)
+		_, err := LoadConfig(home)
+		if err == nil {
+			t.Errorf("%s: LoadConfig accepted the block", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error %q does not name the rule %q", tc.name, err.Error(), tc.want)
+		}
+	}
+	for name, body := range map[string]string{
+		"disabled: unknown agent":     `{"model":{"enabled":false,"agent":"gemini"}}`,
+		"disabled: agent and key_env": `{"model":{"enabled":false,"agent":"claude","key_env":"MY_KEY"}}`,
+		"disabled: key_command empty": `{"model":{"enabled":false,"key_command":[]}}`,
+		"disabled: bogus values":      `{"model":{"enabled":false,"base_url":"nope","timeout_seconds":5}}`,
+	} {
+		write(body)
+		if _, err := LoadConfig(home); err != nil {
+			t.Errorf("%s: LoadConfig: %v, want it to load", name, err)
+		}
+	}
+}

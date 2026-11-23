@@ -22,6 +22,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/secrets"
 )
 
 // Config holds the user-tunable settings stored in config.json.
@@ -171,11 +172,13 @@ type HistoryRoot struct {
 
 // ModelConfig is the config's model block (key model, phase 3,
 // task 1): the local, OpenAI-compatible endpoint the mining job may
-// send bounded, secret-cleaned windows to. Every field is optional;
+// send bounded, secret-cleaned windows to — or, with Agent set, the
+// agent CLI that carries them (phase 5b). Every field is optional;
 // a zero value is a disabled block, so a config without the key is
-// unchanged by this phase. The endpoint key is never a field:
-// KeyEnv names the environment variable the client reads at request
-// time, so the key is neither stored in the config nor printable.
+// unchanged. The key is never a stored field: KeyEnv names the
+// environment variable read at request time, and KeyCommand names
+// the command whose first stdout line is the key, so the key itself
+// is neither stored in the config nor printable.
 //
 // Defaults (applied at config read, only when enabled):
 // TimeoutSeconds 300, WindowChars 24000, MaxWindows 12. The ranges
@@ -184,14 +187,35 @@ type HistoryRoot struct {
 // session may use; a longer session is skipped (reason too long),
 // counted and shown, never cut silently.
 type ModelConfig struct {
-	Enabled        bool   `json:"enabled"`
-	BaseURL        string `json:"base_url"`
-	Model          string `json:"model"`
-	KeyEnv         string `json:"key_env"`
-	AllowRemote    bool   `json:"allow_remote"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	WindowChars    int    `json:"window_chars"`
-	MaxWindows     int    `json:"max_windows"`
+	Enabled bool   `json:"enabled"`
+	BaseURL string `json:"base_url"`
+	Model   string `json:"model"`
+	KeyEnv  string `json:"key_env"`
+	// Agent names the agent CLI that carries the windows when there
+	// is no endpoint (phase 5b): "claude" or "codex" — the verified
+	// ones only, each added by an addendum after a real-run
+	// lockdown check. Empty (the default) means the endpoint.
+	Agent string `json:"agent"`
+	// KeyCommand is the command (an argument list, run without a
+	// shell) whose first stdout line is the endpoint key (phase
+	// 5b): it is run once per client, bounded, and any failure — a
+	// missing binary, a non-zero exit, an empty first line — is the
+	// fixed error "key command failed", never its output. An
+	// argument that looks like a credential is a config error: the
+	// key the command prints is not a key the config stores.
+	KeyCommand     []string `json:"key_command"`
+	AllowRemote    bool     `json:"allow_remote"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	WindowChars    int      `json:"window_chars"`
+	MaxWindows     int      `json:"max_windows"`
+}
+
+// AgentRunDir is the folder under the data home the agent transport
+// runs the CLI in (phase 5b): one fixed working folder, emptied
+// before every call, so no repo instruction files are in reach and
+// the run's own sessions are recognisable and skipped by pass 1.
+func AgentRunDir(home string) string {
+	return filepath.Join(home, "agent-run")
 }
 
 // defaultPass2AgentMarkers are the built-in pass-2 agent-turn markers
@@ -751,15 +775,34 @@ func LoadConfig(home string) (Config, error) {
 }
 
 // normalizeModel applies the model block's defaults and validates it
-// (phase 3, task 1). A disabled block is returned unchanged — it is
-// never an error, so an absent or off block keeps the config loading
-// exactly as before. When enabled: a zero numeric field keeps its
-// built-in default; an out-of-range one, a non-http(s) base_url, or a
-// base_url whose host is not loopback without allow_remote, is a
-// config error naming the key (design §8: a remote endpoint would
-// receive private chat content, so it is an explicit opt-in, never a
-// default).
+// (phase 3, task 1; agent and key_command, phase 5b). The exclusions
+// — agent with base_url, key_env with key_command — and a key_command
+// argument that looks like a credential are refused whether the block
+// is enabled or not: the block carries one transport and one way to
+// the key, and the key the command prints is not a key the config
+// stores. Everything else is checked only when enabled, so an absent
+// or off block keeps the config loading exactly as before. When
+// enabled: a zero numeric field keeps its built-in default; an
+// out-of-range one, a non-http(s) base_url, or a base_url whose host
+// is not loopback without allow_remote, is a config error naming the
+// key (design §8: a remote endpoint would receive private chat
+// content, so it is an explicit opt-in, never a default). An agent
+// block (agent set) skips the URL checks: the CLI is looked up on
+// PATH at request time, and the model name is optional (the CLI's
+// default is used).
 func normalizeModel(m ModelConfig) (ModelConfig, error) {
+	// The exclusions and the credential check run enabled or not.
+	if m.Agent != "" && m.BaseURL != "" {
+		return m, fmt.Errorf("memorai: config.json: model.agent and model.base_url cannot both be set")
+	}
+	if m.KeyEnv != "" && m.KeyCommand != nil && len(m.KeyCommand) > 0 {
+		return m, fmt.Errorf("memorai: config.json: model.key_env and model.key_command cannot both be set")
+	}
+	for _, a := range m.KeyCommand {
+		if secrets.Contains(a) {
+			return m, fmt.Errorf("memorai: config.json: model.key_command must not hold a credential")
+		}
+	}
 	if !m.Enabled {
 		return m, nil
 	}
@@ -782,6 +825,24 @@ func normalizeModel(m ModelConfig) (ModelConfig, error) {
 	}
 	if m.MaxWindows < 1 || m.MaxWindows > 100 {
 		return m, fmt.Errorf("memorai: config.json: model.max_windows must be between 1 and 100")
+	}
+	if m.Agent != "" {
+		// The agent path: the verified CLIs only (each is added by
+		// an addendum after a real-run lockdown check), and the
+		// agent takes no key — its login is the subscription's.
+		if m.Agent != "claude" && m.Agent != "codex" {
+			return m, fmt.Errorf("memorai: config.json: model.agent must be claude or codex")
+		}
+		if m.KeyEnv != "" || (m.KeyCommand != nil && len(m.KeyCommand) > 0) {
+			return m, fmt.Errorf("memorai: config.json: model.agent takes no key")
+		}
+		return m, nil
+	}
+	// The endpoint path: today's checks plus the key rules. An
+	// explicit key_command must name a command: an empty list (or a
+	// blank first argument) would resolve no key at request time.
+	if m.KeyCommand != nil && (len(m.KeyCommand) == 0 || m.KeyCommand[0] == "") {
+		return m, fmt.Errorf("memorai: config.json: model.key_command must name a command")
 	}
 	u, err := url.Parse(m.BaseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
