@@ -25,9 +25,17 @@
 // malformed response in its text, and a stored reason must not carry
 // model output.
 //
+// With phase 5b the client has a second transport (Open, agent.go):
+// the agent CLI the user is already logged into (claude or codex),
+// run once per request with every tool and hook off, the prompt on
+// stdin, and a canary check before the first request of each run.
+// The fixed-diagnostic rule is the same: no CLI output, no key
+// command output, no model text in any error or stored reason.
+//
 // The model's output is a candidate, never a fact: the caller (the
 // mining job) cleans it, cites the session lines itself, and proposes
-// it for review. This package only moves text to the endpoint and back.
+// it for review. This package only moves text to the endpoint — or
+// to the agent CLI — and back.
 package model
 
 import (
@@ -88,12 +96,13 @@ type statusErr struct{ code int }
 func (e *statusErr) Error() string { return fmt.Sprintf("model: status %d", e.code) }
 
 // Reason maps a model error to a fixed diagnostic code: timeout,
-// key command failed, connection refused, http <status>, bad
-// response, too large, other. It never returns the raw error text
-// (which Go's HTTP parser can fill with fragments of a malformed
-// response), so a stored or printed reason stays a small, stable
-// set. The parser's own invalid codes are not model errors and are
-// not remapped here.
+// key command failed, not logged in, agent can use tools, agent
+// check failed, agent failed, agent missing, connection refused,
+// http <status>, bad response, too large, other. It never returns
+// the raw error text (which Go's HTTP parser can fill with
+// fragments of a malformed response), so a stored or printed reason
+// stays a small, stable set. The parser's own invalid codes are not
+// model errors and are not remapped here.
 func Reason(err error) string {
 	switch {
 	case err == nil:
@@ -102,6 +111,16 @@ func Reason(err error) string {
 		return "timeout"
 	case errors.Is(err, ErrKeyCommand):
 		return "key command failed"
+	case errors.Is(err, ErrNotLoggedIn):
+		return "not logged in"
+	case errors.Is(err, ErrAgentTools):
+		return "agent can use tools"
+	case errors.Is(err, ErrAgentCheck):
+		return "agent check failed"
+	case errors.Is(err, ErrAgentFailed):
+		return "agent failed"
+	case errors.Is(err, ErrAgentMissing):
+		return "agent missing"
 	case errors.Is(err, errConnRefused):
 		return "connection refused"
 	case errors.Is(err, errTooLarge):
@@ -265,8 +284,9 @@ func loopbackDialContext(ctx context.Context, network, addr string) (net.Conn, e
 	return nil, lastErr
 }
 
-// Client is a chat client bound to one configured endpoint. It is
-// built by New from the config's model block; the endpoint key is
+// Client is a chat client bound to one configured transport: an
+// OpenAI-compatible endpoint (New), or, with phase 5b, the agent
+// CLI named by the block (Open, agent.go). The endpoint key is
 // resolved at most once, on the first request that needs it (the
 // environment variable named by KeyEnv, or the first stdout line of
 // the KeyCommand), and is then held on the client for its lifetime —
@@ -275,6 +295,11 @@ type Client struct {
 	cfg      store.ModelConfig
 	http     *http.Client
 	requests int
+
+	// agent carries the windows through the agent CLI instead of
+	// the endpoint (phase 5b, task 2): non-nil when the block
+	// names an Agent. Open builds it; New never does.
+	agent *agentTransport
 
 	// The resolved key, guarded by keyMu: at most one resolution
 	// per client (a keychain may ask for permission on every run,
@@ -346,8 +371,14 @@ func (c *Client) resolveKey(ctx context.Context) (string, error) {
 // model: key command failed, model: response too large, model:
 // connection refused, model: bad response, model: request failed,
 // model: endpoint not loopback, model: redirect refused, model: no
-// choices — never the response body, never the key.
+// choices — never the response body, never the key. An agent client
+// (phase 5b) returns the agent's fixed set instead — not logged in,
+// agent can use tools, agent check failed, agent failed, timeout —
+// never the CLI's output; Check must have passed first.
 func (c *Client) Complete(ctx context.Context, system, user string) (string, error) {
+	if c.agent != nil {
+		return c.agentComplete(ctx, system, user)
+	}
 	if c.cfg.TimeoutSeconds > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(c.cfg.TimeoutSeconds)*time.Second)
