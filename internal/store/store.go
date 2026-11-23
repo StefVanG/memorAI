@@ -7,6 +7,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/history"
@@ -526,6 +528,104 @@ func writeConfig(path string, v any) error {
 	return nil
 }
 
+// SetModelTransport writes the transport fields of t into the
+// home's config.json: enabled true, plus base_url, agent, model,
+// key_env and key_command — an empty field removed. Every other
+// config key, and the model block's tuning fields (timeout_seconds,
+// window_chars, max_windows, allow_remote), are kept as the stored
+// raw JSON, untouched. The proposed bytes are validated with the
+// same strict parser LoadConfig uses (parseConfig) BEFORE anything
+// is written: an invalid result is an error and nothing changes —
+// no new bytes, no backup. Then it writes config.json.bak-
+// <YYYYMMDD-HHMMSS> (the old bytes, mode 0600) and replaces
+// config.json atomically (temp file + rename, mode kept). It
+// returns the backup path.
+func SetModelTransport(home string, t ModelConfig, now time.Time) (string, error) {
+	cfgPath := filepath.Join(home, "config.json")
+	old, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return "", fmt.Errorf("memorai: read config.json: %w", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(old, &top); err != nil {
+		return "", fmt.Errorf("memorai: parse config.json: %w", err)
+	}
+	// The old model block as raw JSON: its tuning fields (and every
+	// field this write does not name) survive the replace. A
+	// missing or non-object block starts empty.
+	block := map[string]json.RawMessage{}
+	if raw, ok := top["model"]; ok {
+		var b map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &b); err == nil {
+			block = b
+		}
+	}
+	for _, key := range []string{"enabled", "base_url", "agent", "model", "key_env", "key_command"} {
+		delete(block, key)
+	}
+	block["enabled"] = json.RawMessage("true")
+	add := func(key string, v any) error {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("memorai: encode model.%s: %w", key, err)
+		}
+		block[key] = raw
+		return nil
+	}
+	if t.BaseURL != "" {
+		if err := add("base_url", t.BaseURL); err != nil {
+			return "", err
+		}
+	}
+	if t.Agent != "" {
+		if err := add("agent", t.Agent); err != nil {
+			return "", err
+		}
+	}
+	if t.Model != "" {
+		if err := add("model", t.Model); err != nil {
+			return "", err
+		}
+	}
+	if t.KeyEnv != "" {
+		if err := add("key_env", t.KeyEnv); err != nil {
+			return "", err
+		}
+	}
+	if len(t.KeyCommand) > 0 {
+		if err := add("key_command", t.KeyCommand); err != nil {
+			return "", err
+		}
+	}
+	rawBlock, err := json.Marshal(block)
+	if err != nil {
+		return "", fmt.Errorf("memorai: encode model: %w", err)
+	}
+	top["model"] = rawBlock
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(top); err != nil {
+		return "", fmt.Errorf("memorai: encode config.json: %w", err)
+	}
+	// The validation gate: the same strict parser as the read. A
+	// result that would not load is not written.
+	if _, err := parseConfig(buf.Bytes()); err != nil {
+		return "", err
+	}
+	// The backup, then the atomic replace.
+	bak := filepath.Join(home, "config.json.bak-"+now.Format("20060102-150405"))
+	if err := os.WriteFile(bak, old, 0o600); err != nil {
+		return "", fmt.Errorf("memorai: write config backup: %w", err)
+	}
+	// json.RawMessage marshals as its exact bytes: the validated
+	// content goes in, not a re-marshal.
+	if err := writeConfig(cfgPath, json.RawMessage(buf.Bytes())); err != nil {
+		return "", err
+	}
+	return bak, nil
+}
+
 // LoadConfig reads config.json from the data home. Fields absent from
 // the file keep their defaults. Decoding is strict: an unknown or
 // removed key is an error naming the key (and the keys the phase-0
@@ -545,6 +645,18 @@ func LoadConfig(home string) (Config, error) {
 	if err != nil {
 		return cfg, fmt.Errorf("memorai: read config.json: %w", err)
 	}
+	return parseConfig(data)
+}
+
+// parseConfig runs the strict parse and every validation of
+// config.json's bytes: the unknown-key check, the strict decode
+// over the defaults, the path expansions, the adapter, marker and
+// caps checks, the model block's normalization, the probe syntax
+// and the file-source patterns. LoadConfig reads the home's file
+// and hands its bytes here; SetModelTransport validates its
+// proposed bytes with the same parser before anything is written.
+func parseConfig(data []byte) (Config, error) {
+	cfg := defaultConfig()
 	// The key set is checked before the strict decode so the error
 	// can name the offending key and the removed keys it may be.
 	var keySet map[string]json.RawMessage
@@ -700,10 +812,11 @@ func LoadConfig(home string) (Config, error) {
 	// The model block (phase 3, task 1): validated and defaulted only
 	// when enabled — a disabled (or absent) block is never an error,
 	// so a config without the key loads exactly as before.
-	cfg.Model, err = normalizeModel(cfg.Model)
+	nm, err := normalizeModel(cfg.Model)
 	if err != nil {
 		return cfg, err
 	}
+	cfg.Model = nm
 	// probes: the syntax of the allowlist (phase 2, task 6) is
 	// checked at config read, and every error names the fact.
 	// Whether the exec exists is not checked here: a config from

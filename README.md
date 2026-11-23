@@ -1064,6 +1064,25 @@ batch's candidates (`memorai pending --mined`, the quotes are
 memorAI's own), then lift the hold with `memorai mine clear <id>` —
 one audited write, an id that is not a stored batch is refused.
 
+**Setup.** `memorai setup model` fills in this block for you: it
+probes the known local endpoints in order (oMLX, Ollama and LM
+Studio, on `127.0.0.1` ports `8000`, `11434` and `1234`, one `GET
+/v1/models` within 2 s each, loopback only, no redirects), and
+when none answers it falls back to the agent CLIs on PATH —
+`claude` then `codex`, each canary-checked the way `mine` checks
+it. An endpoint that needs a key asks for it interactively: the
+key's source (an environment variable name, or a command whose
+first line is the key — the key itself is only used in one keyed
+`GET /v1/models` and is never stored or printed), then the
+server's model list by number. The proposed block is printed and
+written only after your `y`. The write keeps every other config
+key and the block's tuning fields, saves the old `config.json`
+beside it as `config.json.bak-<YYYYMMDD-HHMMSS>`, and replaces the
+file atomically (temp file + rename). `--yes` writes without
+asking (the endpoint must then need no key and list a single
+model); `--model NAME` skips the numbered choice; over an existing
+enabled block, `--replace` is required.
+
 ## Secrets
 
 Values matching a secret pattern (PEM keys, cloud and platform

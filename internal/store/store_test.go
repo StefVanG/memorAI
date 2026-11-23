@@ -1,11 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // runGit runs git in dir with the system config disabled. It is test
@@ -627,6 +629,132 @@ func TestModelConfigAgentRules(t *testing.T) {
 		write(body)
 		if _, err := LoadConfig(home); err != nil {
 			t.Errorf("%s: LoadConfig: %v, want it to load", name, err)
+		}
+	}
+}
+
+// TestSetupModelKeepsOtherKeys pins what `setup model` may touch:
+// the transport fields of the model block. Every other config key
+// (here roots, repo_names, private_terms) and the block's tuning
+// fields (timeout_seconds, max_windows) survive the replace, the
+// old transport is gone, and the backup file holds the old bytes.
+func TestSetupModelKeepsOtherKeys(t *testing.T) {
+	home := t.TempDir()
+	old := []byte(`{
+  "roots": ["~/code"],
+  "repo_names": {"~/Sites": "sites"},
+  "private_terms": ["acme"],
+  "model": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:9999/v1",
+    "model": "old-model",
+    "key_env": "OLD_KEY",
+    "timeout_seconds": 600,
+    "max_windows": 20
+  }
+}
+`)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), old, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	bak, err := SetModelTransport(home, ModelConfig{Enabled: true, Agent: "claude"}, time.Now())
+	if err != nil {
+		t.Fatalf("SetModelTransport: %v", err)
+	}
+
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig after the replace: %v", err)
+	}
+	// The other keys, unchanged.
+	userHome, _ := os.UserHomeDir()
+	wantRoots := []string{filepath.Join(userHome, "code")}
+	if len(cfg.Roots) != 1 || cfg.Roots[0] != wantRoots[0] {
+		t.Errorf("Roots = %v, want %v (unchanged)", cfg.Roots, wantRoots)
+	}
+	wantName := filepath.Join(userHome, "Sites")
+	if len(cfg.RepoNames) != 1 || cfg.RepoNames[wantName] != "sites" {
+		t.Errorf("RepoNames = %v, want %s -> sites (unchanged)", cfg.RepoNames, wantName)
+	}
+	if len(cfg.PrivateTerms) != 1 || cfg.PrivateTerms[0] != "acme" {
+		t.Errorf("PrivateTerms = %v, want [acme] (unchanged)", cfg.PrivateTerms)
+	}
+	// The transport fields: the new agent written, the old endpoint
+	// gone.
+	if !cfg.Model.Enabled || cfg.Model.Agent != "claude" {
+		t.Errorf("Model = %+v, want the enabled claude agent block", cfg.Model)
+	}
+	if cfg.Model.BaseURL != "" || cfg.Model.Model != "" || cfg.Model.KeyEnv != "" {
+		t.Errorf("Model = %+v, want the old endpoint transport removed", cfg.Model)
+	}
+	// The block's tuning fields, kept.
+	if cfg.Model.TimeoutSeconds != 600 {
+		t.Errorf("TimeoutSeconds = %d, want 600 (the tuning survived)", cfg.Model.TimeoutSeconds)
+	}
+	if cfg.Model.MaxWindows != 20 {
+		t.Errorf("MaxWindows = %d, want 20 (the tuning survived)", cfg.Model.MaxWindows)
+	}
+	if cfg.Model.WindowChars != 24000 {
+		t.Errorf("WindowChars = %d, want the 24000 default", cfg.Model.WindowChars)
+	}
+	// The backup holds the old bytes, key by key.
+	b, err := os.ReadFile(bak)
+	if err != nil {
+		t.Fatalf("read the backup %s: %v", bak, err)
+	}
+	if !bytes.Equal(b, old) {
+		t.Errorf("the backup differs from the old config:\n--- backup ---\n%s\n--- old ---\n%s", b, old)
+	}
+}
+
+// TestSetupModelRejectsInvalid pins the order of operations: the
+// proposed bytes are validated with the same strict parser LoadConfig
+// uses before anything is written, so an invalid transport is an
+// error and the home is untouched — no new bytes, no new mtime, no
+// backup.
+func TestSetupModelRejectsInvalid(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.json")
+	old := []byte(`{"model":{"enabled":true,"base_url":"http://127.0.0.1:9999/v1","model":"m"}}
+`)
+	if err := os.WriteFile(cfgPath, old, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	fiBefore, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat config.json: %v", err)
+	}
+
+	_, err = SetModelTransport(home, ModelConfig{Enabled: true, Agent: "gemini"}, time.Now())
+	if err == nil {
+		t.Fatal("SetModelTransport accepted agent gemini")
+	}
+	if !strings.Contains(err.Error(), "model.agent must be claude or codex") {
+		t.Errorf("error %q does not name the rule", err)
+	}
+
+	b, rerr := os.ReadFile(cfgPath)
+	if rerr != nil {
+		t.Fatalf("read config.json: %v", rerr)
+	}
+	if !bytes.Equal(b, old) {
+		t.Errorf("config.json changed:\n%s", b)
+	}
+	fiAfter, serr := os.Stat(cfgPath)
+	if serr != nil {
+		t.Fatalf("stat config.json: %v", serr)
+	}
+	if !fiBefore.ModTime().Equal(fiAfter.ModTime()) {
+		t.Errorf("config.json mtime changed (%s -> %s)", fiBefore.ModTime(), fiAfter.ModTime())
+	}
+	entries, derr := os.ReadDir(home)
+	if derr != nil {
+		t.Fatalf("read the home: %v", derr)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "config.json.bak-") {
+			t.Errorf("a backup was created: %s", e.Name())
 		}
 	}
 }

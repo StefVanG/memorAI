@@ -17,6 +17,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -267,6 +269,7 @@ Usage:
   memorai session-start
   memorai mcp
   memorai setup <agent>
+  memorai setup model [--yes] [--model NAME] [--replace]
   memorai guard <repo>
   memorai history survey
   memorai backfill [--max N]
@@ -2022,12 +2025,16 @@ func executablePath() (string, error) {
 // fallback for agents that ignore server instructions (design §3) —
 // and, when the agent has one, the extra step its unattended review
 // needs (codex: the tool approvals in Codex's own config). It
-// prints, never writes, and reads no data home.
+// prints, never writes, and reads no data home. The model
+// subcommand writes the data home's model block (phase 5b, task 4).
 func runSetup(rest []string, stdout, stderr io.Writer) int {
+	if len(rest) > 0 && rest[0] == "model" {
+		return runSetupModel(rest[1:], stdout, stderr)
+	}
 	fs := newFlagSet("setup", stderr)
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai setup <claude-code|codex|qwen-code>")
+		return usageErr(stderr, "usage: memorai setup <claude-code|codex|qwen-code|model>")
 	}
 	agent, ok := setupAgents[pos[0]]
 	if !ok {
@@ -2043,6 +2050,411 @@ func runSetup(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "\n%s\n", agent.reviewHint)
 	}
 	return 0
+}
+
+// --- setup model ---
+
+// setupServers are the local endpoints setup model probes, in
+// order: the known local servers and their ports, each served under
+// /v1 on loopback. A package var so the tests point one entry at a
+// fixture port.
+var setupServers = []struct {
+	Name string
+	Port int
+}{{"oMLX", 8000}, {"Ollama", 11434}, {"LM Studio", 1234}}
+
+// setupStdin is the interactive input of setup model (the key
+// source, the key value, the model number, the confirmation). A
+// package var so the tests point it at a fixed reader.
+var setupStdin io.Reader = os.Stdin
+
+// setupProbeTimeout bounds each endpoint probe: a server that does
+// not answer in 2 s is treated as absent (the probe is a
+// reachability check, not a health check).
+const setupProbeTimeout = 2 * time.Second
+
+// setupProbe is the probe's HTTP client: loopback-only dials, no
+// redirects, bounded.
+var setupProbe = newSetupProbeClient()
+
+func newSetupProbeClient() *http.Client {
+	c := &http.Client{
+		Timeout:   setupProbeTimeout,
+		Transport: &http.Transport{Proxy: nil, DialContext: setupLoopbackDial},
+	}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errors.New("memorai: setup model: the endpoint redirected")
+	}
+	return c
+}
+
+// setupLoopbackDial dials only loopback addresses (the same rule
+// model.New applies with allow_remote off): the probe targets are
+// built by the client as 127.0.0.1:port, and anything else is
+// refused before a connection is made.
+func setupLoopbackDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil, errors.New("memorai: setup model: the probe address is not loopback")
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+}
+
+// setupParseModelList reads an OpenAI-compatible /models body and
+// returns its model names (an unparseable or empty list is nil).
+func setupParseModelList(body []byte) []string {
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil
+	}
+	var ids []string
+	for _, m := range list.Data {
+		if m.ID != "" {
+			ids = append(ids, m.ID)
+		}
+	}
+	return ids
+}
+
+// setupProbeEndpoint does one bounded GET of <base>/models and
+// reports the server: absent (no answer, another status, or a body
+// that is not a model list), present without a key (the list), or
+// present behind a key (a 401).
+func setupProbeEndpoint(base string) (models []string, needsKey, ok bool) {
+	req, err := http.NewRequest(http.MethodGet, base+"/models", nil)
+	if err != nil {
+		return nil, false, false
+	}
+	resp, err := setupProbe.Do(req)
+	if err != nil {
+		return nil, false, false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, false, false
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if ids := setupParseModelList(body); len(ids) > 0 {
+			return ids, false, true
+		}
+		return nil, false, false
+	case http.StatusUnauthorized:
+		return nil, true, true
+	}
+	return nil, false, false
+}
+
+// setupKeyedModels does the key's single GET /v1/models and returns
+// its model list, or nil when the server refuses the key (a 401) or
+// does not answer with a list.
+func setupKeyedModels(base, key string) []string {
+	req, err := http.NewRequest(http.MethodGet, base+"/models", nil)
+	if err != nil {
+		return nil
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := setupProbe.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil
+	}
+	return setupParseModelList(body)
+}
+
+// setupReader carries one buffered line reader over setupStdin (one
+// buffer for the whole run: a fresh bufio per prompt would swallow
+// the rest of the input) and the prompts' writer.
+type setupReader struct {
+	in *bufio.Reader
+	w  io.Writer
+}
+
+// setupAsk prints prompt to stdout and reads one line from
+// setupStdin. A missing or empty answer is an error.
+func (s *setupReader) ask(prompt string) (string, error) {
+	fmt.Fprint(s.w, prompt)
+	line, err := s.in.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("memorai: setup model: read the answer: %w", err)
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", errors.New("memorai: setup model: no answer (end of input)")
+	}
+	return line, nil
+}
+
+// runSetupModel runs `memorai setup model` (phase 5b, task 4): it
+// finds the transport — the local endpoints in setupServers order
+// (a 2 s probe of <base>/models, loopback only, no redirects), then
+// the agent CLIs on PATH (claude, then codex), each canary-checked
+// with the same Check mine runs — and writes the model block with
+// store.SetModelTransport (which keeps every other config key and
+// the block's tuning fields, backs up the old bytes and replaces
+// atomically). The key, when the endpoint needs one, is given
+// interactively (an environment variable name, or a command),
+// resolved with model.ResolveKey, checked by one keyed GET, and
+// never printed.
+func runSetupModel(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("setup model", stderr)
+	yes := fs.Bool("yes", false, "write without asking (the endpoint must need no key; an existing enabled block needs --replace)")
+	modelName := fs.String("model", "", "the model name to write (skips the numbered choice)")
+	replace := fs.Bool("replace", false, "replace an existing enabled model block")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai setup model [--yes] [--model NAME] [--replace]")
+	}
+	home := store.Home()
+	if err := store.RequireInitialized(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	r := &setupReader{in: bufio.NewReader(setupStdin), w: stdout}
+
+	block, found := setupFindTransport(home, *yes, *modelName, r, stdout, stderr)
+	if !found {
+		return 1
+	}
+	// The current transport (when an enabled block exists) and the
+	// proposed one, printed together.
+	if cfg.Model.Enabled {
+		fmt.Fprintln(stdout, "current model block:")
+		fmt.Fprintln(stdout, setupModelBlockPrint(cfg.Model))
+	}
+	fmt.Fprintln(stdout, "proposed model block:")
+	fmt.Fprintln(stdout, setupModelBlockPrint(block))
+	// The decision: --yes writes at once (refusing an existing
+	// block without --replace); otherwise one y/N.
+	if *yes {
+		if cfg.Model.Enabled && !*replace {
+			fmt.Fprintln(stderr, "memorai: setup model: an enabled model block exists; rerun with --replace to replace it")
+			return 1
+		}
+	} else {
+		prompt := "write the model block? [y/N]: "
+		if cfg.Model.Enabled {
+			prompt = "replace the model block? [y/N]: "
+		}
+		line, err := r.ask(prompt)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		if line != "y" && line != "yes" {
+			return 0
+		}
+	}
+	bak, err := store.SetModelTransport(home, block, time.Now())
+	if err != nil {
+		return fail(err, stderr)
+	}
+	written, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintln(stdout, "wrote the model block:")
+	fmt.Fprintln(stdout, setupModelBlockPrint(written.Model))
+	if block.Agent != "" {
+		fmt.Fprintf(stdout, "note: mining runs through the %s subscription's allowance; start small (memorai mine --max 20)\n", block.Agent)
+		if line := model.BillingWarning(block); line != "" {
+			fmt.Fprintln(stdout, line)
+		}
+	}
+	fmt.Fprintf(stdout, "backup: %s\n", bak)
+	return 0
+}
+
+// setupFindTransport looks for the transport in the Global
+// Constraints order: the setupServers endpoints, then the agent
+// CLIs on PATH (claude, then codex), each canary-checked with the
+// same Check mine runs. A failing agent is reported by name and
+// fixed reason and skipped. An endpoint that answers decides the
+// transport: a refused key or model selection is a fixed error,
+// with no fallback. Nothing is written.
+func setupFindTransport(home string, yes bool, modelName string, r *setupReader, stdout, stderr io.Writer) (store.ModelConfig, bool) {
+	for _, s := range setupServers {
+		base := fmt.Sprintf("http://127.0.0.1:%d/v1", s.Port)
+		models, needsKey, ok := setupProbeEndpoint(base)
+		if !ok {
+			continue
+		}
+		return setupEndpointBlock(base, models, needsKey, yes, modelName, r, stdout, stderr)
+	}
+	for _, name := range []string{"claude", "codex"} {
+		c, err := model.Open(store.ModelConfig{Enabled: true, Agent: name}, home)
+		if errors.Is(err, model.ErrAgentMissing) {
+			continue
+		}
+		if err != nil {
+			fail(err, stderr)
+			return store.ModelConfig{}, false
+		}
+		if err := c.Check(context.Background()); err != nil {
+			fmt.Fprintf(stdout, "%s: %s, not used\n", name, model.Reason(err))
+			continue
+		}
+		return store.ModelConfig{Enabled: true, Agent: name}, true
+	}
+	ports := make([]string, 0, len(setupServers))
+	for _, s := range setupServers {
+		ports = append(ports, strconv.Itoa(s.Port))
+	}
+	fmt.Fprintf(stderr, "memorai: setup model: no local endpoint answers on 127.0.0.1 ports %s, and no logged-in claude or codex is on PATH (start a local endpoint such as oMLX, Ollama or LM Studio, or log into the claude or codex CLI)\n", strings.Join(ports, ", "))
+	return store.ModelConfig{}, false
+}
+
+// setupEndpointBlock builds the block for a responding endpoint
+// (base, its model list, whether it needs a key). When it needs
+// one: with --yes it is refused (a key is interactive material);
+// otherwise the key source (an environment variable name, or a
+// command) is read from setupStdin, the key is resolved with
+// model.ResolveKey on the proposed block, and one keyed
+// GET /v1/models decides it — a refusal is the fixed error, the
+// key is never printed. Then the model is chosen: --model skips
+// the choice, --yes requires a single model, otherwise the
+// numbered list is answered from setupStdin.
+func setupEndpointBlock(base string, models []string, needsKey, yes bool, modelName string, r *setupReader, stdout, stderr io.Writer) (store.ModelConfig, bool) {
+	block := store.ModelConfig{Enabled: true, BaseURL: base}
+	if needsKey {
+		if yes {
+			fmt.Fprintln(stderr, "memorai: setup model: the server needs a key: run memorai setup model without --yes")
+			return store.ModelConfig{}, false
+		}
+		src, err := r.ask("key source (env or command): ")
+		if err != nil {
+			fail(err, stderr)
+			return store.ModelConfig{}, false
+		}
+		switch src {
+		case "env":
+			name, err := r.ask("environment variable name: ")
+			if err != nil {
+				fail(err, stderr)
+				return store.ModelConfig{}, false
+			}
+			block.KeyEnv = name
+		case "command":
+			cmdLine, err := r.ask("command, one argument per space (no spaces in paths): ")
+			if err != nil {
+				fail(err, stderr)
+				return store.ModelConfig{}, false
+			}
+			block.KeyCommand = strings.Fields(cmdLine)
+		default:
+			fmt.Fprintln(stderr, "memorai: setup model: the key source must be env or command")
+			return store.ModelConfig{}, false
+		}
+		// The key is resolved on the proposed block and checked
+		// with one keyed GET: the key goes in the header only,
+		// never printed.
+		key, err := model.ResolveKey(context.Background(), block)
+		if err != nil {
+			fmt.Fprintln(stderr, "memorai: setup model: the key could not be read (key command failed)")
+			return store.ModelConfig{}, false
+		}
+		if list := setupKeyedModels(base, key); len(list) > 0 {
+			models = list
+		} else {
+			fmt.Fprintln(stderr, "memorai: setup model: the key was refused by the server")
+			return store.ModelConfig{}, false
+		}
+	}
+	// The model: the named one, or the choice.
+	if modelName != "" {
+		block.Model = modelName
+		return block, true
+	}
+	chosen, ok := setupChooseModel(models, yes, r, stdout, stderr)
+	if !ok {
+		return store.ModelConfig{}, false
+	}
+	block.Model = chosen
+	return block, true
+}
+
+// setupChooseModel picks the model: --yes accepts a single listed
+// model (several are printed by name and refused — the caller
+// reruns with --model), otherwise the numbered list is answered
+// from setupStdin.
+func setupChooseModel(models []string, yes bool, r *setupReader, stdout, stderr io.Writer) (string, bool) {
+	for i, m := range models {
+		fmt.Fprintf(stdout, "%d. %s\n", i+1, m)
+	}
+	if yes {
+		if len(models) != 1 {
+			fmt.Fprintln(stderr, "memorai: setup model: the server lists several models; rerun with --model NAME")
+			return "", false
+		}
+		return models[0], true
+	}
+	line, err := r.ask("model number: ")
+	if err != nil {
+		fail(err, stderr)
+		return "", false
+	}
+	n, err := strconv.Atoi(line)
+	if err != nil || n < 1 || n > len(models) {
+		fmt.Fprintf(stderr, "memorai: setup model: the model number must be between 1 and %d\n", len(models))
+		return "", false
+	}
+	return models[n-1], true
+}
+
+// setupModelBlockPrint is the model block as setup model prints it:
+// the set transport fields, then the tuning fields, empty ones left
+// out — the same fields the written file carries.
+func setupModelBlockPrint(m store.ModelConfig) string {
+	fields := map[string]any{"enabled": m.Enabled}
+	if m.BaseURL != "" {
+		fields["base_url"] = m.BaseURL
+	}
+	if m.Model != "" {
+		fields["model"] = m.Model
+	}
+	if m.KeyEnv != "" {
+		fields["key_env"] = m.KeyEnv
+	}
+	if m.Agent != "" {
+		fields["agent"] = m.Agent
+	}
+	if len(m.KeyCommand) > 0 {
+		fields["key_command"] = m.KeyCommand
+	}
+	if m.AllowRemote {
+		fields["allow_remote"] = m.AllowRemote
+	}
+	if m.TimeoutSeconds > 0 {
+		fields["timeout_seconds"] = m.TimeoutSeconds
+	}
+	if m.WindowChars > 0 {
+		fields["window_chars"] = m.WindowChars
+	}
+	if m.MaxWindows > 0 {
+		fields["max_windows"] = m.MaxWindows
+	}
+	b, _ := json.MarshalIndent(fields, "", "  ")
+	return string(b)
 }
 
 // --- guard ---
