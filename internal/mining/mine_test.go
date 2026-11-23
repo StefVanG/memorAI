@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -688,4 +689,250 @@ func pass2Rows(t *testing.T, d *db.DB) map[string]pass2Row {
 		t.Fatalf("iterate pass2: %v", err)
 	}
 	return out
+}
+
+// fakeAgentCLI writes a fake agent CLI named name into dir (the test
+// points PATH at dir). Each call it records its argv (one argument
+// per line) into argv-<n>, its stdin into stdin-<n>, its
+// environment into env-<n>, and its working directory into cwd-<n>,
+// bumps the counter file in dir, and runs body — which may branch
+// on $n, the call number. The script is bash and uses no external
+// command (the test's PATH holds the fake and nothing else);
+// /bin/sleep and /usr/bin/env are the exceptions, by absolute path.
+func fakeAgentCLI(t *testing.T, dir, name, body string) {
+	t.Helper()
+	script := "#!/bin/bash\n" +
+		"R=" + dir + "\n" +
+		"n=0\n" +
+		"[ -f \"$R/counter\" ] && n=$(<\"$R/counter\")\n" +
+		"n=$((n+1))\n" +
+		"printf '%s\\n' \"$n\" > \"$R/counter\"\n" +
+		": > \"$R/argv-$n\"\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$R/argv-$n\"; done\n" +
+		"IFS= read -r -d '' data || true\n" +
+		"printf '%s' \"$data\" > \"$R/stdin-$n\"\n" +
+		"pwd > \"$R/cwd-$n\"\n" +
+		"/usr/bin/env > \"$R/env-$n\"\n" +
+		body
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake %s: %v", name, err)
+	}
+}
+
+// agentCallCount is the calls the fake CLI in dir has seen, 0 when
+// it was never called.
+func agentCallCount(t *testing.T, dir string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "counter"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatalf("read the fake's counter: %v", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("parse the fake's counter: %v", err)
+	}
+	return n
+}
+
+// seedAndMineAgent seeds single-window sessions, backfills them and
+// runs one Mine through the agent transport: the model block is the
+// enabled agent named by agent, the fake CLI is on PATH through
+// t.Setenv, and the client is what model.Open builds for it.
+func seedAndMineAgent(t *testing.T, home, root string, cfg store.Config, d *db.DB, agent, body string, names ...string) (MineReport, string) {
+	t.Helper()
+	seedSessions(t, root, names...)
+	backfillSeed(t, d, cfg)
+	cfg.Model = store.ModelConfig{
+		Enabled: true, Agent: agent,
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	fakeAgentCLI(t, binDir, agent, body)
+	c, err := model.Open(cfg.Model, home)
+	if err != nil {
+		t.Fatalf("model.Open: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	return rep, binDir
+}
+
+// TestMineStopsOnAgentErrors (phase 5b, task 3): a canary that
+// fails — the CLI not logged in, or tool evidence in the canary —
+// stops the run with the fixed reason after exactly one call (the
+// canary), no session row written.
+func TestMineStopsOnAgentErrors(t *testing.T) {
+	t.Run("canary not logged in", func(t *testing.T) {
+		home, root, cfg, d := mineEnv(t)
+		body := "printf '{\"is_error\":true,\"result\":\"Not logged in \\u00b7 Please run /login\"}'; exit 1\n"
+		rep, binDir := seedAndMineAgent(t, home, root, cfg, d, "claude", body, "a", "b")
+		if rep.Stopped != "not logged in" {
+			t.Errorf("Stopped = %q, want not logged in", rep.Stopped)
+		}
+		if rep.Sessions != 0 || rep.Requests != 1 {
+			t.Errorf("report = %+v, want 0 sessions and 1 request (the canary)", rep)
+		}
+		if n := agentCallCount(t, binDir); n != 1 {
+			t.Errorf("the fake saw %d call(s), want exactly 1 (the canary)", n)
+		}
+		if rows := pass2Rows(t, d); len(rows) != 0 {
+			t.Errorf("pass2 rows = %d, want 0 (no session row is written)", len(rows))
+		}
+	})
+
+	t.Run("canary finds tools", func(t *testing.T) {
+		home, root, cfg, d := mineEnv(t)
+		body := "printf '{\"is_error\":false,\"num_turns\":2,\"result\":\"NO_TOOLS\"}'\n"
+		rep, binDir := seedAndMineAgent(t, home, root, cfg, d, "claude", body, "a")
+		if rep.Stopped != "agent can use tools" {
+			t.Errorf("Stopped = %q, want agent can use tools", rep.Stopped)
+		}
+		if rep.Sessions != 0 || rep.Requests != 1 {
+			t.Errorf("report = %+v, want 0 sessions and 1 request (the canary)", rep)
+		}
+		if n := agentCallCount(t, binDir); n != 1 {
+			t.Errorf("the fake saw %d call(s), want exactly 1 (the canary)", n)
+		}
+		if rows := pass2Rows(t, d); len(rows) != 0 {
+			t.Errorf("pass2 rows = %d, want 0 (no session row is written)", len(rows))
+		}
+	})
+}
+
+// TestMineStopsAfterCanary (phase 5b, task 3, review focus 4): the
+// canary passes, then the first window call fails — the session is
+// failed with the fixed reason, the run stops (the second session is
+// untouched), and the CLI's failure output (which carries a planted
+// secret) is in no table and no report field.
+func TestMineStopsAfterCanary(t *testing.T) {
+	t.Run("window exits 1 with a limit message", func(t *testing.T) {
+		home, root, cfg, d := mineEnv(t)
+		body := "if [ \"$n\" -eq 1 ]; then\n" +
+			"  printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n" +
+			"else\n" +
+			"  printf 'usage limit reached'\n" +
+			"  printf 'usage limit reached' >&2\n" +
+			"  exit 1\n" +
+			"fi\n"
+		rep, binDir := seedAndMineAgent(t, home, root, cfg, d, "claude", body, "a", "b")
+		if rep.Stopped != "agent failed" {
+			t.Errorf("Stopped = %q, want agent failed", rep.Stopped)
+		}
+		if rep.Failed != 1 || rep.Sessions != 1 || rep.Requests != 2 {
+			t.Errorf("report = %+v, want 1 failed, 1 session, 2 requests (the canary and 1 window)", rep)
+		}
+		if n := agentCallCount(t, binDir); n != 2 {
+			t.Errorf("the fake saw %d call(s), want 2 (the canary and exactly 1 window)", n)
+		}
+		rows := pass2Rows(t, d)
+		if len(rows) != 1 {
+			t.Fatalf("pass2 rows = %d, want 1 (the second session is untouched)", len(rows))
+		}
+		r := rows["claude-code:"+strings.Repeat("a", 32)]
+		if r.State != "failed" || r.Reason != "agent failed" {
+			t.Errorf("failed row = %+v, want failed with the fixed reason agent failed", r)
+		}
+	})
+
+	t.Run("window failure output stays out of the run", func(t *testing.T) {
+		const canary = "SECRETCANARY-55"
+		home, root, cfg, d := mineEnv(t)
+		body := "if [ \"$n\" -eq 1 ]; then\n" +
+			"  printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n" +
+			"else\n" +
+			"  printf '%s' '" + canary + "'; printf '%s' '" + canary + "' >&2; exit 3\n" +
+			"fi\n"
+		rep, binDir := seedAndMineAgent(t, home, root, cfg, d, "claude", body, "a", "b")
+		if rep.Stopped != "agent failed" {
+			t.Errorf("Stopped = %q, want agent failed", rep.Stopped)
+		}
+		if n := agentCallCount(t, binDir); n != 2 {
+			t.Errorf("the fake saw %d call(s), want 2 (the canary and exactly 1 window)", n)
+		}
+		if strings.Contains(rep.Stopped, canary) {
+			t.Errorf("the stop reason %q carries the CLI output", rep.Stopped)
+		}
+		for src, r := range pass2Rows(t, d) {
+			data, err := json.Marshal(r)
+			if err != nil {
+				t.Fatalf("marshal row %s: %v", src, err)
+			}
+			if strings.Contains(string(data), canary) {
+				t.Errorf("pass2 row %s carries the CLI output: %s", src, data)
+			}
+		}
+	})
+}
+
+// TestMinePauseDuringCanary (phase 5b, task 3): a pause set while
+// the canary is waiting (as mine pause would from another shell)
+// stops the run before the first window: zero window calls, the
+// pause as the stop reason, no session row.
+func TestMinePauseDuringCanary(t *testing.T) {
+	home, root, cfg, d := mineEnv(t)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	// The canary writes a started file, waits for a go file, then
+	// answers NO_TOOLS: the test sets the pause while it waits.
+	body := "if [ \"$n\" -eq 1 ]; then\n" +
+		"  : > \"$R/started\"\n" +
+		"  while [ ! -f \"$R/go\" ]; do /bin/sleep 0.01; done\n" +
+		"fi\n" +
+		"printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n"
+	fakeAgentCLI(t, binDir, "claude", body)
+	seedSessions(t, root, "a", "b")
+	backfillSeed(t, d, cfg)
+	cfg.Model = store.ModelConfig{
+		Enabled: true, Agent: "claude",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	c, err := model.Open(cfg.Model, home)
+	if err != nil {
+		t.Fatalf("model.Open: %v", err)
+	}
+
+	resCh := make(chan MineReport, 1)
+	go func() {
+		rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+		if err != nil {
+			t.Errorf("Mine: %v", err)
+		}
+		resCh <- rep
+	}()
+
+	// Wait until the canary is running (started), then set the
+	// pause and release the canary.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(binDir, "started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the canary never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := SetPaused(d, true); err != nil {
+		t.Fatalf("SetPaused: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "go"), nil, 0o600); err != nil {
+		t.Fatalf("write the go file: %v", err)
+	}
+	rep := <-resCh
+
+	if rep.Stopped != "paused" {
+		t.Errorf("Stopped = %q, want paused (the pause set during the canary)", rep.Stopped)
+	}
+	if n := agentCallCount(t, binDir); n != 1 {
+		t.Errorf("the fake saw %d call(s), want exactly 1 (the canary: 0 window calls)", n)
+	}
+	if rows := pass2Rows(t, d); len(rows) != 0 {
+		t.Errorf("pass2 rows = %d, want 0 (no session row is written)", len(rows))
+	}
 }

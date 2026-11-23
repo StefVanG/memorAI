@@ -86,10 +86,13 @@ type MineOptions struct {
 // names the early stop, when there is one: interrupted, until
 // reached, paused, pause unreadable (the pause flag could not be
 // read: the run fails closed), model timeout (a request timed out:
-// the later requests would only time out too), max sessions reached,
-// queue full (the mined queue at its cap: no more model time spent
-// on sessions whose proposals would fit no slot), or
-// model keeps failing: <the last reason>.
+// the later requests would only time out too), the agent
+// transport's fixed reason (not logged in, agent can use tools,
+// agent check failed, agent failed — the run fails closed on an
+// agent failure, phase 5b), max sessions reached, queue full (the
+// mined queue at its cap: no more model time spent on sessions
+// whose proposals would fit no slot), or model keeps failing:
+// <the last reason>.
 type MineReport struct {
 	Batch            int
 	Sessions         int // outcomes the run wrote: summarized + failed + skipped
@@ -156,10 +159,19 @@ type pass2Row struct {
 //   - Failures: an error from Complete or the parser makes the
 //     session failed with the fixed diagnostic code (the model
 //     errors map to a small stable set; the parser's own invalid
-//     codes stay) and the job goes on; a request that times out
-//     stops the run at once with model timeout (the later requests
-//     would only time out too), and three failed sessions in a row
-//     stop it with model keeps failing: <the last reason>.
+//     codes stay) and the job goes on — except the errors
+//     model.StopsRun names (a timeout, the key command failing,
+//     every agent failure): those stop the run at once, with
+//     model timeout for a timeout and the fixed reason otherwise;
+//     and three failed sessions in a row stop it with model keeps
+//     failing: <the last reason>.
+//   - Canary (agent clients, phase 5b): before the run's first
+//     request the client runs its canary check (once per run,
+//     after the queue-full check, so a run with nothing to send
+//     makes no CLI call); a failed canary records nothing for any
+//     session and stops the run with the fixed reason, and the
+//     stop checks run again before the first window (the canary
+//     may have waited for a pause).
 //   - Stops: before each request, the job checks the context,
 //     opt.Until and the settings key mine_paused (read from the
 //     database each time; an unreadable key stops the run: pause
@@ -264,6 +276,11 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 	}()
 
 	failedInARow := 0
+	// canaryDone: the run has paid its canary check (agent clients;
+	// an endpoint client's Check is a no-op). The check runs once,
+	// right before the run's first request — after the queue-full
+	// check, so a run with nothing to send makes no CLI call.
+	canaryDone := false
 
 	for _, cov := range eligible {
 		if rep.Sessions >= opt.MaxSessions {
@@ -416,6 +433,25 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			break
 		}
 
+		// The canary check (agent clients), once per run, right
+		// before the first request. On failure: nothing is recorded
+		// for any session, the run stops with the fixed reason —
+		// an agent failure means the windows would fail the same
+		// way.
+		if !canaryDone {
+			canaryDone = true
+			if err := c.Check(ctx); err != nil {
+				rep.Stopped = model.Reason(err)
+				return rep, nil
+			}
+			// The canary may have waited: the stop checks run
+			// again before the first window.
+			if stop, reason := stopped(ctx, opt.Until, d, now); stop {
+				rep.Stopped = reason
+				return rep, nil
+			}
+		}
+
 		// The windows, one request each, then the merge when there
 		// is more than one window. The stop checks run before every
 		// request. A failure commits the session failed and goes on,
@@ -459,16 +495,25 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			// here on, whatever the answer.
 			fixBatch()
 			if err != nil {
-				if errors.Is(err, model.ErrTimeout) {
-					// A slow local model will only slow the later
-					// requests too: the run stops after this one
-					// failure, with the timeout as the reason —
-					// whatever the failure count, the three-in-a-
-					// row message must not swallow it.
+				if model.StopsRun(err) {
+					// The run must stop after this failure: a
+					// timeout (a slow local model will only slow
+					// the later requests too) or the agent
+					// transport's fixed errors (fail closed — the
+					// same failure would come back on the next
+					// window). The session is failed with the
+					// fixed reason, and the stop reason is model
+					// timeout for a timeout, the reason otherwise
+					// — whatever the failure count, the three-in-
+					// a-row message must not swallow it.
 					if _, werr := fail(model.Reason(err)); werr != nil {
 						return rep, werr
 					}
-					rep.Stopped = "model timeout"
+					if errors.Is(err, model.ErrTimeout) {
+						rep.Stopped = "model timeout"
+					} else {
+						rep.Stopped = model.Reason(err)
+					}
 					return rep, nil
 				}
 				// The stored reason is the fixed code, never the
@@ -526,14 +571,18 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			row.Requests = sessReqs
 			fixBatch()
 			if err != nil {
-				if errors.Is(err, model.ErrTimeout) {
-					// Like a window timeout: the run stops with the
-					// timeout as the reason, whatever the failure
-					// count.
+				if model.StopsRun(err) {
+					// Like a window failure: the run stops after
+					// this one — model timeout for a timeout, the
+					// reason otherwise, whatever the failure count.
 					if _, werr := fail(model.Reason(err)); werr != nil {
 						return rep, werr
 					}
-					rep.Stopped = "model timeout"
+					if errors.Is(err, model.ErrTimeout) {
+						rep.Stopped = "model timeout"
+					} else {
+						rep.Stopped = model.Reason(err)
+					}
 					return rep, nil
 				}
 				stop, werr := fail(model.Reason(err))

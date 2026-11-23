@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -201,6 +202,11 @@ type Options struct {
 	// candidates as the sessions are read (task 3). False is
 	// coverage only.
 	Extract bool
+	// AgentRunDir is memorAI's own agent run folder (the agent
+	// transport's working directory, phase 5b): sessions recorded
+	// in it or under it are skipped with reason memorai run —
+	// memorai never mines its own runs. Empty: no session matches.
+	AgentRunDir string
 }
 
 // Report is what one Backfill run did. The counters count the rows
@@ -288,9 +294,12 @@ type Summary struct {
 //   - a source whose stored digest equals the current one and whose
 //     state is parsed or skipped is unchanged: no write, nothing
 //     counted, nothing proposed twice;
-//   - a session parses to skipped (reason delegated or subagent, by
-//     origin), to failed (the adapter's safe error, recorded under
-//     its file path), or to parsed with units = its user turns;
+//   - a session parses to skipped (reason memorai run when its
+//     recorded working folder is the agent run dir or under it —
+//     memorai never mines its own runs — else delegated or
+//     subagent, by origin), to failed (the adapter's safe error,
+//     recorded under its file path), or to parsed with units = its
+//     user turns;
 //   - a source the run stops at because of MaxSources is recorded as
 //     pending (reason max reached) and re-read in full next time.
 //
@@ -469,12 +478,20 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 			continue
 		}
 		state, reason := "parsed", ""
-		switch s.Origin {
-		case history.Delegated:
+		switch {
+		case memoraiRunCWD(s.CWD, opt.AgentRunDir):
+			// The session was recorded in memorAI's own agent run
+			// folder: a memorai run through the agent CLI. Checked
+			// first — before the origin switch — so a run's own
+			// sessions are never mined, whatever their origin.
+			// New sessions only: a row parsed before this phase
+			// cannot come from a memorai run.
+			state, reason = "skipped", "memorai run"
+		case s.Origin == history.Delegated:
 			// Its "user" turns were written by a program, not by
 			// the person: never mined.
 			state, reason = "skipped", "delegated"
-		case history.Subagent:
+		case s.Origin == history.Subagent:
 			state, reason = "skipped", "subagent"
 		}
 		units := 0
@@ -592,6 +609,38 @@ func Backfill(d *db.DB, cfg store.Config, userHome string, opt Options, now time
 // they are never re-parsed.
 func parseForProcessing(a history.Adapter, path string) (history.Session, error) {
 	return a.Parse(path)
+}
+
+// memoraiRunCWD reports whether the session's recorded working
+// folder is the agent run dir or under it, in either its literal
+// form or its symlink-resolved form: macOS records /private/var/...
+// for a /var/... path, so the recorded cwd and the run dir each
+// match the other's resolved form. An empty cwd or runDir never
+// matches: the folder cannot be compared.
+func memoraiRunCWD(cwd, runDir string) bool {
+	if cwd == "" || runDir == "" {
+		return false
+	}
+	under := func(a, b string) bool {
+		return a == b || strings.HasPrefix(a, b+string(filepath.Separator))
+	}
+	c, r := resolveExisting(cwd), resolveExisting(runDir)
+	return under(cwd, runDir) || under(cwd, r) || under(c, runDir) || under(c, r)
+}
+
+// resolveExisting resolves the symlinks of the longest existing
+// prefix of p and re-appends the rest: filepath.EvalSymlinks needs
+// every component to exist, and the run dir does not exist until
+// the first agent call.
+func resolveExisting(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(r, base)
+	}
+	return p
 }
 
 // readCoverage reads the whole coverage table, keyed by source.

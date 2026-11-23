@@ -2268,7 +2268,9 @@ func runHistorySurvey(rest []string, stdout, stderr io.Writer) int {
 // the mined candidates (proposed, dropped, the turn skips by
 // reason), the dropped secret spans — then one line per root that
 // failed to read. Exit 0 on a finished run; the failed and pending
-// sources are reported by `memorai coverage`.
+// sources are reported by `memorai coverage`. Sessions whose recorded
+// working folder is memorAI's own agent run folder are skipped with
+// reason memorai run — memorai never mines its own runs.
 func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("backfill", stderr)
 	max := fs.Int("max", 0, "the most sources to process in this run (0: no limit)")
@@ -2295,7 +2297,7 @@ func runBackfill(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if err != nil {
 		return fail(fmt.Errorf("memorai: the user home: %w", err), stderr)
 	}
-	rep, err := mining.Backfill(d, cfg, userHome, mining.Options{MaxSources: *max, Extract: true}, now)
+	rep, err := mining.Backfill(d, cfg, userHome, mining.Options{MaxSources: *max, Extract: true, AgentRunDir: store.AgentRunDir(home)}, now)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -2396,9 +2398,12 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 // — then the stop reason when the run stopped early. It never prints
 // chat text: counters and reasons only. Off by default: a disabled or
 // incomplete model block prints the exact hint and exits 1, without
-// sending anything. The subcommands act on the pause and on the
-// batch quality: report reads it, clear lifts a flagged batch's hold
-// (task 5, design §7).
+// sending anything; an agent block whose CLI is not on PATH prints
+// the fixed hint and exits 1, and an agent whose API key variable is
+// set gets the billing note on stderr (the CLI may bill the key
+// instead of the subscription). The subcommands act on the pause and
+// on the batch quality: report reads it, clear lifts a flagged
+// batch's hold (task 5, design §7).
 func runMine(rest []string, stdout, stderr io.Writer) int {
 	if len(rest) > 0 && (rest[0] == "pause" || rest[0] == "resume") {
 		return runMinePause(rest, stdout, stderr)
@@ -2441,13 +2446,25 @@ func runMine(rest []string, stdout, stderr io.Writer) int {
 	defer d.Close()
 	// Off by default: no enabled model block, no request. The hint is
 	// the exact words the config needs, printed on stdout, exit 1.
-	c, err := model.New(cfg.Model, nil)
+	c, err := model.Open(cfg.Model, home)
 	if errors.Is(err, model.ErrDisabled) {
 		fmt.Fprintln(stdout, mining.ErrMiningOff)
 		return 1
 	}
+	if errors.Is(err, model.ErrAgentMissing) {
+		// The block names an agent CLI that is not on PATH: the
+		// fixed hint, the agent name from the block (a fixed set of
+		// two), exit 1.
+		fmt.Fprintf(stderr, "mining: the %s command is not on PATH\n", cfg.Model.Agent)
+		return 1
+	}
 	if err != nil {
 		return fail(err, stderr)
+	}
+	// The agent may bill an API key instead of the subscription:
+	// one line on stderr, before the run.
+	if line := model.BillingWarning(cfg.Model); line != "" {
+		fmt.Fprintln(stderr, line)
 	}
 	// The user's home folder: the proposal step (task 4) scopes a
 	// record to the session's directory through it.

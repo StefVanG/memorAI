@@ -6,6 +6,7 @@ package mining
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -153,10 +154,68 @@ func uniqueS1(t *testing.T, src, dst, id string) {
 // an interactive user turn whose text carries no secret, so it parses to
 // exactly one user turn.
 func userLine(id, uuid, ts, text string) string {
+	return userLineCWD(id, uuid, ts, text, "/tmp/proj")
+}
+
+// userLineCWD is userLine with a recorded working folder: the
+// memorai-run skip matches the session's cwd, so the synthetic
+// sessions must carry the folders the test lays down.
+func userLineCWD(id, uuid, ts, text, cwd string) string {
 	return fmt.Sprintf(
 		`{"type":"user","sessionId":%q,"uuid":%q,"parentUuid":"","timestamp":%q,`+
-			`"cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325",`+
-			`"message":{"role":"user","content":%q}}`, id, uuid, ts, text)
+			`"cwd":%q,"gitBranch":"main","version":"2.1.325",`+
+			`"message":{"role":"user","content":%q}}`, id, uuid, ts, cwd, text)
+}
+
+// writeSessionCWD is writeSession (candidates_test.go) with the
+// recorded working folder: one user turn per line, the cwd in every
+// entry.
+func writeSessionCWD(t *testing.T, root, name, sid, cwd string, lines ...string) {
+	t.Helper()
+	var b strings.Builder
+	for i, l := range lines {
+		uuid := fmt.Sprintf("11111111-0000-4000-8000-%012d", i+1)
+		ts := fmt.Sprintf("2026-01-02T09:00:%02d.000Z", i)
+		b.WriteString(userLineCWD(sid, uuid, ts, l, cwd))
+		b.WriteString("\n")
+	}
+	if err := os.WriteFile(filepath.Join(root, name), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// codexSessionFile writes a synthetic Codex session at path (a name
+// the codex adapter recognizes): one session_meta (id, cwd) and one
+// user input_text turn, interactive origin.
+func codexSessionFile(t *testing.T, path, id, cwd, text string) {
+	t.Helper()
+	lines := []map[string]any{
+		{
+			"timestamp": "2026-01-02T09:00:00.000Z", "type": "session_meta",
+			"payload": map[string]any{
+				"id": id, "cwd": cwd, "cli_version": "0.1.0", "source": "vscode",
+			},
+		},
+		{
+			"timestamp": "2026-01-02T09:00:01.000Z", "type": "response_item",
+			"payload": map[string]any{
+				"type": "message", "role": "user",
+				"content": []map[string]any{{"type": "input_text", "text": text}},
+			},
+		},
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		data, err := json.Marshal(l)
+		if err != nil {
+			t.Fatalf("marshal session line: %v", err)
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // clearRoot removes every entry under root (files and subdirs), leaving
@@ -705,5 +764,98 @@ func TestBackfillDuplicateSessionIDStable(t *testing.T) {
 	}
 	if s.Duplicates != 1 {
 		t.Errorf("coverage Duplicates = %d, want 1", s.Duplicates)
+	}
+}
+
+// TestBackfillSkipsAgentRuns (phase 5b, task 3): a new session
+// recorded in memorAI's own agent run folder — or under it — is
+// skipped with reason memorai run, for the claude and the codex
+// adapters, in the folder's literal form and its symlink-resolved
+// form (macOS records /private/var/... for /var/...); a session in a
+// sibling folder (the same name prefix, not under the run dir) is
+// parsed. New sessions only: a row parsed before this phase cannot
+// come from a memorai run, so the skip meets no stored row.
+func TestBackfillSkipsAgentRuns(t *testing.T) {
+	dataHome := t.TempDir()
+	t.Setenv("MEMORAI_HOME", dataHome)
+	runDir := store.AgentRunDir(dataHome)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(runDir)
+	if err != nil {
+		t.Fatalf("resolve the run dir: %v", err)
+	}
+	sibling := filepath.Join(dataHome, "agent-run-other")
+	if err := os.MkdirAll(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	userHome := t.TempDir()
+	claudeRoot := filepath.Join(userHome, "claude")
+	codexRoot := filepath.Join(userHome, "codex")
+	if err := os.MkdirAll(claudeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(codexRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		claudeRun     = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		claudeUnder   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		claudeSibling = "cccccccccccccccccccccccccccccccc"
+		codexRun      = "99999999-9999-9999-9999-999999999999"
+		codexUnder    = "88888888-8888-8888-8888-888888888888"
+	)
+	writeSessionCWD(t, claudeRoot, "claude-run.jsonl", claudeRun, runDir,
+		"a turn recorded in the run folder")
+	writeSessionCWD(t, claudeRoot, "claude-under.jsonl", claudeUnder, filepath.Join(runDir, "x"),
+		"a turn recorded under the run folder")
+	writeSessionCWD(t, claudeRoot, "claude-sibling.jsonl", claudeSibling, sibling,
+		"a turn recorded in the sibling folder")
+	codexSessionFile(t, filepath.Join(codexRoot, "rollout-run.jsonl"),
+		codexRun, resolved, "a turn recorded in the resolved run folder")
+	codexSessionFile(t, filepath.Join(codexRoot, "rollout-under.jsonl"),
+		codexUnder, filepath.Join(resolved, "x"), "a turn recorded under the resolved run folder")
+
+	cfg := store.Config{History: []store.HistoryRoot{
+		{Adapter: "claude-code", Root: "~/claude", Path: claudeRoot},
+		{Adapter: "codex", Root: "~/codex", Path: codexRoot},
+	}}
+	d, err := db.Open(filepath.Join(t.TempDir(), "memorai.db"))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	rep, err := Backfill(d, cfg, "", Options{AgentRunDir: runDir}, testNow())
+	if err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	if rep.Skipped != 4 || rep.Parsed != 1 {
+		t.Fatalf("report = %+v, want 4 skipped (memorai run) and 1 parsed (the sibling)", rep)
+	}
+	rows := coverageRows(t, d)
+	for src, want := range map[string]string{
+		"claude-code:" + claudeRun:   "memorai run",
+		"claude-code:" + claudeUnder: "memorai run",
+		"codex:" + codexRun:          "memorai run",
+		"codex:" + codexUnder:        "memorai run",
+	} {
+		r, ok := rows[src]
+		if !ok {
+			t.Fatalf("no coverage row for %s", src)
+		}
+		if r.State != "skipped" || r.Reason != want {
+			t.Errorf("row %s = %s/%s, want skipped/%s", src, r.State, r.Reason, want)
+		}
+	}
+	sib, ok := rows["claude-code:"+claudeSibling]
+	if !ok {
+		t.Fatalf("no coverage row for the sibling session")
+	}
+	if sib.State != "parsed" || sib.Reason != "" {
+		t.Errorf("sibling row = %s/%s, want parsed with no reason (the name prefix must not match)", sib.State, sib.Reason)
 	}
 }

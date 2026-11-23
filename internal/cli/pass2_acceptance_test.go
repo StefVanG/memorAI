@@ -867,3 +867,329 @@ func TestSecretsNeverReachModel(t *testing.T) {
 		}
 	}
 }
+
+// fakeAgentCLI writes a fake agent CLI named name into dir (the test
+// points PATH at dir). Each call it records its argv (one argument
+// per line) into argv-<n>, its stdin into stdin-<n>, its
+// environment into env-<n>, and its working directory into cwd-<n>,
+// bumps the counter file in dir, and runs body — which may branch
+// on $n, the call number. The script is bash and uses no external
+// command (the test's PATH holds the fake and nothing else);
+// /usr/bin/env is the exception, by absolute path. No real CLI and
+// no network, ever.
+func fakeAgentCLI(t *testing.T, dir, name, body string) {
+	t.Helper()
+	script := "#!/bin/bash\n" +
+		"R=" + dir + "\n" +
+		"n=0\n" +
+		"[ -f \"$R/counter\" ] && n=$(<\"$R/counter\")\n" +
+		"n=$((n+1))\n" +
+		"printf '%s\\n' \"$n\" > \"$R/counter\"\n" +
+		": > \"$R/argv-$n\"\n" +
+		"for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$R/argv-$n\"; done\n" +
+		"IFS= read -r -d '' data || true\n" +
+		"printf '%s' \"$data\" > \"$R/stdin-$n\"\n" +
+		"pwd > \"$R/cwd-$n\"\n" +
+		"/usr/bin/env > \"$R/env-$n\"\n" +
+		body
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake %s: %v", name, err)
+	}
+}
+
+// agentCLICallCount is the calls the fake CLI in dir has seen, 0
+// when it was never called.
+func agentCLICallCount(t *testing.T, dir string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "counter"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatalf("read the fake's counter: %v", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("parse the fake's counter: %v", err)
+	}
+	return n
+}
+
+// agentClaudeOKBody is the body of a fake claude that passes the
+// canary and answers every window with the valid pass-2 result JSON,
+// wrapped the way claude --output-format json wraps it: the answer
+// is the result field, the turn count one. The envelopes go through
+// printf as arguments, never as the format: a format would decode
+// the answer's backslashes (printf eats \" as ").
+func agentClaudeOKBody() string {
+	return "if [ \"$n\" -eq 1 ]; then\n" +
+		"  printf '%s' '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n" +
+		"else\n" +
+		"  printf '%s' '{\"is_error\":false,\"num_turns\":1,\"result\":" + strconv.Quote(pass2WindowAnswer) + "}'\n" +
+		"fi\n"
+}
+
+// agentModelConfig rewrites the data home's config: only the claude
+// history root, and the model block enabled on the agent claude (no
+// endpoint).
+func agentModelConfig(t *testing.T, home string) {
+	t.Helper()
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+	cfg.Model = store.ModelConfig{
+		Enabled: true, Agent: "claude",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	writeConfigFile(t, home, cfg)
+}
+
+// TestMineAgentEndToEnd (phase 5b, task 3): no endpoint — the model
+// block names the agent claude, and the fake claude on PATH passes
+// the canary and answers each window with the valid result JSON:
+// mine sends the window through the CLI (one canary call, one
+// window call), summarizes the session, and the candidate is open
+// for review.
+func TestMineAgentEndToEnd(t *testing.T) {
+	home, now := historySurveyHome(t)
+	seedClaudeRoot(t, "a", "b")
+	agentModelConfig(t, home)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	fakeAgentCLI(t, binDir, "claude", agentClaudeOKBody())
+
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("backfill exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if got := agentCLICallCount(t, binDir); got != 0 {
+		t.Fatalf("backfill called the CLI %d time(s), want 0 (backfill never calls the model)", got)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"mine", "--max", "1"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if n := mineCounter(t, out.String(), "summarized"); n != 1 {
+		t.Errorf("summarized = %d, want 1:\n%s", n, out.String())
+	}
+	if n := mineCounter(t, out.String(), "requests"); n != 2 {
+		t.Errorf("requests = %d, want 2 (the canary and the one window):\n%s", n, out.String())
+	}
+	if got := agentCLICallCount(t, binDir); got != 2 {
+		t.Errorf("the CLI saw %d call(s), want 2 (the canary and exactly 1 window)", got)
+	}
+	if errOut.String() != "" {
+		t.Errorf("mine printed to stderr: %s", errOut.String())
+	}
+
+	// The candidate is open for review: pending --mined lists it.
+	d := openDB(t, home)
+	var itemID int64
+	if err := d.SQL().QueryRow(
+		`SELECT id FROM review_items WHERE target='note' AND state='open' AND proposer=?`,
+		review.ModelProposer).Scan(&itemID); err != nil {
+		t.Fatalf("the model's summary is not open for review: %v", err)
+	}
+	d.Close()
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"pending", "--mined"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("pending --mined exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), fmt.Sprintf("note-%d ", itemID)) {
+		t.Fatalf("pending --mined does not list the open summary note-%d:\n%s", itemID, out.String())
+	}
+}
+
+// TestMineAgentPrivacy (phase 5b, task 3, review focus 4): the
+// synthetic chat carries a planted secret (built at runtime) and the
+// marker sentence CHATTEXT-31; the fake CLI records its argv,
+// environment and stdin — the secret appears in none of them, in no
+// table and in no CLI output, while CHATTEXT-31 reaches the window
+// (stdin) and never the argv.
+func TestMineAgentPrivacy(t *testing.T) {
+	setTestIdentity(t)
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	dataHome := filepath.Join(base, "memorai-home")
+	t.Setenv("HOME", userHome)
+	t.Setenv("MEMORAI_HOME", dataHome)
+	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+
+	// The planted secret, built at runtime: the token shape the
+	// certain class drops in context, in the marker-bearing agent
+	// turn; the marker sentence, in the user turn.
+	tokVal := "tk" + randHex(t, 12)
+	const markerSentence = "CHATTEXT-31"
+	userTurn := markerSentence + " the parser is broken, please fix it"
+	agentTurn := "We decided to rotate the token because the old one failed. The token: " + tokVal + " must be rotated."
+	cleaned, drop := secrets.Clean(agentTurn)
+	if strings.Contains(cleaned, tokVal) {
+		t.Fatalf("the fixture no longer matches the rules: secrets.Clean kept the token")
+	}
+	if drop.Certain < 1 {
+		t.Fatalf("the fixture no longer matches the rules: secrets.Clean dropped %d certain span(s), want at least 1", drop.Certain)
+	}
+
+	const sid = "dddd1111-2222-4333-8444-555566667777"
+	sessionPath := filepath.Join(userHome, "claude", sid+".jsonl")
+	writeJSONL(t, sessionPath,
+		map[string]any{
+			"type": "user", "sessionId": sid,
+			"uuid": "11111111-0000-4000-8000-000000000001", "parentUuid": "",
+			"timestamp": "2026-01-02T09:00:00.000Z", "cwd": "/tmp/proj",
+			"gitBranch": "main", "version": "2.1.325",
+			"message": map[string]any{"role": "user", "content": userTurn},
+		},
+		map[string]any{
+			"type": "assistant", "sessionId": sid,
+			"uuid": "11111111-0000-4000-8000-000000000002", "parentUuid": "11111111-0000-4000-8000-000000000001",
+			"timestamp": "2026-01-02T09:00:10.000Z", "cwd": "/tmp/proj",
+			"gitBranch": "main", "version": "2.1.325",
+			"message": map[string]any{"role": "assistant",
+				"content": []map[string]any{{"type": "text", "text": agentTurn}}},
+		},
+	)
+
+	// The pass-2 model block: the agent claude, no endpoint.
+	cfg, err := store.LoadConfig(dataHome)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+	cfg.Model = store.ModelConfig{
+		Enabled: true, Agent: "claude",
+		TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+	}
+	writeConfigFile(t, dataHome, cfg)
+
+	// The precondition: the pass-2 window carries the marker
+	// sentence and no secret.
+	a, ok := history.ByName("claude-code")
+	if !ok {
+		t.Fatalf("adapter claude-code not registered")
+	}
+	s, err := a.Parse(sessionPath)
+	if err != nil {
+		t.Fatalf("parse the session: %v", err)
+	}
+	ws, _ := mining.BuildWindows(s, cfg.Pass2AgentMarkers, cfg.Model.WindowChars)
+	if len(ws) == 0 {
+		t.Fatal("BuildWindows produced no window: the session does not reach the pass-2 path")
+	}
+	var joined strings.Builder
+	for _, w := range ws {
+		joined.WriteString(w.Text)
+		joined.WriteByte('\n')
+	}
+	if !strings.Contains(joined.String(), markerSentence) {
+		t.Fatalf("the window lacks the marker sentence:\n%s", joined.String())
+	}
+	if strings.Contains(joined.String(), tokVal) {
+		t.Fatalf("the window carries the secret:\n%s", joined.String())
+	}
+
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	fakeAgentCLI(t, binDir, "claude", agentClaudeOKBody())
+
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run(args, &out, &errOut, now); rc != 0 {
+			t.Fatalf("memorai %v: exit %d\nstdout: %s\nstderr: %s",
+				args, rc, out.String(), errOut.String())
+		}
+		return out.String() + errOut.String()
+	}
+
+	// No CLI output carries the secret.
+	for _, o := range []string{run("backfill"), run("mine")} {
+		if strings.Contains(o, tokVal) {
+			t.Fatalf("a CLI output carries the secret:\n%s", truncateForFailure(o))
+		}
+	}
+
+	// The CLI saw the secret in no argv, environment or stdin.
+	for n := 1; n <= agentCLICallCount(t, binDir); n++ {
+		for _, kind := range []string{"argv", "env", "stdin"} {
+			data, err := os.ReadFile(filepath.Join(binDir, fmt.Sprintf("%s-%d", kind, n)))
+			if err != nil {
+				t.Fatalf("read the recorded %s of call %d: %v", kind, n, err)
+			}
+			if strings.Contains(string(data), tokVal) {
+				t.Fatalf("the %s of CLI call %d carries the secret", kind, n)
+			}
+		}
+	}
+	// The marker sentence: in the window's stdin, never in argv.
+	stdin, err := os.ReadFile(filepath.Join(binDir, "stdin-2"))
+	if err != nil {
+		t.Fatalf("read the window's recorded stdin: %v", err)
+	}
+	if !strings.Contains(string(stdin), markerSentence) {
+		t.Fatalf("the window's stdin lacks the marker sentence:\n%s", string(stdin))
+	}
+	argv, err := os.ReadFile(filepath.Join(binDir, "argv-2"))
+	if err != nil {
+		t.Fatalf("read the window's recorded argv: %v", err)
+	}
+	if strings.Contains(string(argv), markerSentence) {
+		t.Fatalf("the window's argv carries the marker sentence (the prompt is on stdin only):\n%s", string(argv))
+	}
+
+	// No table of the store carries the secret.
+	assertNoCanaryInTables(t, "after mine", dataHome, []e2eCanary{
+		{name: "token-in-chat", subs: []string{tokVal}, fts: tokVal[:20] + "*"},
+	})
+}
+
+// TestMineBillingLine (phase 5b, task 3): the agent may bill an API
+// key instead of the subscription — with ANTHROPIC_API_KEY set,
+// mine prints the warning line once on stderr; unset, no line.
+func TestMineBillingLine(t *testing.T) {
+	const want = "note: ANTHROPIC_API_KEY is set: the claude CLI may bill that API key instead of the subscription"
+	t.Run("key set: the line once on stderr", func(t *testing.T) {
+		home, _ := historySurveyHome(t)
+		agentModelConfig(t, home)
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		fakeAgentCLI(t, binDir, "claude", agentClaudeOKBody())
+		t.Setenv("ANTHROPIC_API_KEY", "k-billing-test")
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+		}
+		if c := strings.Count(errOut.String(), want); c != 1 {
+			t.Errorf("the billing line appears %d time(s) on stderr, want 1\nstderr: %s", c, errOut.String())
+		}
+		if strings.Contains(out.String(), want) {
+			t.Errorf("the billing line is on stdout:\n%s", out.String())
+		}
+	})
+	t.Run("key unset: no line", func(t *testing.T) {
+		home, _ := historySurveyHome(t)
+		agentModelConfig(t, home)
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		fakeAgentCLI(t, binDir, "claude", agentClaudeOKBody())
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine exited %d: %s%s", rc, out.String(), errOut.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("mine printed to stderr: %s", errOut.String())
+		}
+	})
+}

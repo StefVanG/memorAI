@@ -920,7 +920,7 @@ serialised as always. It is never pushed.
 | `review_fallback_minutes` | How long a review item must be open before the configured reviewer agent may decide it while you are present (default 15; 0 turns the age fallback off). Matters only with `reviewer_agent` set. |
 | `review_max_age_days` | The age at which an open review item moves to the `summary`'s `Needs your eye:` list (default 7; 0 disables the aging). |
 | `repo_names` | Maps a repo folder (`~` allowed) to a name that joins the repo's identity (`<root-commit>-<name>`): two projects sharing a first commit (a started-as-copy site) then keep separate memory. Default: empty; a name must match `^[a-z0-9][a-z0-9._-]*$`. |
-| `model` | The optional local-model block the chat-summary mining (pass 2) sends to — `enabled` (default false), `base_url`, `model`, `key_env` (the environment variable holding the key — the key itself is never in the config), `allow_remote` (default false), `timeout_seconds` (default 300; 10–1800), `window_chars` (default 24000; 4000–200000), `max_windows` (default 12; 1–100). Validated only when enabled — see the **Model (optional)** section below. |
+| `model` | The optional block the chat-summary mining (pass 2) sends bounded, secret-cleaned windows to — exactly one transport: the local endpoint (`base_url` plus `model`) or the agent CLI (`agent`: `claude` or `codex`, the CLI you are already logged into — it takes no key). The endpoint's key comes from `key_env` (the environment variable holding it) or `key_command` (the command whose first stdout line is it) — one, never both; the key itself is never in the config. `enabled` (default false), `allow_remote` (default false), `timeout_seconds` (default 300; 10–1800), `window_chars` (default 24000; 4000–200000), `max_windows` (default 12; 1–100). Validated only when enabled — see the **Model (optional)** section below. |
 
 A phase-1 data home (a git repo with `facts/`) is refused by `init`:
 move it away and run `init` again — there is no migration, the new
@@ -928,11 +928,17 @@ store has no history to migrate (docs/design.md §10).
 
 ## Model (optional)
 
-The `model` block of `config.json` configures the local,
-OpenAI-compatible endpoint the chat-summary mining (pass 2) sends
-bounded windows of your sessions to. It is **off by default**: with
-`enabled` false — or the block absent — no command makes a model
-request, and a disabled block is never a config error.
+The `model` block of `config.json` names the transport the
+chat-summary mining (pass 2) carries bounded, secret-cleaned windows
+of your sessions to. It is **off by default**: with `enabled` false
+— or the block absent — no command makes a model request, and a
+disabled block is never a config error. The block carries exactly
+one transport: the local, OpenAI-compatible **endpoint** (`base_url`
+plus `model`) if you have one, or the **agent** CLI (`agent`, the
+`claude` or `codex` you are already logged into) if you don't — the
+two are mutually exclusive, and the agent takes no key of its own.
+
+### The endpoint
 
 - **What is sent.** One request at a time, each a POST to
   `<base_url>/chat/completions` with the model name, a system message
@@ -947,27 +953,81 @@ request, and a disabled block is never a config error.
   unless `allow_remote` is true; otherwise the config is refused,
   naming the rule. The client never follows a redirect, so a local
   endpoint cannot forward the text to another host.
-- **The key is from the environment.** `key_env` names the
-  environment variable holding the endpoint key; it is read at
-  request time and sent as a `Bearer` header. The key is never in
-  `config.json`, never stored, never printed — an error carries the
-  HTTP status, never the response body.
+- **The key is never in the config.** One of two ways, never both:
+  `key_env` names the environment variable holding the key (read at
+  request time, sent as a `Bearer` header), or `key_command` is an
+  argument list run without a shell whose first stdout line is the
+  key (run once per client, killed after 30 s; any failure — a
+  missing binary, a non-zero exit, an empty first line — is the
+  fixed error `key command failed`, never the command's output). An
+  argument that looks like a credential is a config error: the key
+  the command prints is not a key the config stores. The key is
+  never in `config.json`, never stored, never printed — an error
+  carries the HTTP status, never the response body.
 - **Bounded.** `timeout_seconds` (default 300; 10–1800) is the
   deadline of each request; `window_chars` (default 24000; 4000–
   200000) caps the text of one window; `max_windows` (default 12;
   1–100) caps the windows one session may use — a longer session is
   skipped, counted and shown, never cut silently.
 
-An oMLX endpoint on this machine, the key in an environment
-variable:
+An oMLX endpoint on this machine (oMLX's default port), the key in
+the keychain:
 
 ```json
 {
   "model": {
     "enabled": true,
-    "base_url": "http://127.0.0.1:8080/v1",
+    "base_url": "http://127.0.0.1:8000/v1",
     "model": "qwen3.8-27b",
-    "key_env": "MY_MODEL_API_KEY"
+    "key_command": ["security", "find-generic-password", "-s", "omlx", "-a", "memorai", "-w"]
+  }
+}
+```
+
+### The agent (no endpoint)
+
+`agent: "claude"` (or `"codex"`) carries the windows through the
+agent CLI you are already logged into. `model` is optional: the
+CLI's default model is used. `mine` looks the binary up on PATH and
+exits 1 with `mining: the claude command is not on PATH` when it is
+not there. The CLI's login is the subscription — the agent takes no
+key (`key_env` and `key_command` belong to the endpoint; one set on
+an agent block is a config error). But if `ANTHROPIC_API_KEY`
+(claude) or `OPENAI_API_KEY` (codex) is set in your environment, the
+CLI may bill that API key instead of the subscription, and `mine`
+prints the note on stderr before the run.
+
+Every call is locked down: every tool, every hook and every MCP
+server off, no session persistence, no slash commands, a read-only
+sandbox — the exact per-CLI flags are part of the transport, not
+config. The prompt goes on stdin, never in argv or the environment,
+and your environment is passed through unchanged (the CLI logs in
+exactly as it does in your terminal). Each call runs in
+`<data-home>/agent-run/`, a fixed folder emptied before every call:
+no repo instruction files are in reach, and the run's own sessions
+are recognisable and skipped by pass 1 (reason `memorai run`).
+
+Before the first request of every run, a canary check: the CLI is
+asked, in the empty folder, to read a random canary file with any
+tool it has — only the exact answer `NO_TOOLS` in a single turn
+passes. A tool reading the canary, or an answer that proves nothing,
+stops the run before any real window is sent.
+
+Failures are fixed diagnostics, not the CLI's text: the outcome
+maps to a small set of codes — `timeout`, `not logged in`, `agent
+can use tools`, `agent check failed`, `agent failed` — and the
+CLI's stdout and stderr never appear in an error, a stored reason,
+or a printed line (stderr is read, capped, to classify only). Every
+agent failure stops the run: a later window would fail the same
+way, and an unchecked CLI is never run with real windows.
+
+Agent only — no endpoint, no key:
+
+```json
+{
+  "model": {
+    "enabled": true,
+    "agent": "claude"
   }
 }
 ```
