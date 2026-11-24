@@ -23,9 +23,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -706,6 +708,58 @@ func TestKeyCommandFailureFixed(t *testing.T) {
 				t.Errorf("error %q carries the command output", err)
 			}
 		})
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Errorf("the endpoint saw %d request(s), want 0", got)
+	}
+}
+
+// TestKeyCommandGroupKill (Codex review round 1): the key command
+// runs in its own process group, its cancel kills the group, and
+// WaitDelay bounds the wait: a child that holds stdout open (a
+// sleep waited on) cannot keep Run past the deadline — ErrKeyCommand
+// within the deadline, and the child dead after.
+func TestKeyCommandGroupKill(t *testing.T) {
+	dir := t.TempDir()
+	pidfile := filepath.Join(dir, "child.pid")
+	t.Setenv("PATH", dir)
+	old := keyCommandTimeout
+	keyCommandTimeout = time.Second
+	t.Cleanup(func() { keyCommandTimeout = old })
+
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		respond(t, w, "ok")
+	}))
+	defer srv.Close()
+
+	c := newClient(t, store.ModelConfig{
+		Enabled: true, BaseURL: srv.URL, Model: "m",
+		// A command whose child holds stdout open and waits on it:
+		// only a group kill (plus WaitDelay) gets Run back.
+		KeyCommand:     []string{"/bin/sh", "-c", "/bin/sleep 300 & echo $! > " + pidfile + "; wait"},
+		TimeoutSeconds: 30,
+	})
+	start := time.Now()
+	_, err := c.Complete(context.Background(), "s", "u")
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrKeyCommand) {
+		t.Fatalf("Complete = %v, want ErrKeyCommand", err)
+	}
+	if elapsed >= 4*time.Second {
+		t.Errorf("the key command took %v, want the 1 s deadline plus slack", elapsed)
+	}
+	data, rerr := os.ReadFile(pidfile)
+	if rerr != nil {
+		t.Fatalf("read the child pid: %v", rerr)
+	}
+	pid, aerr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if aerr != nil {
+		t.Fatalf("parse the child pid: %v", aerr)
+	}
+	if kerr := syscall.Kill(pid, 0); kerr == nil {
+		t.Errorf("the child (pid %d) is still alive after the group kill", pid)
 	}
 	if got := atomic.LoadInt32(&hits); got != 0 {
 		t.Errorf("the endpoint saw %d request(s), want 0", got)

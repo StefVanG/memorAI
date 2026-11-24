@@ -488,12 +488,20 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 				rep.Stopped = reason
 				return rep, nil
 			}
+			// Only a request that actually went out grows the
+			// count: an endpoint whose key command fails spends
+			// nothing (the agent client always spent one — its
+			// count grows before the CLI runs), and a failed call
+			// must not leave the row and the report disagreeing.
+			before := c.Requests()
 			raw, err := c.Complete(ctx, SystemPrompt, w.Text)
-			sessReqs++
-			row.Requests = sessReqs
-			// The request was sent: the run belongs to a batch from
-			// here on, whatever the answer.
-			fixBatch()
+			if c.Requests() > before {
+				sessReqs++
+				row.Requests = sessReqs
+				// The request was sent: the run belongs to a
+				// batch from here on, whatever the answer.
+				fixBatch()
+			}
 			if err != nil {
 				if model.StopsRun(err) {
 					// The run must stop after this failure: a
@@ -566,10 +574,13 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 				rep.Stopped = reason
 				return rep, nil
 			}
+			before := c.Requests()
 			raw, err := c.Complete(ctx, MergePrompt, mergeInput(windowResults, ws))
-			sessReqs++
-			row.Requests = sessReqs
-			fixBatch()
+			if c.Requests() > before {
+				sessReqs++
+				row.Requests = sessReqs
+				fixBatch()
+			}
 			if err != nil {
 				if model.StopsRun(err) {
 					// Like a window failure: the run stops after

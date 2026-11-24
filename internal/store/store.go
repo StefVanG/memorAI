@@ -333,10 +333,16 @@ var miningMarkerKinds = map[string]bool{
 // a phase-1 config knows the key is gone on purpose, not by accident.
 const removedConfigKeys = "quiet_minutes, global_rule_files, repo_rule_files"
 
-// Home returns the data home directory: $MEMORAI_HOME when set,
-// otherwise ~/.memorai.
+// Home returns the data home directory: $MEMORAI_HOME when set
+// (resolved to an absolute path — a relative value is read against
+// the caller's working directory, and the lock, the database and
+// the config must mean the same folder no matter where the command
+// is run from), otherwise ~/.memorai.
 func Home() string {
 	if h := os.Getenv("MEMORAI_HOME"); h != "" {
+		if abs, err := filepath.Abs(h); err == nil {
+			return abs
+		}
 		return h
 	}
 	home, err := os.UserHomeDir()
@@ -552,11 +558,13 @@ func SetModelTransport(home string, t ModelConfig, now time.Time) (string, error
 	}
 	// The old model block as raw JSON: its tuning fields (and every
 	// field this write does not name) survive the replace. A
-	// missing or non-object block starts empty.
+	// missing, null or non-object block starts empty (null
+	// unmarshals to a nil map, which the writes below would panic
+	// on).
 	block := map[string]json.RawMessage{}
 	if raw, ok := top["model"]; ok {
 		var b map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &b); err == nil {
+		if err := json.Unmarshal(raw, &b); err == nil && b != nil {
 			block = b
 		}
 	}
@@ -613,10 +621,14 @@ func SetModelTransport(home string, t ModelConfig, now time.Time) (string, error
 	if _, err := parseConfig(buf.Bytes()); err != nil {
 		return "", err
 	}
-	// The backup, then the atomic replace.
-	bak := filepath.Join(home, "config.json.bak-"+now.Format("20060102-150405"))
-	if err := os.WriteFile(bak, old, 0o600); err != nil {
-		return "", fmt.Errorf("memorai: write config backup: %w", err)
+	// The backup, then the atomic replace. The backup is created
+	// exclusively (O_EXCL): two writes in the same second must
+	// keep both old states, and a symlink at the name is never
+	// written through (the file is created, not opened). A name
+	// collision moves on to -2, -3, ... up to 100 attempts.
+	bak, err := writeBackup(home, old, now)
+	if err != nil {
+		return "", err
 	}
 	// json.RawMessage marshals as its exact bytes: the validated
 	// content goes in, not a re-marshal.
@@ -624,6 +636,39 @@ func SetModelTransport(home string, t ModelConfig, now time.Time) (string, error
 		return "", err
 	}
 	return bak, nil
+}
+
+// writeBackup writes old to an exclusive config backup:
+// config.json.bak-<stamp>, then the same name with -2, -3, ... on
+// a collision, up to 100 attempts (a long-lived home with a backup
+// for every write of a second must fail, not overwrite). O_EXCL
+// creates the file: a pre-placed symlink at the name is refused,
+// never followed, and nothing existing is ever overwritten.
+func writeBackup(home string, old []byte, now time.Time) (string, error) {
+	stamp := "config.json.bak-" + now.Format("20060102-150405")
+	for i := 0; i < 100; i++ {
+		name := stamp
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d", stamp, i+1)
+		}
+		path := filepath.Join(home, name)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", fmt.Errorf("memorai: write config backup: %w", err)
+		}
+		if _, err := f.Write(old); err != nil {
+			f.Close()
+			return "", fmt.Errorf("memorai: write config backup: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return "", fmt.Errorf("memorai: write config backup: %w", err)
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("memorai: write config backup: 100 backups already exist for this second")
 }
 
 // LoadConfig reads config.json from the data home. Fields absent from

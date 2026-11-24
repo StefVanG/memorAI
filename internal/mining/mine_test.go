@@ -693,12 +693,16 @@ func pass2Rows(t *testing.T, d *db.DB) map[string]pass2Row {
 
 // fakeAgentCLI writes a fake agent CLI named name into dir (the test
 // points PATH at dir). Each call it records its argv (one argument
-// per line) into argv-<n>, its stdin into stdin-<n>, its
-// environment into env-<n>, and its working directory into cwd-<n>,
-// bumps the counter file in dir, and runs body — which may branch
-// on $n, the call number. The script is bash and uses no external
-// command (the test's PATH holds the fake and nothing else);
-// /bin/sleep and /usr/bin/env are the exceptions, by absolute path.
+// per line) into argv-<n>, its stdin into stdin-<n>, its working
+// directory into cwd-<n>, and only whether the synthetic
+// MEMORAI_TEST_ENV_MARK= environment marker is present into
+// env-hit-<n> — the environment itself is never dumped, so a
+// developer's real key can never reach the disk. It bumps the
+// counter file in dir and runs body — which may branch on $n, the
+// call number. The script is bash and uses no external command (the
+// test's PATH holds the fake and nothing else); /bin/sleep,
+// /usr/bin/env and /usr/bin/grep are the exceptions, by absolute
+// path.
 func fakeAgentCLI(t *testing.T, dir, name, body string) {
 	t.Helper()
 	script := "#!/bin/bash\n" +
@@ -712,7 +716,7 @@ func fakeAgentCLI(t *testing.T, dir, name, body string) {
 		"IFS= read -r -d '' data || true\n" +
 		"printf '%s' \"$data\" > \"$R/stdin-$n\"\n" +
 		"pwd > \"$R/cwd-$n\"\n" +
-		"/usr/bin/env > \"$R/env-$n\"\n" +
+		"/usr/bin/env | /usr/bin/grep -qF \"MEMORAI_TEST_ENV_MARK=\" && echo hit > \"$R/env-hit-$n\"\n" +
 		body
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake %s: %v", name, err)
@@ -737,6 +741,20 @@ func agentCallCount(t *testing.T, dir string) int {
 	return n
 }
 
+// assertEnvHits proves the fake CLI actually saw the synthetic
+// environment marker on every call it made: the env itself is never
+// dumped, only the marker's presence, so this is also the proof the
+// recording path works.
+func assertEnvHits(t *testing.T, dir string) {
+	t.Helper()
+	n := agentCallCount(t, dir)
+	for i := 1; i <= n; i++ {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("env-hit-%d", i))); err != nil {
+			t.Fatalf("call %d of %d: the synthetic env marker was not recorded: %v", i, n, err)
+		}
+	}
+}
+
 // seedAndMineAgent seeds single-window sessions, backfills them and
 // runs one Mine through the agent transport: the model block is the
 // enabled agent named by agent, the fake CLI is on PATH through
@@ -751,6 +769,7 @@ func seedAndMineAgent(t *testing.T, home, root string, cfg store.Config, d *db.D
 	}
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
+	t.Setenv("MEMORAI_TEST_ENV_MARK", "mark-1")
 	fakeAgentCLI(t, binDir, agent, body)
 	c, err := model.Open(cfg.Model, home)
 	if err != nil {
@@ -760,6 +779,7 @@ func seedAndMineAgent(t *testing.T, home, root string, cfg store.Config, d *db.D
 	if err != nil {
 		t.Fatalf("Mine: %v", err)
 	}
+	assertEnvHits(t, binDir)
 	return rep, binDir
 }
 
@@ -878,6 +898,7 @@ func TestMinePauseDuringCanary(t *testing.T) {
 	home, root, cfg, d := mineEnv(t)
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
+	t.Setenv("MEMORAI_TEST_ENV_MARK", "mark-1")
 	// The canary writes a started file, waits for a go file, then
 	// answers NO_TOOLS: the test sets the pause while it waits.
 	body := "if [ \"$n\" -eq 1 ]; then\n" +
@@ -932,7 +953,59 @@ func TestMinePauseDuringCanary(t *testing.T) {
 	if n := agentCallCount(t, binDir); n != 1 {
 		t.Errorf("the fake saw %d call(s), want exactly 1 (the canary: 0 window calls)", n)
 	}
+	assertEnvHits(t, binDir)
 	if rows := pass2Rows(t, d); len(rows) != 0 {
 		t.Errorf("pass2 rows = %d, want 0 (no session row is written)", len(rows))
+	}
+}
+
+// TestMineKeyCommandFailureIsNotARequest (Codex review round 1):
+// an endpoint whose key command fails spends no request — the
+// session row and the report both say zero requests and batch zero,
+// the run stops with the fixed reason, and the second session is
+// untouched.
+func TestMineKeyCommandFailureIsNotARequest(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	script := filepath.Join(dir, "keycmd")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write the key command: %v", err)
+	}
+	cfg.Model.BaseURL = m.srv.URL
+	cfg.Model.KeyCommand = []string{script}
+	seedSessions(t, root, "a", "b")
+	backfillSeed(t, d, cfg)
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if rep.Stopped != "key command failed" {
+		t.Errorf("Stopped = %q, want key command failed", rep.Stopped)
+	}
+	if rep.Requests != 0 || rep.Batch != 0 {
+		t.Errorf("report = %+v, want 0 requests and batch 0 (a failed key command spends nothing)", rep)
+	}
+	if n := atomic.LoadInt32(&m.requests); n != 0 {
+		t.Errorf("the endpoint saw %d request(s), want 0", n)
+	}
+	rows := pass2Rows(t, d)
+	if len(rows) != 1 {
+		t.Fatalf("pass2 rows = %d, want exactly 1 (the failed session; the second is untouched)", len(rows))
+	}
+	var row pass2Row
+	for _, r := range rows {
+		row = r
+	}
+	if row.State != "failed" || row.Reason != "key command failed" {
+		t.Errorf("row = state %q reason %q, want failed / key command failed", row.State, row.Reason)
+	}
+	if row.Requests != 0 || row.Batch != 0 {
+		t.Errorf("row requests = %d batch = %d, want 0 and 0", row.Requests, row.Batch)
 	}
 }

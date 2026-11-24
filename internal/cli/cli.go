@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -2073,6 +2074,13 @@ var setupStdin io.Reader = os.Stdin
 // reachability check, not a health check).
 const setupProbeTimeout = 2 * time.Second
 
+// setupAgentTimeout bounds the setup's own agent canary calls: 120
+// s is long enough for a cold CLI (the canary is a real model call)
+// and short enough that a hung one does not hold the run. A
+// package var so a test can shorten it (the timeout test cannot
+// wait 120 s).
+var setupAgentTimeout = 120 * time.Second
+
 // setupProbe is the probe's HTTP client: loopback-only dials, no
 // redirects, bounded.
 var setupProbe = newSetupProbeClient()
@@ -2105,30 +2113,33 @@ func setupLoopbackDial(ctx context.Context, network, addr string) (net.Conn, err
 }
 
 // setupParseModelList reads an OpenAI-compatible /models body and
-// returns its model names (an unparseable or empty list is nil).
-func setupParseModelList(body []byte) []string {
+// returns its model names and whether the body is a model list at
+// all (an unparseable body is not). A valid empty list is the
+// server's saying "I am here, but no model is loaded" — found,
+// with no names, not absent.
+func setupParseModelList(body []byte) (ids []string, valid bool) {
 	var list struct {
 		Data []struct {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil {
-		return nil
+		return nil, false
 	}
-	var ids []string
 	for _, m := range list.Data {
 		if m.ID != "" {
 			ids = append(ids, m.ID)
 		}
 	}
-	return ids
+	return ids, true
 }
 
 // setupProbeEndpoint does one bounded GET of <base>/models and
 // reports the server: absent (no answer, another status, or a body
-// that is not a model list), present without a key (the list), or
+// that is not a model list), present without a key (the list,
+// possibly empty — the server answers but holds no model), or
 // present behind a key (a 401).
-func setupProbeEndpoint(base string) (models []string, needsKey, ok bool) {
+func setupProbeEndpoint(base string) (models []string, needsKey, found bool) {
 	req, err := http.NewRequest(http.MethodGet, base+"/models", nil)
 	if err != nil {
 		return nil, false, false
@@ -2144,10 +2155,8 @@ func setupProbeEndpoint(base string) (models []string, needsKey, ok bool) {
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
-		if ids := setupParseModelList(body); len(ids) > 0 {
-			return ids, false, true
-		}
-		return nil, false, false
+		ids, valid := setupParseModelList(body)
+		return ids, false, valid
 	case http.StatusUnauthorized:
 		return nil, true, true
 	}
@@ -2177,7 +2186,11 @@ func setupKeyedModels(base, key string) []string {
 	if err != nil {
 		return nil
 	}
-	return setupParseModelList(body)
+	ids, valid := setupParseModelList(body)
+	if !valid {
+		return nil
+	}
+	return ids
 }
 
 // setupReader carries one buffered line reader over setupStdin (one
@@ -2295,20 +2308,39 @@ func runSetupModel(rest []string, stdout, stderr io.Writer) int {
 func setupFindTransport(home string, yes bool, modelName string, r *setupReader, stdout, stderr io.Writer) (store.ModelConfig, bool) {
 	for _, s := range setupServers {
 		base := fmt.Sprintf("http://127.0.0.1:%d/v1", s.Port)
-		models, needsKey, ok := setupProbeEndpoint(base)
-		if !ok {
+		models, needsKey, found := setupProbeEndpoint(base)
+		if !found {
 			continue
+		}
+		// The endpoint answers but holds no model: it is the
+		// transport the user meant, and a silent fallback to an
+		// agent would hide the empty server. Fixed error, no
+		// fallback.
+		if !needsKey && len(models) == 0 {
+			fmt.Fprintf(stderr, "memorai: setup model: the endpoint at %s lists no models; load a model in it and rerun\n", base)
+			return store.ModelConfig{}, false
 		}
 		return setupEndpointBlock(base, models, needsKey, yes, modelName, r, stdout, stderr)
 	}
 	for _, name := range []string{"claude", "codex"} {
-		c, err := model.Open(store.ModelConfig{Enabled: true, Agent: name}, home)
+		// The canary is a real model call through the CLI: it gets
+		// the setup's own agent timeout, not the block's 300 s
+		// write-time default (a hung CLI must not hold the run).
+		c, err := model.Open(store.ModelConfig{
+			Enabled: true, Agent: name,
+			TimeoutSeconds: int(setupAgentTimeout.Seconds()),
+		}, home)
 		if errors.Is(err, model.ErrAgentMissing) {
 			continue
 		}
 		if err != nil {
 			fail(err, stderr)
 			return store.ModelConfig{}, false
+		}
+		// The billing warning, before the canary: the user reads
+		// what the canary is about to spend before it is spent.
+		if line := model.BillingWarning(store.ModelConfig{Agent: name}); line != "" {
+			fmt.Fprintln(stdout, line)
 		}
 		if err := c.Check(context.Background()); err != nil {
 			fmt.Fprintf(stdout, "%s: %s, not used\n", name, model.Reason(err))
@@ -2353,6 +2385,13 @@ func setupEndpointBlock(base string, models []string, needsKey, yes bool, modelN
 				fail(err, stderr)
 				return store.ModelConfig{}, false
 			}
+			// A named variable that is unset or empty can never
+			// yield a key: fail now, not on the first mined
+			// request.
+			if os.Getenv(name) == "" {
+				fmt.Fprintf(stderr, "memorai: setup model: the environment variable %s is not set\n", name)
+				return store.ModelConfig{}, false
+			}
 			block.KeyEnv = name
 		case "command":
 			cmdLine, err := r.ask("command, one argument per space (no spaces in paths): ")
@@ -2360,7 +2399,21 @@ func setupEndpointBlock(base string, models []string, needsKey, yes bool, modelN
 				fail(err, stderr)
 				return store.ModelConfig{}, false
 			}
-			block.KeyCommand = strings.Fields(cmdLine)
+			args := strings.Fields(cmdLine)
+			// An argument that looks like a credential is
+			// refused before the command runs and before anything
+			// of it is printed: the key belongs in the keychain or
+			// an environment variable, not in the config. The same
+			// rule the config parser enforces at read (the command
+			// would otherwise be stored, printed, and run — with
+			// the credential in every one).
+			for _, a := range args {
+				if secrets.Contains(a) {
+					fmt.Fprintln(stderr, "memorai: setup model: an argument of the key command looks like a credential; put the key in the keychain or an environment variable")
+					return store.ModelConfig{}, false
+				}
+			}
+			block.KeyCommand = args
 		default:
 			fmt.Fprintln(stderr, "memorai: setup model: the key source must be env or command")
 			return store.ModelConfig{}, false
@@ -2421,13 +2474,30 @@ func setupChooseModel(models []string, yes bool, r *setupReader, stdout, stderr 
 	return models[n-1], true
 }
 
+// redactedBaseURL is the base_url with its userinfo removed: a
+// loopback URL with a user:pass is a credential the print may not
+// carry. A URL that does not parse prints as <redacted> rather than
+// as itself.
+func redactedBaseURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted>"
+	}
+	if u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
 // setupModelBlockPrint is the model block as setup model prints it:
 // the set transport fields, then the tuning fields, empty ones left
-// out — the same fields the written file carries.
+// out — the same fields the written file carries, the base_url
+// without its userinfo.
 func setupModelBlockPrint(m store.ModelConfig) string {
 	fields := map[string]any{"enabled": m.Enabled}
 	if m.BaseURL != "" {
-		fields["base_url"] = m.BaseURL
+		fields["base_url"] = redactedBaseURL(m.BaseURL)
 	}
 	if m.Model != "" {
 		fields["model"] = m.Model

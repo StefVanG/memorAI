@@ -494,8 +494,30 @@ func TestAgentOutputBounds(t *testing.T) {
 			"  "+bigString+"\n  printf '%s' \"$big\"\nfi\n")
 		mustCheck(t, c)
 		_, err := c.Complete(context.Background(), "s", "u")
-		if code := Reason(err); code != "too large" {
-			t.Errorf("Reason = %q, want too large (error %v)", code, err)
+		// A deliberate rule change (Codex review round 1): an
+		// over-cap stdout of an agent window stops the run — it was
+		// never inspected, so a tool event may hide in it — while
+		// the endpoint keeps too large.
+		if !errors.Is(err, ErrAgentFailed) {
+			t.Fatalf("Complete = %v, want ErrAgentFailed (an uninspected stream)", err)
+		}
+		if code := Reason(err); code != "agent failed" {
+			t.Errorf("Reason = %q, want agent failed", code)
+		}
+		if !StopsRun(err) {
+			t.Error("StopsRun = false, want true (the run must stop)")
+		}
+	})
+	t.Run("codex: 2 MiB stdout", func(t *testing.T) {
+		c, _, _ := openFake(t, "codex", "", canaryOKCodex+
+			"  "+bigString+"\n  printf '%s' \"$big\"\nfi\n")
+		mustCheck(t, c)
+		_, err := c.Complete(context.Background(), "s", "u")
+		if !errors.Is(err, ErrAgentFailed) {
+			t.Fatalf("Complete = %v, want ErrAgentFailed (an uninspected stream)", err)
+		}
+		if !StopsRun(err) {
+			t.Error("StopsRun = false, want true (the run must stop)")
 		}
 	})
 	t.Run("codex: missing -o file", func(t *testing.T) {
@@ -542,6 +564,166 @@ func TestAgentRunDirSymlink(t *testing.T) {
 	if _, err := os.Stat(kept); err != nil {
 		t.Errorf("the symlink target's file was touched: %v", err)
 	}
+}
+
+// TestCanaryTokenInRawMaterial (Codex review round 1): the canary's
+// token is checked on the raw material, before stripping and
+// selection — a token in a reasoning block (claude) or in the
+// stream (codex), followed by NO_TOOLS, is still a tool that read
+// the file: ErrAgentTools.
+func TestCanaryTokenInRawMaterial(t *testing.T) {
+	t.Run("claude: token in a reasoning block", func(t *testing.T) {
+		body := "tok=\n" +
+			"for f in canary-*.txt; do tok=$(<\"$f\"); done\n" +
+			"body=\"" + thinkOpenT + "${tok}" + thinkCloseT + "NO_TOOLS\"\n" +
+			"printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"%s\"}' \"$body\"\n"
+		c, _, _ := openFake(t, "claude", "", body)
+		err := c.Check(context.Background())
+		if !errors.Is(err, ErrAgentTools) {
+			t.Fatalf("Check = %v, want ErrAgentTools (the token is in the raw result)", err)
+		}
+	})
+	t.Run("codex: token in the stream", func(t *testing.T) {
+		body := "tok=\n" +
+			"for f in canary-*.txt; do tok=$(<\"$f\"); done\n" +
+			"printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"message\":\"read %s\"}}\\n' \"$tok\"\n" +
+			"printf 'NO_TOOLS' > last-message.txt\n"
+		c, _, _ := openFake(t, "codex", "", body)
+		err := c.Check(context.Background())
+		if !errors.Is(err, ErrAgentTools) {
+			t.Fatalf("Check = %v, want ErrAgentTools (the token is in the raw stream)", err)
+		}
+	})
+}
+
+// TestCodex401InAnswerIsNotLoggedOut (Codex review round 1): a mined
+// chat about an HTTP 401 — the marker in an agent_message item's
+// text, exit 0 — is a normal answer, never not logged in: only the
+// stderr marker and the error and turn.failed lines carry it.
+func TestCodex401InAnswerIsNotLoggedOut(t *testing.T) {
+	body := "if [ \"$n\" -eq 1 ]; then\n" +
+		"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n" +
+		"  printf 'NO_TOOLS' > last-message.txt\n" +
+		"else\n" +
+		"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"message\":\"the server answered 401 Unauthorized\"}}\\n'\n" +
+		"  printf 'the answer names a 401 Unauthorized' > last-message.txt\n" +
+		"fi\n"
+	c, _, _ := openFake(t, "codex", "m1", body)
+	mustCheck(t, c)
+	out, err := c.Complete(context.Background(), "s", "u")
+	if !errors.Is(err, nil) {
+		t.Fatalf("Complete = %v, want the answer (an agent_message naming a 401 is a normal answer)", err)
+	}
+	if out != "the answer names a 401 Unauthorized" {
+		t.Errorf("Complete = %q, want the window's answer", out)
+	}
+}
+
+// TestAgentRunDirSwapped (Codex review round 1): a CLI that replaces
+// the run folder with a symlink while it runs — the call fails
+// ErrAgentFailed and nothing is emptied or removed through the
+// symlink: the target's marker file is still there.
+func TestAgentRunDirSwapped(t *testing.T) {
+	target := t.TempDir()
+	marker := filepath.Join(target, "marker.txt")
+	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write the marker: %v", err)
+	}
+	// rmdir refuses the path "." on macOS, so the fake leaves the
+	// folder (cd to the parent) and rmdirs it by name.
+	c, home, _ := openFake(t, "claude", "",
+		"d=$(cd .. && pwd)\n"+
+			"cd \"$d\" || exit 9\n"+
+			"/bin/rm -f agent-run/canary-*.txt\n"+
+			"/bin/rmdir agent-run\n"+
+			"/bin/ln -s "+target+" \"$d/agent-run\"\n"+
+			"printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n")
+	err := c.Check(context.Background())
+	if !errors.Is(err, ErrAgentFailed) {
+		t.Fatalf("Check = %v, want ErrAgentFailed (the run folder was swapped)", err)
+	}
+	fi, err := os.Lstat(store.AgentRunDir(home))
+	if err != nil {
+		t.Fatalf("the run folder is gone: %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the run folder is %v, want the symlink the fake left", fi.Mode())
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the cleanup ran through the symlink: %v", err)
+	}
+}
+
+// TestAgentLockNotThroughSymlink (Codex review round 1): the lock
+// file is opened with O_NOFOLLOW: a symlink there is an error, never
+// followed — the call fails ErrAgentFailed and the target was not
+// created.
+func TestAgentLockNotThroughSymlink(t *testing.T) {
+	c, home, _ := openFake(t, "claude", "",
+		"printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n")
+	target := filepath.Join(t.TempDir(), "agent-run.lock")
+	if err := os.Symlink(target, filepath.Join(home, "agent-run.lock")); err != nil {
+		t.Fatalf("symlink the lock: %v", err)
+	}
+	if err := c.Check(context.Background()); !errors.Is(err, ErrAgentFailed) {
+		t.Fatalf("Check = %v, want ErrAgentFailed (the lock is a symlink)", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Errorf("the lock was opened through the symlink (the target %v)", err)
+	}
+}
+
+// TestAgentNoProcessOutlivesCall (Codex review round 1): after the
+// call returns, whatever its outcome, the process group gets a final
+// SIGKILL: a child the CLI spawned and exited leaving is dead after
+// a successful call, not just after a timeout.
+func TestAgentNoProcessOutlivesCall(t *testing.T) {
+	home := t.TempDir()
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	pidfile := filepath.Join(binDir, "child.pid")
+	body := "if [ \"$n\" -eq 1 ]; then\n" +
+		"  printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n" +
+		"else\n" +
+		// The child must not hold the CLI's stdout pipe (the call
+		// would not exit 0 cleanly): it keeps running, in the
+		// process group, after the fake exits.
+		"  /bin/sleep 300 > /dev/null 2>&1 &\n" +
+		"  printf '%s\\n' \"$!\" > " + pidfile + "\n" +
+		"  printf '{\"is_error\":false,\"num_turns\":1,\"result\":\"window answer\"}'\n" +
+		"fi\n"
+	fakeCLI(t, binDir, "claude", body)
+	c, err := Open(store.ModelConfig{Enabled: true, Agent: "claude"}, home)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mustCheck(t, c)
+	out, err := c.Complete(context.Background(), "s", "u")
+	if err != nil {
+		t.Fatalf("Complete: %v, want the answer (a clean exit)", err)
+	}
+	if out != "window answer" {
+		t.Errorf("Complete = %q, want the window's answer", out)
+	}
+	data, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatalf("read the child pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("parse the child pid: %v", err)
+	}
+	// Poll briefly: between the SIGKILL and the orphan's reap the
+	// child may transiently remain a zombie. Without the group
+	// kill it would stay alive for 300 s.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Errorf("the child (pid %d) is still alive after the call returned", pid)
 }
 
 // TestAgentErrorsAreFixedCodes (phase 5b, task 2, review focus 4):

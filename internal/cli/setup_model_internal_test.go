@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,11 +535,22 @@ func TestSetupModelConfirms(t *testing.T) {
 }
 
 // TestSetupModelNeedsInit: the home must exist before anything is
-// probed or created: an uninitialised one is refused, and nothing is
+// probed or created: an uninitialised one is refused before any
+// discovery (no endpoint probe, no agent CLI call), and nothing is
 // written into it.
 func TestSetupModelNeedsInit(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("MEMORAI_HOME", home)
+	// Reachable fixtures: the refusal must happen before either is
+	// touched.
+	var hits int32
+	setupModelServer(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	})
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	marker := filepath.Join(binDir, "claude-called")
+	setupFakeAgent(t, binDir, "claude", ": > "+marker+"\n")
 
 	var out, errOut bytes.Buffer
 	if rc := Run([]string{"setup", "model", "--yes"}, &out, &errOut, time.Now()); rc != 1 {
@@ -546,6 +558,12 @@ func TestSetupModelNeedsInit(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "is not initialized; run memorai init") {
 		t.Errorf("stderr does not name the missing init:\n%s", errOut.String())
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Errorf("the endpoint was probed %d time(s), want 0 (discovery is skipped before the init check)", n)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the claude CLI was called before the init check (the marker %s exists)", marker)
 	}
 	entries, err := os.ReadDir(home)
 	if err != nil {
@@ -581,5 +599,198 @@ func TestSetupModelBillingLine(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("the output misses the billing warning %q:\n%s", want, out.String())
+	}
+}
+
+// TestSetupModelAgentCanaryDeadline (Codex review round 1): the
+// setup's own agent canary calls are bounded by setupAgentTimeout
+// (120 s, shortened here): a CLI that hangs is reported "timeout,
+// not used" and the run goes on to the next agent, without waiting
+// out the block's 300 s default.
+func TestSetupModelAgentCanaryDeadline(t *testing.T) {
+	home := setupModelHome(t)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	setupFakeAgent(t, binDir, "claude", "/bin/sleep 300\n")
+	setupFakeAgent(t, binDir, "codex", setupCodexCanaryPass)
+	setupModelNoServer(t)
+	old := setupAgentTimeout
+	setupAgentTimeout = 2 * time.Second
+	t.Cleanup(func() { setupAgentTimeout = old })
+
+	start := time.Now()
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"setup", "model", "--yes"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("setup model exited %d: %s", rc, errOut.String())
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Errorf("setup took %s, want under 5 s (the hung canary must time out at 2 s)", elapsed)
+	}
+	m := setupModelConfig(t, home)
+	if !m.Enabled || m.Agent != "codex" {
+		t.Errorf("Model = %+v, want the enabled codex agent block (setup went on to codex)", m)
+	}
+	if !strings.Contains(out.String(), "claude: timeout, not used") {
+		t.Errorf("the timed-out claude is not reported by name and reason:\n%s", out.String())
+	}
+}
+
+// TestSetupModelBillingWarningBeforeCanary (Codex review round 1):
+// the billing warning is printed before the agent's canary runs —
+// the user reads what the canary is about to spend before it is
+// spent — so the line precedes the proposed block in the output.
+func TestSetupModelBillingWarningBeforeCanary(t *testing.T) {
+	setupModelHome(t)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	t.Setenv("ANTHROPIC_API_KEY", "k-test")
+	setupFakeAgent(t, binDir, "claude", setupClaudeCanaryPass)
+	setupModelNoServer(t)
+
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"setup", "model", "--yes"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("setup model exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	want := model.BillingWarning(store.ModelConfig{Enabled: true, Agent: "claude"})
+	if want == "" {
+		t.Fatal("BillingWarning must name the env var for the claude agent")
+	}
+	if i := strings.Index(s, want); i < 0 {
+		t.Fatalf("the output misses the billing warning %q:\n%s", want, s)
+	} else if j := strings.Index(s, "proposed model block:"); j < 0 || i > j {
+		t.Errorf("the billing warning must come before the proposed block:\n%s", s)
+	}
+}
+
+// TestSetupModelEmptyModelList (Codex review round 1): a 200 with a
+// valid empty model list is an endpoint that answers but holds no
+// model: the fixed error names it, nothing is written, and there is
+// no fallback to the agent CLIs (which would hide the empty server).
+func TestSetupModelEmptyModelList(t *testing.T) {
+	home := setupModelHome(t)
+	port := setupModelServer(t, modelListHandler())
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	marker := filepath.Join(t.TempDir(), "claude-called")
+	setupFakeAgent(t, binDir, "claude", ": > "+marker+"\n")
+
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"setup", "model", "--yes"}, &out, &errOut, time.Now()); rc != 1 {
+		t.Fatalf("setup model exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	want := fmt.Sprintf("memorai: setup model: the endpoint at http://127.0.0.1:%d/v1 lists no models; load a model in it and rerun", port)
+	if !strings.Contains(errOut.String(), want) {
+		t.Errorf("stderr misses the empty-list message:\n%s", errOut.String())
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the claude CLI was called after the endpoint answered (the marker %s exists)", marker)
+	}
+	if m := setupModelConfig(t, home); m.Enabled {
+		t.Errorf("Model = %+v, want no enabled block written", m)
+	}
+}
+
+// TestSetupModelKeyCommandCredential (Codex review round 1): a key
+// command whose argument looks like a credential is refused before
+// it runs and before anything of it is printed: the fixed error
+// names the rule, the fake binary proves it never ran, the
+// credential appears in no output, and nothing is written.
+func TestSetupModelKeyCommandCredential(t *testing.T) {
+	home := setupModelHome(t)
+	setupModelServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	cred := "sk-" + strings.Repeat("a", 20)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	marker := filepath.Join(t.TempDir(), "security-called")
+	setupFakeAgent(t, binDir, "security", ": > "+marker+"\n"+"printf 'k-777'\n")
+
+	setupModelStdin(t, "command\nsecurity -w "+cred+"\n")
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"setup", "model"}, &out, &errOut, time.Now()); rc != 1 {
+		t.Fatalf("setup model exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	want := "memorai: setup model: an argument of the key command looks like a credential; put the key in the keychain or an environment variable"
+	if !strings.Contains(errOut.String(), want) {
+		t.Errorf("stderr misses the credential message:\n%s", errOut.String())
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the key command ran before the credential check (the marker %s exists)", marker)
+	}
+	if s := out.String() + errOut.String(); strings.Contains(s, cred) {
+		t.Errorf("the credential is printed in the output:\n%s", s)
+	}
+	if m := setupModelConfig(t, home); m.Enabled {
+		t.Errorf("Model = %+v, want no enabled block written", m)
+	}
+}
+
+// TestSetupModelPrintRedactsURLCredentials (Codex review round 1):
+// a base_url that carries userinfo is printed without it: the
+// password appears in no output, while the written block carries
+// the answering endpoint.
+func TestSetupModelPrintRedactsURLCredentials(t *testing.T) {
+	home := setupModelHome(t)
+	// The userinfo-bearing URL, built by concatenation: no line of
+	// this file spells a full credential URL in one piece.
+	oldBase := "http" + "://user:synthpass@127.0.0.1:8000/v1"
+	old := []byte(`{"model":{"enabled":true,"base_url":"` + oldBase + `","model":"m"}}
+`)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), old, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	port := setupModelServer(t, modelListHandler("model-a"))
+
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"setup", "model", "--yes", "--replace"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("setup model --replace exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), "synthpass") {
+		t.Errorf("the base_url's password is printed:\n%s", out.String())
+	}
+	m := setupModelConfig(t, home)
+	want := fmt.Sprintf("http://127.0.0.1:%d/v1", port)
+	if !m.Enabled || m.BaseURL != want || m.Model != "model-a" {
+		t.Errorf("Model = %+v, want the enabled block for %s with model-a", m, want)
+	}
+}
+
+// TestSetupModelEnvVarNotSet (Codex review round 1): a key source
+// named as an environment variable that is unset (or set but empty)
+// is refused before anything is written: the fixed error names the
+// variable, the key command path is never entered.
+func TestSetupModelEnvVarNotSet(t *testing.T) {
+	for _, tc := range []struct{ name, env string }{
+		{"unset", "SETUP_MODEL_TEST_VAR_UNSET"},
+		{"empty", "SETUP_MODEL_TEST_VAR_EMPTY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupModelHome(t)
+			if tc.name == "empty" {
+				t.Setenv(tc.env, "")
+			} else if v, ok := os.LookupEnv(tc.env); ok {
+				t.Fatalf("the test env carries %s=%q; rename the fixture variable", tc.env, v)
+			}
+			setupModelServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+			})
+			t.Setenv("PATH", t.TempDir())
+			setupModelStdin(t, "env\n"+tc.env+"\n")
+
+			var out, errOut bytes.Buffer
+			if rc := Run([]string{"setup", "model"}, &out, &errOut, time.Now()); rc != 1 {
+				t.Fatalf("setup model exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+			}
+			want := "memorai: setup model: the environment variable " + tc.env + " is not set"
+			if !strings.Contains(errOut.String(), want) {
+				t.Errorf("stderr misses the message:\n%s", errOut.String())
+			}
+			if m := setupModelConfig(t, home); m.Enabled {
+				t.Errorf("Model = %+v, want no enabled block written", m)
+			}
+		})
 	}
 }

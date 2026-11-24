@@ -136,8 +136,9 @@ func Reason(err error) string {
 }
 
 // keyCommandTimeout is the kill deadline of the key command (phase
-// 5b): a keychain that hangs must not hang the run.
-const keyCommandTimeout = 30 * time.Second
+// 5b): a keychain that hangs must not hang the run. A package var
+// so a test can shorten it (the group-kill test cannot wait 30 s).
+var keyCommandTimeout = 30 * time.Second
 
 // keyCommandMaxOut caps the key command's stdout (phase 5b): the key
 // is its first line, and the rest of a longer output is discarded,
@@ -166,9 +167,12 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 
 // runKeyCommand runs the key command (phase 5b): no shell, the
 // user's environment unchanged, a 30 s deadline, stdout capped at
-// 4 KiB and stderr discarded — none of its output is ever kept. Its
-// first stdout line is the key; a missing binary, a non-zero exit,
-// or an empty first line is ErrKeyCommand and nothing else.
+// 4 KiB and stderr discarded — none of its output is ever kept. The
+// command runs in its own process group, killed as a whole at the
+// deadline: a child that holds stdout open (a keychain waiting on
+// a helper) cannot keep the run past the deadline. Its first stdout
+// line is the key; a missing binary, a non-zero exit, or an empty
+// first line is ErrKeyCommand and nothing else.
 func runKeyCommand(ctx context.Context, argv []string) (string, error) {
 	if _, err := exec.LookPath(argv[0]); err != nil {
 		return "", ErrKeyCommand
@@ -177,6 +181,19 @@ func runKeyCommand(ctx context.Context, argv []string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
 	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// The deadline kills the whole group: the command and every
+	// child it spawned, SIGKILL (neither caught nor ignored).
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	// After the group is killed, Wait gives the I/O pipes at most
+	// this long before returning: a child that held stdout open
+	// dies with the group and the pipe closes.
+	cmd.WaitDelay = 2 * time.Second
 	var out cappedWriter
 	out.left = keyCommandMaxOut
 	cmd.Stdout = &out

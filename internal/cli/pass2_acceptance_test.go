@@ -870,13 +870,16 @@ func TestSecretsNeverReachModel(t *testing.T) {
 
 // fakeAgentCLI writes a fake agent CLI named name into dir (the test
 // points PATH at dir). Each call it records its argv (one argument
-// per line) into argv-<n>, its stdin into stdin-<n>, its
-// environment into env-<n>, and its working directory into cwd-<n>,
-// bumps the counter file in dir, and runs body — which may branch
-// on $n, the call number. The script is bash and uses no external
-// command (the test's PATH holds the fake and nothing else);
-// /usr/bin/env is the exception, by absolute path. No real CLI and
-// no network, ever.
+// per line) into argv-<n>, its stdin into stdin-<n>, its working
+// directory into cwd-<n>, and only whether the synthetic
+// MEMORAI_TEST_ENV_MARK= environment marker is present into
+// env-hit-<n> — the environment itself is never dumped, so a
+// developer's real key can never reach the disk. It bumps the
+// counter file in dir and runs body — which may branch on $n, the
+// call number. The script is bash and uses no external command (the
+// test's PATH holds the fake and nothing else); /usr/bin/env and
+// /usr/bin/grep are the exceptions, by absolute path. No real CLI
+// and no network, ever.
 func fakeAgentCLI(t *testing.T, dir, name, body string) {
 	t.Helper()
 	script := "#!/bin/bash\n" +
@@ -890,7 +893,7 @@ func fakeAgentCLI(t *testing.T, dir, name, body string) {
 		"IFS= read -r -d '' data || true\n" +
 		"printf '%s' \"$data\" > \"$R/stdin-$n\"\n" +
 		"pwd > \"$R/cwd-$n\"\n" +
-		"/usr/bin/env > \"$R/env-$n\"\n" +
+		"/usr/bin/env | /usr/bin/grep -qF \"MEMORAI_TEST_ENV_MARK=\" && echo hit > \"$R/env-hit-$n\"\n" +
 		body
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake %s: %v", name, err)
@@ -1100,7 +1103,15 @@ func TestMineAgentPrivacy(t *testing.T) {
 
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
-	fakeAgentCLI(t, binDir, "claude", agentClaudeOKBody())
+	// The synthetic env marker the fake records (the env is never
+	// dumped), and a leak line in the fake's body: a file per call
+	// if the planted secret is in the CLI's environment.
+	t.Setenv("MEMORAI_TEST_ENV_MARK", "mark"+randHex(t, 8))
+	fakeAgentCLI(t, binDir, "claude",
+		agentClaudeOKBody()+
+			// || true: this line is the script's last command, and
+			// grep's no-match exit 1 must not become the CLI's.
+			"/usr/bin/env | /usr/bin/grep -qF "+tokVal+" && echo leak > \"$R/env-leak-$n\" || true\n")
 
 	run := func(args ...string) string {
 		t.Helper()
@@ -1120,9 +1131,12 @@ func TestMineAgentPrivacy(t *testing.T) {
 		}
 	}
 
-	// The CLI saw the secret in no argv, environment or stdin.
+	// The CLI saw the secret in no argv or stdin; the environment
+	// is recorded as a hit/leak pair, never dumped: the synthetic
+	// marker must be present (the recording path works) and the
+	// planted secret must be absent (no leak file).
 	for n := 1; n <= agentCLICallCount(t, binDir); n++ {
-		for _, kind := range []string{"argv", "env", "stdin"} {
+		for _, kind := range []string{"argv", "stdin"} {
 			data, err := os.ReadFile(filepath.Join(binDir, fmt.Sprintf("%s-%d", kind, n)))
 			if err != nil {
 				t.Fatalf("read the recorded %s of call %d: %v", kind, n, err)
@@ -1130,6 +1144,12 @@ func TestMineAgentPrivacy(t *testing.T) {
 			if strings.Contains(string(data), tokVal) {
 				t.Fatalf("the %s of CLI call %d carries the secret", kind, n)
 			}
+		}
+		if _, err := os.Stat(filepath.Join(binDir, fmt.Sprintf("env-hit-%d", n))); err != nil {
+			t.Fatalf("the synthetic env marker of CLI call %d was not recorded: %v", n, err)
+		}
+		if _, err := os.Stat(filepath.Join(binDir, fmt.Sprintf("env-leak-%d", n))); !os.IsNotExist(err) {
+			t.Fatalf("the environment of CLI call %d carried the secret (the leak file exists)", n)
 		}
 	}
 	// The marker sentence: in the window's stdin, never in argv.

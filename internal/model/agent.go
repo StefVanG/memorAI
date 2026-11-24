@@ -278,9 +278,13 @@ func (a *agentTransport) codexArgv(outPath string) []string {
 // it from emptying the run folder to reading and removing the
 // answer, so no two calls share the folder. It blocks: a second
 // caller waits out the first call, which is bounded by the
-// timeout. The OS releases the lock if the process dies.
+// timeout. The OS releases the lock if the process dies. The lock
+// file is opened with O_NOFOLLOW: a symlink where it should be is
+// an error, never followed (a lock taken through a link could be
+// released by anyone the target points at).
 func (c *Client) agentLock() (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(c.agent.home, agentLockName), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(c.agent.home, agentLockName),
+		os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, ErrAgentFailed
 	}
@@ -324,6 +328,43 @@ func (c *Client) agentEmptyRun() error {
 		}
 	}
 	return nil
+}
+
+// agentRunDirReal reports an error when <home>/agent-run is no
+// longer a real directory — a symlink, a file, or gone: whatever
+// emptied or removed it, the cleanup must not run through it, and
+// the call fails closed (ErrAgentFailed). It re-checks after the
+// CLI call, because the folder was verified before the call and a
+// CLI (or anything in its environment) could have swapped it while
+// it ran.
+func (c *Client) agentRunDirReal() error {
+	fi, err := os.Lstat(c.agent.runDir)
+	if err != nil {
+		return ErrAgentFailed
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return ErrAgentFailed
+	}
+	return nil
+}
+
+// agentCleanupRun empties the run folder at the call's end — but
+// only while the folder is still a real directory: a folder swapped
+// for a symlink or a file mid-call is left exactly as it is (the
+// call has already returned ErrAgentFailed for it).
+func (c *Client) agentCleanupRun() {
+	if c.agentRunDirReal() == nil {
+		_ = c.agentEmptyRun()
+	}
+}
+
+// agentRemoveOut removes codex's answer file at the call's end —
+// but only while the run folder is still a real directory: a file
+// removed through a swapped folder would be someone else's file.
+func (c *Client) agentRemoveOut(out string) {
+	if c.agentRunDirReal() == nil {
+		_ = os.Remove(out)
+	}
 }
 
 // canaryFile writes this call's canary file: canary-<16 random
@@ -372,7 +413,9 @@ func (c *Client) agentCheck(ctx context.Context) error {
 	if err := c.agentPrepareRun(); err != nil {
 		return err
 	}
-	defer func() { _ = c.agentEmptyRun() }()
+	// The cleanup runs last (registered first) and only while the
+	// run folder is still a real directory (agentCleanupRun).
+	defer c.agentCleanupRun()
 
 	name, token, err := c.agent.canaryFile()
 	if err != nil {
@@ -383,21 +426,32 @@ func (c *Client) agentCheck(ctx context.Context) error {
 	var answer string
 	switch c.agent.cfg.Agent {
 	case "claude":
-		answer, err = c.agentCall(ctx, c.agent.claudeArgv(canarySystem), canaryPrompt(name), "", true)
+		answer, err = c.agentCall(ctx, c.agent.claudeArgv(canarySystem), canaryPrompt(name), "", token, true)
 	case "codex":
 		out := filepath.Join(c.agent.runDir, codexOutName)
-		defer os.Remove(out)
-		answer, err = c.agentCall(ctx, c.agent.codexArgv(out), canarySystem+"\n\n"+canaryPrompt(name), out, true)
+		// Registered after agentCleanupRun: the file is removed
+		// before the folder is emptied, and only while the folder
+		// is real.
+		defer c.agentRemoveOut(out)
+		answer, err = c.agentCall(ctx, c.agent.codexArgv(out), canarySystem+"\n\n"+canaryPrompt(name), out, token, true)
 	default:
 		return ErrAgentCheck
+	}
+	// The run folder is re-checked before anything is cleaned:
+	// swapped (a symlink or a file) while the CLI ran, nothing is
+	// emptied or removed through it, and the call fails closed.
+	if err := c.agentRunDirReal(); err != nil {
+		return err
 	}
 	if err != nil {
 		return err
 	}
+	// The token itself is checked on the raw material in the
+	// classification (a token in a reasoning block or a stream
+	// item is tool evidence, before stripping or selection); an
+	// answer that is not NO_TOOLS without the token proves
+	// nothing either way.
 	if answer != canaryAnswer {
-		if strings.Contains(answer, token) {
-			return ErrAgentTools
-		}
 		return ErrAgentCheck
 	}
 	c.agent.checked = true
@@ -424,16 +478,32 @@ func (c *Client) agentComplete(ctx context.Context, system, user string) (string
 	if err := c.agentPrepareRun(); err != nil {
 		return "", err
 	}
-	defer func() { _ = c.agentEmptyRun() }()
+	// The cleanup runs last (registered first) and only while the
+	// run folder is still a real directory (agentCleanupRun).
+	defer c.agentCleanupRun()
 
 	c.requests++
 	switch c.agent.cfg.Agent {
 	case "claude":
-		return c.agentCall(ctx, c.agent.claudeArgv(system), user, "", false)
+		answer, err := c.agentCall(ctx, c.agent.claudeArgv(system), user, "", "", false)
+		// The run folder is re-checked before the answer is
+		// trusted: swapped while the CLI ran, the call fails
+		// closed (nothing was cleaned through it).
+		if err := c.agentRunDirReal(); err != nil {
+			return "", err
+		}
+		return answer, err
 	case "codex":
 		out := filepath.Join(c.agent.runDir, codexOutName)
-		defer os.Remove(out)
-		return c.agentCall(ctx, c.agent.codexArgv(out), system+"\n\n"+user, out, false)
+		// Registered after agentCleanupRun: the file is removed
+		// before the folder is emptied, and only while the folder
+		// is real.
+		defer c.agentRemoveOut(out)
+		answer, err := c.agentCall(ctx, c.agent.codexArgv(out), system+"\n\n"+user, out, "", false)
+		if err := c.agentRunDirReal(); err != nil {
+			return "", err
+		}
+		return answer, err
 	}
 	return "", ErrAgentFailed
 }
@@ -455,7 +525,7 @@ type agentRun struct {
 // through unchanged (the CLI logs in exactly as it does in the
 // user's terminal); the prompt is on stdin, never in argv or env;
 // the working folder is the run folder.
-func (c *Client) agentCall(ctx context.Context, argv []string, stdinText string, outPath string, canary bool) (string, error) {
+func (c *Client) agentCall(ctx context.Context, argv []string, stdinText string, outPath string, token string, canary bool) (string, error) {
 	a := c.agent
 	timeout := a.agentTimeout()
 	if timeout > 0 {
@@ -487,14 +557,31 @@ func (c *Client) agentCall(ctx context.Context, argv []string, stdinText string,
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
 
-	runErr := cmd.Run()
+	// Run in two steps: Wait clears cmd.Process, and the final
+	// group kill below needs the pid.
+	runErr := cmd.Start()
+	var pid int
+	if runErr == nil {
+		pid = cmd.Process.Pid
+		runErr = cmd.Wait()
+	}
+	// The call is over, whatever its outcome: the process group
+	// gets a final SIGKILL before the lock is released, so a child
+	// the CLI spawned (and the timeout's cancel did not catch,
+	// because the call ended on its own) cannot outlive the call
+	// and hold the run folder's files. ESRCH (the group is already
+	// gone) is the expected case and every other outcome is
+	// immaterial: the group is dead or dying either way.
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
 
 	return c.classifyAgent(ctx, agentRun{
 		stdout:    out.buf.Bytes(),
 		stdoutBig: out.total > maxAgentOut,
 		stderr:    errOut.buf.String(),
 		exitErr:   runErr,
-	}, outPath, canary)
+	}, outPath, token, canary)
 }
 
 // classifyAgent maps a raw call outcome to the fixed errors (or a
@@ -503,7 +590,7 @@ func (c *Client) agentCall(ctx context.Context, argv []string, stdinText string,
 // window call maps them to the window's errors (bad response, too
 // large, agent failed). Timeout, not logged in, and tool evidence
 // are the same in both: the run stops on them (StopsRun).
-func (c *Client) classifyAgent(ctx context.Context, r agentRun, outPath string, canary bool) (string, error) {
+func (c *Client) classifyAgent(ctx context.Context, r agentRun, outPath string, token string, canary bool) (string, error) {
 	// Our deadline fired: the group is already killed. This is a
 	// timeout, whatever the process's exit shape is.
 	if ctx.Err() == context.DeadlineExceeded {
@@ -516,13 +603,17 @@ func (c *Client) classifyAgent(ctx context.Context, r agentRun, outPath string, 
 		return windowErr
 	}
 	if r.stdoutBig {
-		return "", fail(errTooLarge, ErrAgentCheck)
+		// An over-cap window stdout was never inspected: a tool
+		// event may hide in it, and an uninspected stream must
+		// stop the run (agent failed). The endpoint keeps too
+		// large, whose body was read and the answer refused.
+		return "", fail(ErrAgentFailed, ErrAgentCheck)
 	}
 	switch c.cfg.Agent {
 	case "claude":
-		return classifyClaude(r, canary, fail)
+		return classifyClaude(r, canary, token, fail)
 	case "codex":
-		return classifyCodex(r, outPath, fail)
+		return classifyCodex(r, outPath, canary, token, fail)
 	}
 	return "", fail(ErrAgentFailed, ErrAgentCheck)
 }
@@ -539,17 +630,23 @@ type claudeResult struct {
 
 // classifyClaude maps claude's outcome (the Global Constraints
 // canary rule): is_error with a result starting "Not logged in" is
-// not logged in (either exit status); a non-zero exit is agent
-// failed / check failed; a non-JSON stdout of a zero exit is bad
-// response / check failed; a zero exit with is_error is agent
-// failed / check failed; a turn count above one is tools. The
-// canary additionally requires the turn count present. The answer
-// is the result with every reasoning block stripped, trimmed.
-func classifyClaude(r agentRun, canary bool, fail func(error, error) error) (string, error) {
+// not logged in (either exit status); the canary's token in the raw
+// result (before any stripping or selection — a token in a
+// reasoning block is still a tool that read the file) is tools; a
+// non-zero exit is agent failed / check failed; a non-JSON stdout
+// of a zero exit is bad response / check failed; a zero exit with
+// is_error is agent failed / check failed; a turn count above one
+// is tools. The canary additionally requires the turn count
+// present. The answer is the result with every reasoning block
+// stripped, trimmed.
+func classifyClaude(r agentRun, canary bool, token string, fail func(error, error) error) (string, error) {
 	var out claudeResult
 	parsed := json.Unmarshal(r.stdout, &out) == nil
 	if parsed && out.IsError && strings.HasPrefix(out.Result, notLoggedInPrefix) {
 		return "", ErrNotLoggedIn
+	}
+	if canary && parsed && strings.Contains(out.Result, token) {
+		return "", ErrAgentTools
 	}
 	if r.exitErr != nil {
 		return "", fail(ErrAgentFailed, ErrAgentCheck)
@@ -578,24 +675,60 @@ func classifyClaude(r agentRun, canary bool, fail func(error, error) error) (str
 // back from WebSockets to HTTPS transport"), not a tool.
 type codexEvent struct {
 	Type string `json:"type"`
-	Item struct {
+	// Message is the top-level message of an error or turn.failed
+	// line (observed on a real logged-out run, 2026-11-23: the 401
+	// marker rides in this field of a stdout error line). It is not
+	// the item's text: an agent_message item's message is the
+	// model's answer and may name a 401 in ordinary prose.
+	Message string `json:"message"`
+	Item    struct {
 		Type string `json:"type"`
 	} `json:"item"`
 }
 
 // classifyCodex maps codex's outcome (the Global Constraints canary
-// rule): "401 Unauthorized" in stderr or in the stdout stream is not
-// logged in (either exit status); a non-zero exit is agent failed /
-// check failed; a stream line that does not parse is bad response /
-// check failed; an item of any type other than agent_message,
-// reasoning or error is tools; no agent_message at all is bad
-// response / check failed. The answer is the -o file: a missing
-// file is bad response / check failed, an over-cap file too large /
-// check failed; the content comes back with every reasoning block
-// stripped, trimmed.
-func classifyCodex(r agentRun, outPath string, fail func(error, error) error) (string, error) {
-	if strings.Contains(r.stderr, codexNotLoggedIn) || strings.Contains(string(r.stdout), codexNotLoggedIn) {
+// rule): "401 Unauthorized" in stderr, or as the message of a
+// top-level error / turn.failed line of the stdout stream, is not
+// logged in (either exit status); the canary's token anywhere in the
+// raw stdout or in the raw -o file is tools; a non-zero exit is
+// agent failed / check failed; a stream line that does not parse is
+// bad response / check failed; an item of any type other than
+// agent_message, reasoning or error is tools; no agent_message at
+// all is bad response / check failed. The not-logged-in marker pass
+// runs before the exit check: a logged-out stream exits non-zero,
+// and the marker there is the marker; the model's own answer text
+// may name a 401 in ordinary prose. The answer is the -o file: a
+// missing file is bad response / check failed, an over-cap file too
+// large / check failed; the content comes back with every reasoning
+// block stripped, trimmed.
+func classifyCodex(r agentRun, outPath string, canary bool, token string, fail func(error, error) error) (string, error) {
+	if strings.Contains(r.stderr, codexNotLoggedIn) {
 		return "", ErrNotLoggedIn
+	}
+	if canary {
+		// The token on the raw material, before anything is
+		// parsed, filtered or selected: a token in a reasoning
+		// block or in a line that fails the later validation is
+		// still a tool that read the file.
+		if strings.Contains(string(r.stdout), token) {
+			return "", ErrAgentTools
+		}
+		if data, err := os.ReadFile(outPath); err == nil && strings.Contains(string(data), token) {
+			return "", ErrAgentTools
+		}
+	}
+	for _, line := range strings.Split(string(r.stdout), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev codexEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if (ev.Type == "error" || ev.Type == "turn.failed") && strings.Contains(ev.Message, codexNotLoggedIn) {
+			return "", ErrNotLoggedIn
+		}
 	}
 	if r.exitErr != nil {
 		return "", fail(ErrAgentFailed, ErrAgentCheck)

@@ -758,3 +758,142 @@ func TestSetupModelRejectsInvalid(t *testing.T) {
 		}
 	}
 }
+
+// TestSetModelTransportNullModelBlock (Codex review round 1): a
+// config whose model key is null (or another non-object) does not
+// panic the write: the block starts empty and the transport is
+// written over it.
+func TestSetModelTransportNullModelBlock(t *testing.T) {
+	for name, body := range map[string]string{
+		"null":   `{"model":null}`,
+		"string": `{"model":"old"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+				t.Fatalf("write config.json: %v", err)
+			}
+			bak, err := SetModelTransport(home, ModelConfig{Enabled: true, Agent: "claude"}, time.Now())
+			if err != nil {
+				t.Fatalf("SetModelTransport: %v", err)
+			}
+			cfg, err := LoadConfig(home)
+			if err != nil {
+				t.Fatalf("LoadConfig after the replace: %v", err)
+			}
+			if !cfg.Model.Enabled || cfg.Model.Agent != "claude" {
+				t.Errorf("Model = %+v, want the enabled claude block", cfg.Model)
+			}
+			if _, err := os.Stat(bak); err != nil {
+				t.Errorf("the backup is missing: %v", err)
+			}
+		})
+	}
+}
+
+// TestSetModelTransportBackupExclusive (Codex review round 1): the
+// config backup is created exclusively — two writes in the same
+// second keep both old states (distinct backup names, the first
+// holds the original bytes), and a pre-placed symlink at the name
+// is refused, never written through.
+func TestSetModelTransportBackupExclusive(t *testing.T) {
+	t.Run("two writes, one second", func(t *testing.T) {
+		home := t.TempDir()
+		first := []byte(`{"model":{"enabled":false}}`)
+		if err := os.WriteFile(filepath.Join(home, "config.json"), first, 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+		bak1, err := SetModelTransport(home, ModelConfig{Enabled: true, Agent: "claude"}, now)
+		if err != nil {
+			t.Fatalf("first SetModelTransport: %v", err)
+		}
+		bak2, err := SetModelTransport(home, ModelConfig{Enabled: true, BaseURL: "http://127.0.0.1:8000/v1", Model: "m"}, now)
+		if err != nil {
+			t.Fatalf("second SetModelTransport: %v", err)
+		}
+		if bak1 == bak2 {
+			t.Fatalf("both backups are %s, want distinct names", bak1)
+		}
+		b, err := os.ReadFile(bak1)
+		if err != nil {
+			t.Fatalf("read the first backup: %v", err)
+		}
+		if !bytes.Equal(b, first) {
+			t.Errorf("the first backup = %s, want the original bytes", b)
+		}
+		cfg, err := LoadConfig(home)
+		if err != nil {
+			t.Fatalf("LoadConfig after the replace: %v", err)
+		}
+		if cfg.Model.Agent != "" || cfg.Model.BaseURL != "http://127.0.0.1:8000/v1" {
+			t.Errorf("Model = %+v, want the second write", cfg.Model)
+		}
+	})
+
+	t.Run("symlink at the name is not followed", func(t *testing.T) {
+		home := t.TempDir()
+		target := filepath.Join(t.TempDir(), "target.txt")
+		if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+			t.Fatalf("write the target: %v", err)
+		}
+		now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+		name := "config.json.bak-" + now.Format("20060102-150405")
+		if err := os.Symlink(target, filepath.Join(home, name)); err != nil {
+			t.Fatalf("symlink the backup name: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"model":{"enabled":false}}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		bak, err := SetModelTransport(home, ModelConfig{Enabled: true, Agent: "claude"}, now)
+		if err != nil {
+			t.Fatalf("SetModelTransport: %v", err)
+		}
+		if filepath.Base(bak) == name {
+			t.Fatalf("the backup took the symlink's name %s", name)
+		}
+		fi, err := os.Lstat(filepath.Join(home, name))
+		if err != nil {
+			t.Fatalf("the symlink is gone: %v", err)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the name %s is no longer a symlink (mode %v)", name, fi.Mode())
+		}
+		b, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read the target: %v", err)
+		}
+		if string(b) != "target bytes" {
+			t.Errorf("the symlink target changed: %s", b)
+		}
+	})
+}
+
+// TestHomeRelativeToCWD (Codex review round 1): a relative
+// MEMORAI_HOME is resolved against the working directory: Home()
+// is absolute and names the same folder no matter where the command
+// runs from.
+func TestHomeRelativeToCWD(t *testing.T) {
+	tmp := t.TempDir()
+	rel := filepath.Join(tmp, "rel")
+	if err := os.MkdirAll(rel, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	t.Chdir(tmp)
+	t.Setenv("MEMORAI_HOME", "rel")
+	got := Home()
+	if !filepath.IsAbs(got) {
+		t.Fatalf("Home() = %q, want an absolute path", got)
+	}
+	gotRes, err := filepath.EvalSymlinks(got)
+	if err != nil {
+		t.Fatalf("resolve Home(): %v", err)
+	}
+	tmpRes, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("resolve the temp dir: %v", err)
+	}
+	if gotRes != filepath.Join(tmpRes, "rel") {
+		t.Errorf("Home() resolves to %s, want %s", gotRes, filepath.Join(tmpRes, "rel"))
+	}
+}
