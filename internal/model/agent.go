@@ -667,7 +667,7 @@ func classifyClaude(r agentRun, canary bool, token string, fail func(error, erro
 }
 
 // codexEvent is one line of the codex --json stream the client
-// reads (observed on real runs, 2026-11-22/23): the event kind
+// reads (observed on real runs, 2026-11-22/24): the event kind
 // (item.started, item.completed, ...) and the item it carries,
 // when it carries one. An item of any type other than
 // agent_message, reasoning and error is tool evidence: an error
@@ -675,32 +675,42 @@ func classifyClaude(r agentRun, canary bool, token string, fail func(error, erro
 // back from WebSockets to HTTPS transport"), not a tool.
 type codexEvent struct {
 	Type string `json:"type"`
-	// Message is the top-level message of an error or turn.failed
-	// line (observed on a real logged-out run, 2026-11-23: the 401
-	// marker rides in this field of a stdout error line). It is not
-	// the item's text: an agent_message item's message is the
-	// model's answer and may name a 401 in ordinary prose.
+	// Message is the top-level message of an error line (observed
+	// on a real logged-out run, 2026-11-23: the 401 marker rides
+	// in this field of a stdout error line). It is not the item's
+	// text: an agent_message item's message is the model's answer
+	// and may name a 401 in ordinary prose.
 	Message string `json:"message"`
-	Item    struct {
+	// Error is the nested error object of a turn.failed line
+	// (observed on a real logged-out run, 2026-11-24:
+	// {"type":"turn.failed","error":{"message":"... 401
+	// Unauthorized ..."}}).
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Item struct {
 		Type string `json:"type"`
 	} `json:"item"`
 }
 
 // classifyCodex maps codex's outcome (the Global Constraints canary
-// rule): "401 Unauthorized" in stderr, or as the message of a
-// top-level error / turn.failed line of the stdout stream, is not
-// logged in (either exit status); the canary's token anywhere in the
-// raw stdout or in the raw -o file is tools; a non-zero exit is
-// agent failed / check failed; a stream line that does not parse is
-// bad response / check failed; an item of any type other than
-// agent_message, reasoning or error is tools; no agent_message at
-// all is bad response / check failed. The not-logged-in marker pass
-// runs before the exit check: a logged-out stream exits non-zero,
-// and the marker there is the marker; the model's own answer text
-// may name a 401 in ordinary prose. The answer is the -o file: a
-// missing file is bad response / check failed, an over-cap file too
-// large / check failed; the content comes back with every reasoning
-// block stripped, trimmed.
+// rule): "401 Unauthorized" in stderr, or as the message of an
+// error line, or in the nested error.message of a turn.failed line
+// of the stdout stream, is not logged in (either exit status); the
+// canary's token anywhere in the raw stdout or in the raw -o file is
+// tools; a non-zero exit is agent failed / check failed; a stream
+// line that does not parse is bad response / check failed; an item
+// of any type other than agent_message, reasoning or error is
+// tools; no agent_message at all is bad response / check failed.
+// The not-logged-in marker pass runs before the exit check: a
+// logged-out stream exits non-zero, and the marker there is the
+// marker; the model's own answer text may name a 401 in ordinary
+// prose. The canary's token check reads the -o file only when it is
+// a regular file and only through a limit (a FIFO there would block
+// the read, an over-cap file is a failed check). The answer is the
+// -o file: a missing file is bad response / check failed, an
+// over-cap file too large / check failed; the content comes back
+// with every reasoning block stripped, trimmed.
 func classifyCodex(r agentRun, outPath string, canary bool, token string, fail func(error, error) error) (string, error) {
 	if strings.Contains(r.stderr, codexNotLoggedIn) {
 		return "", ErrNotLoggedIn
@@ -713,8 +723,29 @@ func classifyCodex(r agentRun, outPath string, canary bool, token string, fail f
 		if strings.Contains(string(r.stdout), token) {
 			return "", ErrAgentTools
 		}
-		if data, err := os.ReadFile(outPath); err == nil && strings.Contains(string(data), token) {
-			return "", ErrAgentTools
+		// The -o file itself, for the token: only a regular file
+		// is read — a FIFO at the -o path would block the read
+		// forever, a symlink could point anywhere, a dir is not an
+		// answer; any of those is a failed check. The read is
+		// bounded: an over-cap file is a failed check too, never
+		// an unbounded buffer.
+		if fi, err := os.Lstat(outPath); err == nil {
+			if !fi.Mode().IsRegular() {
+				return "", fail(ErrAgentFailed, ErrAgentCheck)
+			}
+			if f, err := os.OpenFile(outPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+				data, err := io.ReadAll(io.LimitReader(f, maxAgentOut+1))
+				f.Close()
+				if err != nil {
+					return "", fail(ErrAgentFailed, ErrAgentCheck)
+				}
+				if len(data) > maxAgentOut {
+					return "", fail(errTooLarge, ErrAgentCheck)
+				}
+				if strings.Contains(string(data), token) {
+					return "", ErrAgentTools
+				}
+			}
 		}
 	}
 	for _, line := range strings.Split(string(r.stdout), "\n") {
@@ -726,8 +757,17 @@ func classifyCodex(r agentRun, outPath string, canary bool, token string, fail f
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
-		if (ev.Type == "error" || ev.Type == "turn.failed") && strings.Contains(ev.Message, codexNotLoggedIn) {
-			return "", ErrNotLoggedIn
+		switch ev.Type {
+		case "error":
+			if strings.Contains(ev.Message, codexNotLoggedIn) {
+				return "", ErrNotLoggedIn
+			}
+		case "turn.failed":
+			// The real turn.failed line carries the marker nested
+			// in its error object, not in a top-level message.
+			if strings.Contains(ev.Error.Message, codexNotLoggedIn) {
+				return "", ErrNotLoggedIn
+			}
 		}
 	}
 	if r.exitErr != nil {

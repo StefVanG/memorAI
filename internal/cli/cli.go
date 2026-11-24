@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -2114,19 +2115,24 @@ func setupLoopbackDial(ctx context.Context, network, addr string) (net.Conn, err
 
 // setupParseModelList reads an OpenAI-compatible /models body and
 // returns its model names and whether the body is a model list at
-// all (an unparseable body is not). A valid empty list is the
-// server's saying "I am here, but no model is loaded" — found,
-// with no names, not absent.
+// all (an unparseable body is not; neither is one without a present
+// data array — {} or "data":null, or a data that is not an array:
+// another server answering on the port, not a model list). Only a
+// present, empty array is the server's saying "I am here, but no
+// model is loaded" — found, with no names, not absent.
 func setupParseModelList(body []byte) (ids []string, valid bool) {
 	var list struct {
-		Data []struct {
+		Data *[]struct {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil {
 		return nil, false
 	}
-	for _, m := range list.Data {
+	if list.Data == nil {
+		return nil, false
+	}
+	for _, m := range *list.Data {
 		if m.ID != "" {
 			ids = append(ids, m.ID)
 		}
@@ -2356,6 +2362,13 @@ func setupFindTransport(home string, yes bool, modelName string, r *setupReader,
 	return store.ModelConfig{}, false
 }
 
+// envVarNameRE is the shape of a valid environment variable name.
+// The answer at the "environment variable name" prompt that does
+// not match — a pasted key, anything else — is refused without
+// being echoed back: the input may be the key itself, and a key in
+// the output is a key on the screen.
+var envVarNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // setupEndpointBlock builds the block for a responding endpoint
 // (base, its model list, whether it needs a key). When it needs
 // one: with --yes it is refused (a key is interactive material);
@@ -2385,11 +2398,17 @@ func setupEndpointBlock(base string, models []string, needsKey, yes bool, modelN
 				fail(err, stderr)
 				return store.ModelConfig{}, false
 			}
+			// The answer is printed back on neither refusal: the
+			// user may have pasted the key itself at this prompt.
+			if !envVarNameRE.MatchString(name) {
+				fmt.Fprintln(stderr, "memorai: setup model: that is not an environment variable name")
+				return store.ModelConfig{}, false
+			}
 			// A named variable that is unset or empty can never
 			// yield a key: fail now, not on the first mined
 			// request.
 			if os.Getenv(name) == "" {
-				fmt.Fprintf(stderr, "memorai: setup model: the environment variable %s is not set\n", name)
+				fmt.Fprintln(stderr, "memorai: setup model: that environment variable is not set")
 				return store.ModelConfig{}, false
 			}
 			block.KeyEnv = name

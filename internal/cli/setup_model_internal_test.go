@@ -635,16 +635,22 @@ func TestSetupModelAgentCanaryDeadline(t *testing.T) {
 	}
 }
 
-// TestSetupModelBillingWarningBeforeCanary (Codex review round 1):
-// the billing warning is printed before the agent's canary runs —
-// the user reads what the canary is about to spend before it is
-// spent — so the line precedes the proposed block in the output.
+// TestSetupModelBillingWarningBeforeCanary (Codex review round 1,
+// tightened in round 2): the billing warning is printed before the
+// agent's canary runs — the user reads what the canary is about to
+// spend before it is spent. The claude fails its canary (not logged
+// in), so the canary's result line ("claude: not logged in, not
+// used") is the thing the warning must precede: a warning printed
+// after the canary lands after it (or is skipped on the continue).
+// Setup then goes on to codex, which passes and is written.
 func TestSetupModelBillingWarningBeforeCanary(t *testing.T) {
-	setupModelHome(t)
+	home := setupModelHome(t)
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
 	t.Setenv("ANTHROPIC_API_KEY", "k-test")
-	setupFakeAgent(t, binDir, "claude", setupClaudeCanaryPass)
+	setupFakeAgent(t, binDir, "claude",
+		"printf '{\"is_error\":true,\"result\":\"Not logged in\"}'\nexit 1\n")
+	setupFakeAgent(t, binDir, "codex", setupCodexCanaryPass)
 	setupModelNoServer(t)
 
 	var out, errOut bytes.Buffer
@@ -658,8 +664,17 @@ func TestSetupModelBillingWarningBeforeCanary(t *testing.T) {
 	}
 	if i := strings.Index(s, want); i < 0 {
 		t.Fatalf("the output misses the billing warning %q:\n%s", want, s)
-	} else if j := strings.Index(s, "proposed model block:"); j < 0 || i > j {
-		t.Errorf("the billing warning must come before the proposed block:\n%s", s)
+	} else {
+		const failed = "claude: not logged in, not used"
+		if j := strings.Index(s, failed); j < 0 {
+			t.Fatalf("the output misses the failed canary line %q:\n%s", failed, s)
+		} else if i > j {
+			t.Errorf("the billing warning must come before the canary (before its result line):\n%s", s)
+		}
+	}
+	m := setupModelConfig(t, home)
+	if !m.Enabled || m.Agent != "codex" {
+		t.Errorf("Model = %+v, want the enabled codex agent block (setup went on past the failed canary)", m)
 	}
 }
 
@@ -688,6 +703,44 @@ func TestSetupModelEmptyModelList(t *testing.T) {
 	}
 	if m := setupModelConfig(t, home); m.Enabled {
 		t.Errorf("Model = %+v, want no enabled block written", m)
+	}
+}
+
+// TestSetupModelNotAModelList (Codex review round 2): a 200 body
+// that is not a model list — no data at all, or a data that is not
+// an array — is "not this kind of server": discovery goes on to the
+// next port and then the agents. Only a present, empty array is the
+// endpoint's "no models".
+func TestSetupModelNotAModelList(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"empty object", `{}`},
+		{"null data", `{"data":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupModelHome(t)
+			setupModelServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				fmt.Fprint(w, tc.body)
+			})
+			binDir := t.TempDir()
+			t.Setenv("PATH", binDir)
+			setupFakeAgent(t, binDir, "claude", setupClaudeCanaryPass)
+
+			var out, errOut bytes.Buffer
+			if rc := Run([]string{"setup", "model", "--yes"}, &out, &errOut, time.Now()); rc != 0 {
+				t.Fatalf("setup model exited %d: %s", rc, errOut.String())
+			}
+			m := setupModelConfig(t, home)
+			if !m.Enabled || m.Agent != "claude" || m.BaseURL != "" {
+				t.Errorf("Model = %+v, want the enabled claude agent block (the body is not a model list)", m)
+			}
+			if _, err := os.Stat(filepath.Join(binDir, "counter")); err != nil {
+				t.Errorf("the fake claude was never called (discovery must go on to the agents): %v", err)
+			}
+		})
 	}
 }
 
@@ -758,35 +811,68 @@ func TestSetupModelPrintRedactsURLCredentials(t *testing.T) {
 	}
 }
 
-// TestSetupModelEnvVarNotSet (Codex review round 1): a key source
-// named as an environment variable that is unset (or set but empty)
-// is refused before anything is written: the fixed error names the
-// variable, the key command path is never entered.
+// TestSetupModelEnvVarNotSet (Codex review round 1, echoed-answer
+// fix in round 2): the answer at the "environment variable name"
+// prompt is never printed back — the user may have pasted the key
+// itself there. An answer that is not a variable name is refused by
+// the name rule; a valid name that is unset (or set but empty) is
+// refused as not set. Neither message carries the input, and
+// nothing is written.
 func TestSetupModelEnvVarNotSet(t *testing.T) {
-	for _, tc := range []struct{ name, env string }{
-		{"unset", "SETUP_MODEL_TEST_VAR_UNSET"},
-		{"empty", "SETUP_MODEL_TEST_VAR_EMPTY"},
+	for _, tc := range []struct {
+		name     string
+		answer   string
+		env      string // the variable the answer names ("" when the answer is invalid)
+		setEmpty bool
+		want     string
+		absent   string // the part of the answer that must appear in no output
+	}{
+		{
+			name:   "unset",
+			answer: "SETUP_MODEL_TEST_VAR_UNSET",
+			env:    "SETUP_MODEL_TEST_VAR_UNSET",
+			want:   "memorai: setup model: that environment variable is not set",
+			absent: "SETUP_MODEL_TEST_VAR_UNSET",
+		},
+		{
+			name:     "empty",
+			answer:   "SETUP_MODEL_TEST_VAR_EMPTY",
+			env:      "SETUP_MODEL_TEST_VAR_EMPTY",
+			setEmpty: true,
+			want:     "memorai: setup model: that environment variable is not set",
+			absent:   "SETUP_MODEL_TEST_VAR_EMPTY",
+		},
+		{
+			name:   "pasted key is not a variable name",
+			answer: "sk-FIXTURE",
+			want:   "memorai: setup model: that is not an environment variable name",
+			absent: "PASTEDKEY",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := setupModelHome(t)
-			if tc.name == "empty" {
+			if tc.setEmpty {
 				t.Setenv(tc.env, "")
-			} else if v, ok := os.LookupEnv(tc.env); ok {
-				t.Fatalf("the test env carries %s=%q; rename the fixture variable", tc.env, v)
+			} else if tc.env != "" {
+				if v, ok := os.LookupEnv(tc.env); ok {
+					t.Fatalf("the test env carries %s=%q; rename the fixture variable", tc.env, v)
+				}
 			}
 			setupModelServer(t, func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusUnauthorized)
 			})
 			t.Setenv("PATH", t.TempDir())
-			setupModelStdin(t, "env\n"+tc.env+"\n")
+			setupModelStdin(t, "env\n"+tc.answer+"\n")
 
 			var out, errOut bytes.Buffer
 			if rc := Run([]string{"setup", "model"}, &out, &errOut, time.Now()); rc != 1 {
 				t.Fatalf("setup model exited %d, want 1: %s%s", rc, out.String(), errOut.String())
 			}
-			want := "memorai: setup model: the environment variable " + tc.env + " is not set"
-			if !strings.Contains(errOut.String(), want) {
+			if !strings.Contains(errOut.String(), tc.want) {
 				t.Errorf("stderr misses the message:\n%s", errOut.String())
+			}
+			if s := out.String() + errOut.String(); strings.Contains(s, tc.absent) {
+				t.Errorf("the answer is echoed in the output:\n%s", s)
 			}
 			if m := setupModelConfig(t, home); m.Enabled {
 				t.Errorf("Model = %+v, want no enabled block written", m)

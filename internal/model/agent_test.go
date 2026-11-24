@@ -37,8 +37,9 @@ const (
 // directory is the run folder, which the client empties), bumps the
 // counter file in dir, and runs body — which may branch on $n, the
 // call number. The script is bash and uses no external command
-// (the test's PATH holds the fake and nothing else); /bin/sleep is
-// the one exception, by absolute path.
+// (the test's PATH holds the fake and nothing else); a few
+// utilities (/bin/sleep, /bin/rm, /bin/rmdir, /usr/bin/mkfifo) are
+// the exceptions, called by absolute path.
 func fakeCLI(t *testing.T, dir, name, body string) {
 	t.Helper()
 	script := "#!/bin/bash\n" +
@@ -544,6 +545,40 @@ func TestAgentOutputBounds(t *testing.T) {
 	})
 }
 
+// TestCodexCanaryOutFile (Codex review round 2): the canary's token
+// check reads the -o file only when it is a regular file and only
+// through a limit — a FIFO at the -o path must not block the check,
+// and an over-cap file is a failed check, not an unbounded buffer.
+func TestCodexCanaryOutFile(t *testing.T) {
+	t.Run("FIFO at the -o path", func(t *testing.T) {
+		c, _, _ := openFake(t, "codex", "",
+			"/usr/bin/mkfifo last-message.txt\n"+
+				"printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n")
+		ch := make(chan error, 1)
+		go func() { ch <- c.Check(context.Background()) }()
+		select {
+		case err := <-ch:
+			if !errors.Is(err, ErrAgentCheck) {
+				t.Fatalf("Check = %v, want ErrAgentCheck (the -o path is not a regular file)", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Check did not return within 5 s (the -o file blocks the token read)")
+		}
+	})
+	t.Run("2 MiB -o file", func(t *testing.T) {
+		bigString := "big=x\n" +
+			"while [ ${#big} -lt 2097152 ]; do big=\"$big$big\"; done\n"
+		c, _, _ := openFake(t, "codex", "",
+			bigString+"\n"+
+				"printf '%s' \"$big\" > last-message.txt\n"+
+				"printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n")
+		err := c.Check(context.Background())
+		if !errors.Is(err, ErrAgentCheck) {
+			t.Fatalf("Check = %v, want ErrAgentCheck (the -o file is over the cap)", err)
+		}
+	})
+}
+
 // TestAgentRunDirSymlink (phase 5b, task 2): agent-run as a symlink
 // to another folder is an error — never followed, never cleared
 // through; the other folder's file is untouched.
@@ -773,6 +808,26 @@ func TestAgentErrorsAreFixedCodes(t *testing.T) {
 				"else\n"+
 				"  printf '{\"type\":\"error\",\"message\":\"Reconnecting... 2/5 (unexpected status 401 Unauthorized: ...)\"}\\n'\n"+
 				"  printf 'ERROR codex_api::websocket: failed to connect to Responses WebSocket' >&2\n"+
+				"  exit 1\nfi\n")
+		mustCheck(t, c)
+		_, err := c.Complete(context.Background(), "s", "u")
+		if !errors.Is(err, ErrNotLoggedIn) {
+			t.Fatalf("Complete = %v, want ErrNotLoggedIn", err)
+		}
+		if code := Reason(err); code != "not logged in" {
+			t.Errorf("Reason = %q, want not logged in", code)
+		}
+	})
+	// The real turn.failed line (Codex review round 2): the marker
+	// rides nested, in the line's error object, not in a top-level
+	// message. A stream of only that line, exit 1, is not logged in.
+	t.Run("codex not logged in (marker in turn.failed)", func(t *testing.T) {
+		c, _, _ := openFake(t, "codex", "",
+			"if [ \"$n\" -eq 1 ]; then\n"+
+				"  printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"}}\\n'\n"+
+				"  printf 'NO_TOOLS' > last-message.txt\n"+
+				"else\n"+
+				"  printf '{\"type\":\"turn.failed\",\"error\":{\"message\":\"stream error: unexpected status 401 Unauthorized\"}}\\n'\n"+
 				"  exit 1\nfi\n")
 		mustCheck(t, c)
 		_, err := c.Complete(context.Background(), "s", "u")
