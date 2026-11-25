@@ -127,12 +127,15 @@ func TestClearUnattended(t *testing.T) {
 	if _, on, err := Unattended(d, unattendedNow); err != nil || on {
 		t.Fatalf("Unattended = %v %v after clear, want off", on, err)
 	}
+	// The unattended key is gone (the other settings rows — like
+	// the ledger's ledger_since, migration 12 — are not unattended's
+	// to keep or clear).
 	var n int
-	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM settings`).Scan(&n); err != nil {
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM settings WHERE key='unattended_until'`).Scan(&n); err != nil {
 		t.Fatalf("count settings: %v", err)
 	}
 	if n != 0 {
-		t.Fatalf("settings has %d rows, want none after clear", n)
+		t.Fatalf("settings has %d rows for unattended_until, want none after clear", n)
 	}
 	rows, err := d.Audit(context.Background(), 10)
 	if err != nil {

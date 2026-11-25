@@ -199,7 +199,7 @@ func ProposeTx(tx *sql.Tx, cfg store.Config, s history.Session, scope string, re
 			}
 			events = append(events, evs...)
 		case candProposed:
-			it, evs, err := minedWriteIn(tx, c.rec, c.hash, review.ModelProposer, now)
+			it, evs, err := minedWriteIn(tx, cfg, c.rec, c.hash, review.ModelProposer, now)
 			if err != nil {
 				return 0, nil, err
 			}

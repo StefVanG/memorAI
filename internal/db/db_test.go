@@ -543,3 +543,96 @@ func TestMigration6KeepsEvidence(t *testing.T) {
 		t.Fatalf("Write a repo_commit evidence: %v", err)
 	}
 }
+
+func TestMigration12(t *testing.T) {
+	// A version-11 database with an old review item, opened by the
+	// current code: the three new columns carry their defaults on
+	// the old row, the undos table exists, and ledger_since is
+	// written once — as RFC3339 — and survives a reopen unchanged.
+	path := filepath.Join(t.TempDir(), "m11.db")
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 11; i++ {
+		if _, err := sqlDB.Exec(migrations[i]); err != nil {
+			sqlDB.Close()
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := sqlDB.Exec("PRAGMA user_version=11"); err != nil {
+		sqlDB.Close()
+		t.Fatalf("set user_version: %v", err)
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO review_items(kind, fact_key, proposal, base_value, proposer, created_at, state, target, scope, base_row, batch)
+		 VALUES ('note', 'old.key', '{"kind":"note"}', '', 'memorai-mining', '2026-11-01T00:00:00Z', 'approved', 'note', 'global', 1, 0)`,
+	); err != nil {
+		sqlDB.Close()
+		t.Fatalf("insert review item: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	var version int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d (the v11 database opens fully current)", version, len(migrations))
+	}
+
+	// The old row carries the new columns' defaults: no bucket was
+	// stored for it, and no approval row was recorded.
+	var bucket, resultTbl string
+	var resultRow int
+	if err := d.SQL().QueryRow(
+		`SELECT bucket, result_tbl, result_row FROM review_items WHERE fact_key='old.key'`).
+		Scan(&bucket, &resultTbl, &resultRow); err != nil {
+		t.Fatalf("read the old item's new columns: %v", err)
+	}
+	if bucket != "" || resultTbl != "" || resultRow != 0 {
+		t.Errorf("old item = %q/%q/%d, want the defaults ''/''/0", bucket, resultTbl, resultRow)
+	}
+
+	// The undos table exists (and is empty: nothing is undone).
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM undos`).Scan(&n); err != nil {
+		t.Fatalf("count undos: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("undos rows = %d, want 0", n)
+	}
+
+	// ledger_since parses as RFC3339 and a reopen does not change
+	// it: the count of clean approvals starts once, at the migration.
+	var since string
+	if err := d.SQL().QueryRow(`SELECT value FROM settings WHERE key='ledger_since'`).Scan(&since); err != nil {
+		t.Fatalf("read ledger_since: %v", err)
+	}
+	if _, err := time.Parse(time.RFC3339, since); err != nil {
+		t.Fatalf("ledger_since %q is not RFC3339: %v", since, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer d2.Close()
+	var since2 string
+	if err := d2.SQL().QueryRow(`SELECT value FROM settings WHERE key='ledger_since'`).Scan(&since2); err != nil {
+		t.Fatalf("read ledger_since after reopen: %v", err)
+	}
+	if since2 != since {
+		t.Errorf("ledger_since changed on reopen: %q -> %q", since, since2)
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // setTestIdentity pins the git identity and disables commit signing
@@ -562,7 +563,7 @@ func TestStoreLessonsAreCleaned(t *testing.T) {
 	if len(tok) != 32 {
 		t.Fatalf("canary is %d chars, want 32", len(tok))
 	}
-	it, err := review.ProposeRecord(d, "mcp-client", records.Record{
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp-client", records.Record{
 		Kind: "rule", Key: "style.imports", Scope: "global",
 		Text:        "Group imports by vendor",
 		SourceClass: "S1",
@@ -705,7 +706,7 @@ func TestRejectedItemBecomesLesson(t *testing.T) {
 	userHome, root, cfg, d := env(t)
 	clearRoot(t, root)
 	now := testNow()
-	it, err := review.ProposeRecord(d, "mcp-client", records.Record{
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp-client", records.Record{
 		Kind: "rule", Key: "style.imports", Scope: "global",
 		Text:        "Group imports by vendor",
 		SourceClass: "S1",

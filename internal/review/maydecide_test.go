@@ -31,14 +31,14 @@ func TestMayDecideRefusesTooYoungItem(t *testing.T) {
 	d := newDB(t)
 	cfg := reviewerConfig(15)
 
-	young := mustPropose(t, d, "mcp", proposedFact("young.key", "1", "guessed"), mayDecideNow.Add(-14*time.Minute))
+	young := mustPropose(t, d, store.Config{}, "mcp", proposedFact("young.key", "1", "guessed"), mayDecideNow.Add(-14*time.Minute))
 	if err := MayDecide(d, cfg, young, "reviewer", mayDecideNow); err == nil {
 		t.Fatal("MayDecide allowed a 14-minute-old item with the fallback at 15, want the refusal")
 	} else if want := "memorai: this item waits for the user; the reviewer agent may decide it after 15 minutes or while the user is away"; err.Error() != want {
 		t.Fatalf("error = %q, want %q", err, want)
 	}
 
-	old := mustPropose(t, d, "mcp", proposedFact("old.key", "1", "guessed"), mayDecideNow.Add(-15*time.Minute))
+	old := mustPropose(t, d, store.Config{}, "mcp", proposedFact("old.key", "1", "guessed"), mayDecideNow.Add(-15*time.Minute))
 	if err := MayDecide(d, cfg, old, "reviewer", mayDecideNow); err != nil {
 		t.Fatalf("MayDecide refused a 15-minute-old item with the fallback at 15: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestMayDecideRefusesTooYoungItem(t *testing.T) {
 func TestMayDecideUnattendedAllowsYoungItem(t *testing.T) {
 	d := newDB(t)
 	cfg := reviewerConfig(15)
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Minute))
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Minute))
 
 	if err := SetUnattended(d, mayDecideNow.Add(5*time.Minute), mayDecideNow); err != nil {
 		t.Fatalf("SetUnattended: %v", err)
@@ -71,7 +71,7 @@ func TestMayDecideUnattendedAllowsYoungItem(t *testing.T) {
 func TestMayDecideRefusesAnotherClient(t *testing.T) {
 	d := newDB(t)
 	cfg := reviewerConfig(15)
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Hour))
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Hour))
 	if err := SetUnattended(d, mayDecideNow.Add(time.Hour), mayDecideNow); err != nil {
 		t.Fatalf("SetUnattended: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestMayDecideRefusesAnotherClient(t *testing.T) {
 // reviewer-agent clause.
 func TestMayDecideRefusesWithoutReviewerAgent(t *testing.T) {
 	d := newDB(t)
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Hour))
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Hour))
 	if err := SetUnattended(d, mayDecideNow.Add(time.Hour), mayDecideNow); err != nil {
 		t.Fatalf("SetUnattended: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestMayDecideRefusesWithoutReviewerAgent(t *testing.T) {
 func TestMayDecideRefusesWithFallbackZero(t *testing.T) {
 	d := newDB(t)
 	cfg := reviewerConfig(0)
-	old := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-100*time.Hour))
+	old := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-100*time.Hour))
 
 	if err := MayDecide(d, cfg, old, "reviewer", mayDecideNow); err == nil {
 		t.Fatal("MayDecide allowed a 100-hour-old item with the fallback off")
@@ -129,7 +129,7 @@ func TestMayDecideRefusesWithFallbackZero(t *testing.T) {
 func TestMayDecideOwnProposalRefusedByProposerRule(t *testing.T) {
 	d := newDB(t)
 	cfg := reviewerConfig(15)
-	it := mustPropose(t, d, "reviewer", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Minute))
+	it := mustPropose(t, d, store.Config{}, "reviewer", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Minute))
 	if err := SetUnattended(d, mayDecideNow.Add(time.Hour), mayDecideNow); err != nil {
 		t.Fatalf("SetUnattended: %v", err)
 	}

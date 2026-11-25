@@ -16,13 +16,14 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // minedItem proposes a rule the backfill would propose (machine
 // proposer, S1, session evidence) and fails the test on error.
 func minedItem(t *testing.T, d *db.DB, key string) review.Item {
 	t.Helper()
-	it, err := review.ProposeRecord(d, review.MinerProposer, records.Record{
+	it, err := review.ProposeRecord(d, store.Config{}, review.MinerProposer, records.Record{
 		Kind: "rule", Key: key, Scope: "global",
 		Text: "Always run the tests", SourceClass: "S1",
 		Evidence: []facts.Evidence{{SourceClass: "S1", Kind: "session", Summary: "the user said"}},
@@ -54,7 +55,7 @@ func TestBriefMinedCounts(t *testing.T) {
 
 	// One user item (an agent's guess): the pending line counts it;
 	// no mined line.
-	_, err = review.Propose(d, "mcp", facts.Fact{
+	_, err = review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "app.port", Kind: "service", Value: "9090", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed"}},
 	}, now0)

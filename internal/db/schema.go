@@ -292,6 +292,25 @@ CREATE UNIQUE INDEX edges_current ON edges(
 	`
 ALTER TABLE records ADD COLUMN subjects TEXT NOT NULL DEFAULT '[]';
 `,
+	// Migration 12: the autonomy ledger (phase 4): every proposal
+	// stores the bucket it belongs to — the seven-field key the
+	// decision counts are grouped by — and every approval stores the
+	// row the change wrote (result_tbl is the table, result_row the
+	// row; "none"/0 when the approval changed nothing), so an undo
+	// can find the row to compensate. The undos table is the
+	// compensation log (an undone change keeps its row, the undo is
+	// what says what happened to it). ledger_since marks when the
+	// ledger starts counting: the clean-approval count only covers
+	// what was decided after this database moved to this version.
+	// Old items keep '' / '' / 0: they have no bucket, no approval
+	// row to point at (phase 4, task 1).
+	`
+ALTER TABLE review_items ADD COLUMN bucket TEXT NOT NULL DEFAULT '';
+ALTER TABLE review_items ADD COLUMN result_tbl TEXT NOT NULL DEFAULT '';
+ALTER TABLE review_items ADD COLUMN result_row INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE undos(item_id INTEGER PRIMARY KEY REFERENCES review_items(id), at TEXT NOT NULL, reason TEXT NOT NULL);
+INSERT OR IGNORE INTO settings(key, value) VALUES('ledger_since', strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

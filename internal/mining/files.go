@@ -540,7 +540,7 @@ func mineFile(d *db.DB, cfg store.Config, fs fileSource, data []byte, digest str
 			Summary:    evidenceSummaryFile(class, fs.rel),
 			Quote:      u.quote,
 		}}
-		outcome, err := minedProposalTx(d, rec, hash, queueMax, now)
+		outcome, err := minedProposalTx(d, cfg, rec, hash, queueMax, now)
 		if err != nil {
 			return covRow{}, false, err
 		}
@@ -578,7 +578,7 @@ func mineFile(d *db.DB, cfg store.Config, fs fileSource, data []byte, digest str
 		for _, u := range units {
 			currentQuotes[u.quote] = true
 		}
-		if rfull, err := retractFileRecords(d, fs.rel, currentLines, currentQuotes, queueMax, now, rep); err != nil {
+		if rfull, err := retractFileRecords(d, cfg, fs.rel, currentLines, currentQuotes, queueMax, now, rep); err != nil {
 			return covRow{}, false, err
 		} else if rfull {
 			full = true
@@ -597,13 +597,13 @@ func mineFile(d *db.DB, cfg store.Config, fs fileSource, data []byte, digest str
 // run and is gone: its records backed only by it are sent back to
 // review as retractions, and its row records the removal (or stays
 // pending when the mined queue is at its cap).
-func processRemovedFile(d *db.DB, rel string, queueMax int, now time.Time, rep *Report) (covRow, bool, error) {
+func processRemovedFile(d *db.DB, cfg store.Config, rel string, queueMax int, now time.Time, rep *Report) (covRow, bool, error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	row := covRow{
 		Source: "file:" + rel, Kind: "file",
 		State: "skipped", Reason: "removed", ScannedAt: nowStr,
 	}
-	full, err := retractFileRecords(d, rel, nil, nil, queueMax, now, rep)
+	full, err := retractFileRecords(d, cfg, rel, nil, nil, queueMax, now, rep)
 	if err != nil {
 		return covRow{}, false, err
 	}
@@ -621,7 +621,7 @@ func processRemovedFile(d *db.DB, rel string, queueMax int, now time.Time, rep *
 // unit's joined quote (currentQuotes, phase 2, fixes D2; both empty
 // for a removed file) — gets a retraction proposal on the mined
 // path. It returns whether the mined queue hit its cap.
-func retractFileRecords(d *db.DB, rel string, currentLines, currentQuotes map[string]bool, queueMax int, now time.Time, rep *Report) (bool, error) {
+func retractFileRecords(d *db.DB, cfg store.Config, rel string, currentLines, currentQuotes map[string]bool, queueMax int, now time.Time, rep *Report) (bool, error) {
 	rows, err := d.SQL().Query(
 		`SELECT DISTINCT e.record_row FROM evidence e
 		 JOIN records r ON r.row = e.record_row
@@ -674,7 +674,7 @@ func retractFileRecords(d *db.DB, rel string, currentLines, currentQuotes map[st
 		if !gone {
 			continue
 		}
-		full, err := oneRetraction(d, rec, rel, queueMax, now, rep)
+		full, err := oneRetraction(d, cfg, rec, rel, queueMax, now, rep)
 		if err != nil {
 			return false, err
 		}
@@ -706,7 +706,7 @@ func retractHash(kind, scope, text string) string {
 // own mined row, in one write. A retraction already stored, in any
 // state, is a no-op; at the queue cap it is not proposed. It
 // increments rep.Proposed when it proposed.
-func oneRetraction(d *db.DB, rec records.Record, rel string, queueMax int, now time.Time, rep *Report) (full bool, err error) {
+func oneRetraction(d *db.DB, cfg store.Config, rec records.Record, rel string, queueMax int, now time.Time, rep *Report) (full bool, err error) {
 	hash := retractHash(rec.Kind, rec.Scope, rec.Text)
 	nowStr := now.UTC().Format(time.RFC3339)
 	out := 0 // 0 nothing, 1 proposed, 2 queue full
@@ -729,7 +729,7 @@ func oneRetraction(d *db.DB, rec records.Record, rel string, queueMax int, now t
 		r := rec
 		r.Status = "retracted"
 		r.WhyChanged = retractionReason(rel)
-		it, evs, err := review.ProposeRecordTx(tx, review.MinerProposer, r, now)
+		it, evs, err := review.ProposeRecordTx(tx, cfg, review.MinerProposer, r, now)
 		if err != nil {
 			return nil, err
 		}
@@ -851,12 +851,12 @@ func filePhase(d *db.DB, cfg store.Config, userHome string, stored map[string]co
 		var full, changed bool
 		var err error
 		if job.removed {
-			row, full, err = processRemovedFile(d, job.fs.rel, queueMax, now, rep)
+			row, full, err = processRemovedFile(d, cfg, job.fs.rel, queueMax, now, rep)
 		} else {
 			data, digest, skipReason, oerr := openFileSource(job.fs)
 			switch {
 			case errors.Is(oerr, errFileGone):
-				row, full, err = processRemovedFile(d, job.fs.rel, queueMax, now, rep)
+				row, full, err = processRemovedFile(d, cfg, job.fs.rel, queueMax, now, rep)
 			case oerr != nil:
 				row = covRow{Source: src, Kind: "file", State: "failed", Reason: oerr.Error(), ScannedAt: nowStr}
 			case skipReason != "":

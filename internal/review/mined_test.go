@@ -70,14 +70,14 @@ func TestMinedRoutingAndCounts(t *testing.T) {
 	cfg := store.Config{ReviewerAgent: "codex", ReviewFallbackMinutes: 0}
 
 	// A mined item: proposed by the machine proposer...
-	minedIt, err := ProposeRecord(d, MinerProposer, minedRecord("mined.style", "Always run the tests"), now)
+	minedIt, err := ProposeRecord(d, store.Config{}, MinerProposer, minedRecord("mined.style", "Always run the tests"), now)
 	if err != nil {
 		t.Fatalf("ProposeRecord (mined): %v", err)
 	}
 	insertMinedRow(t, d, minedIt.ID, "hash-aaaaaa")
 
 	// ...and a fresh user item that is not mined.
-	userIt := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed"), now)
+	userIt := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed"), now)
 
 	// The reviewer agent decides the mined item at once...
 	if err := MayDecide(d, cfg, minedIt, "codex", now); err != nil {
@@ -116,7 +116,7 @@ func TestMinedRoutingAndCounts(t *testing.T) {
 	}
 
 	// A rejected mined item leaves both counts: decided is decided.
-	recIt, err := ProposeRecord(d, MinerProposer, minedRecord("mined.creds", "Never hardcode credentials"), now)
+	recIt, err := ProposeRecord(d, store.Config{}, MinerProposer, minedRecord("mined.creds", "Never hardcode credentials"), now)
 	if err != nil {
 		t.Fatalf("ProposeRecord (mined): %v", err)
 	}

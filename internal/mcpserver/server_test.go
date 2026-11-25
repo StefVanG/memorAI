@@ -1123,7 +1123,7 @@ func TestReviewShowReturnsTheDetail(t *testing.T) {
 	if _, _, err := records.Add(d, "cli", base, now); err != nil {
 		t.Fatalf("records.Add: %v", err)
 	}
-	it, err := review.ProposeRecord(d, "mcp", records.Record{
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
 		Kind: "decision", Key: "db.driver", Scope: "global", Text: "libsql",
 		Question: "which sqlite driver, round two", Reason: "vendor maintained",
 		WhyChanged: "revisited", SourceClass: "S3",
@@ -1659,7 +1659,7 @@ func TestImpactTool(t *testing.T) {
 	if len(cands) != 3 {
 		t.Fatalf("candidates = %d, want 3 (image->svc-a, image->svc-b, svc-a->site2)", len(cands))
 	}
-	rep, err := review.ProposeEdges(d, rs, review.ParserProposer, cands, now)
+	rep, err := review.ProposeEdges(d, rs, store.Config{}, review.ParserProposer, cands, now)
 	if err != nil {
 		t.Fatalf("ProposeEdges: %v", err)
 	}
@@ -1705,5 +1705,42 @@ func TestImpactTool(t *testing.T) {
 	}
 	if text != cliOut.String() {
 		t.Fatalf("MCP and CLI impact differ:\n--- MCP ---\n%s\n--- CLI ---\n%s", text, cliOut.String())
+	}
+}
+
+// TestClientNameReserved (phase 4, task 1): the client name is
+// recorded, not authenticated — but the names memorAI itself uses
+// (the machine proposers, user, policy) are reserved: a client
+// connecting under one of them is recorded as mcp:<name>, so it can
+// never be read as the user, the policy decider or one of the
+// internal proposers. Any other name is recorded as sent.
+func TestClientNameReserved(t *testing.T) {
+	for name, want := range map[string]string{
+		"memorai-parser": "mcp:memorai-parser",
+		"policy":         "mcp:policy",
+		"user":           "mcp:user",
+		"claude-code":    "claude-code",
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, _, d := newEnv(t)
+			cs, ctx := connectAs(t, home, t.TempDir(), name, d)
+			text, isErr := callTool(t, ctx, cs, "memorai_note", map[string]any{
+				"key": "n." + name, "text": "a queued note", "scope": "global",
+				"said_by": "agent", "evidence": "the agent's own idea",
+			})
+			if isErr {
+				t.Fatalf("note failed: %s", text)
+			}
+			open, err := review.Open(d)
+			if err != nil {
+				t.Fatalf("review.Open: %v", err)
+			}
+			if len(open) != 1 {
+				t.Fatalf("open items = %d, want the one queued note", len(open))
+			}
+			if open[0].Proposer != want {
+				t.Fatalf("stored proposer = %q, want %q", open[0].Proposer, want)
+			}
+		})
 	}
 }

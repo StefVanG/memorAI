@@ -167,7 +167,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_propose",
 		Description: "Propose a fact value. Origin stated stores the fact now and reports its stale copies or possible conflicts; origin inferred queues it for the user's approval. memorAI reports stale copies or possible conflicts and never edits repos.",
-	}, factProposeHandler(d))
+	}, factProposeHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_find",
 		Description: "Find lines containing a literal under the configured roots (secret-matching lines are hidden).",
@@ -179,19 +179,19 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_note",
 		Description: "Store a note. said_by user stores it directly (S1, your account flagged on the evidence); said_by agent queues it for review (S3) — an agent's own idea never becomes memory without a decision.",
-	}, recordToolHandler(d, serverRepo, "note"))
+	}, recordToolHandler(d, home, serverRepo, "note"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_decision",
 		Description: "Store a decision (question, choice, optional reason). said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
-	}, recordToolHandler(d, serverRepo, "decision"))
+	}, recordToolHandler(d, home, serverRepo, "decision"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_lesson",
 		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). subjects names the files and settings the lesson is about, <repo>:<path>[:<line>][#SETTING] or <repo>: (the whole repo); each is stored canonical — the repo by its full identity, the line dropped — and an unknown repo or an untracked file is refused. said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
-	}, recordToolHandler(d, serverRepo, "lesson"))
+	}, recordToolHandler(d, home, serverRepo, "lesson"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_rule",
 		Description: "Store a rule. said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
-	}, recordToolHandler(d, serverRepo, "rule"))
+	}, recordToolHandler(d, home, serverRepo, "rule"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_approve",
 		Description: "Approve a queued change (id like decision-12, plus what you checked). Allowed only to the configured reviewer agent while the user is away — unattended mode on (memorai unattended until <HH:MM>) or the item open at least review_fallback_minutes; without reviewer_agent the item waits for the user. The proposer of a change cannot approve it.",
@@ -227,7 +227,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_edge",
 		Description: "State an edge between two repo files: up and down are <repo>:<path>[:<line>][#SETTING] (a whole-repo end <repo>: is a template edge only, needs a note, and is stated by the user only), relation is image, template or setting. said_by user stores the edge verified now (S1); said_by agent queues it for review (S3), approved only while the lines memorAI quoted at proposal time still hold — and never by the proposer.",
-	}, edgeHandler(d))
+	}, edgeHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_impact",
 		Description: "Call before planning a change: what it affects downstream, what it inherits upstream, unknown boundaries, lessons.",
@@ -366,7 +366,7 @@ type factProposeIn struct {
 // matching a secret pattern are refused for both origins, and every
 // proposal needs an evidence summary: the fact must be able to answer
 // from the store alone (design §2).
-func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
+func factProposeHandler(d *db.DB, home string) mcp.ToolHandlerFor[factProposeIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in factProposeIn) (*mcp.CallToolResult, any, error) {
 		if in.ID == "" || in.Value == "" || in.Kind == "" || in.Origin == "" {
 			return nil, nil, fmt.Errorf("memorai: propose: id, value, kind and origin are required")
@@ -395,6 +395,13 @@ func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 			}
 		}
 		if in.Origin == "inferred" {
+			// The proposal classifies its bucket from the config
+			// (phase 4, task 1): a config that cannot be read
+			// fails the proposal, it does not guess the bucket.
+			cfg, err := store.LoadConfig(home)
+			if err != nil {
+				return nil, nil, err
+			}
 			f := facts.Fact{
 				Key:         in.ID,
 				Kind:        in.Kind,
@@ -402,7 +409,7 @@ func factProposeHandler(d *db.DB) mcp.ToolHandlerFor[factProposeIn, any] {
 				SourceClass: "S3",
 				Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: in.Evidence}},
 			}
-			it, err := review.Propose(d, clientName(req), f, time.Now())
+			it, err := review.Propose(d, cfg, clientName(req), f, time.Now())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -501,12 +508,20 @@ func pendingHandler(d *db.DB) mcp.ToolHandlerFor[any, any] {
 // client name the client sent in its initialize params
 // (clientInfo.name), "mcp" when the client sent none. The name is
 // recorded, not authenticated (design §6): the review rules apply to
-// it (proposer, reviewer agent) exactly as they read it.
+// it (proposer, reviewer agent) exactly as they read it. The names
+// memorAI itself uses — the machine proposers, user, policy — are
+// reserved (phase 4, task 1): a client connecting under one of them
+// is recorded as mcp:<name>, so it can never be read as the user,
+// the policy decider or one of the internal proposers.
 func clientName(req *mcp.CallToolRequest) string {
 	if req.Session != nil {
 		if params := req.Session.InitializeParams(); params != nil &&
 			params.ClientInfo != nil && params.ClientInfo.Name != "" {
-			return params.ClientInfo.Name
+			name := params.ClientInfo.Name
+			if strings.HasPrefix(name, "memorai-") || name == "user" || name == "policy" {
+				return "mcp:" + name
+			}
+			return name
 		}
 	}
 	return "mcp"
@@ -565,7 +580,7 @@ func resolveScope(serverRepo, scope string) (string, error) {
 // name, and a second party decides it (memorai_review_approve or the
 // CLI). The statement evidence is always flagged as the agent's
 // account: the agent wrote it down, whichever party spoke.
-func recordToolHandler(d *db.DB, serverRepo, kind string) mcp.ToolHandlerFor[recordInput, any] {
+func recordToolHandler(d *db.DB, home, serverRepo, kind string) mcp.ToolHandlerFor[recordInput, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in recordInput) (*mcp.CallToolResult, any, error) {
 		if in.SaidBy != "user" && in.SaidBy != "agent" {
 			return nil, nil, fmt.Errorf("memorai: said_by must be user or agent, got %q", secrets.Redact(in.SaidBy))
@@ -614,7 +629,14 @@ func recordToolHandler(d *db.DB, serverRepo, kind string) mcp.ToolHandlerFor[rec
 			Evidence: []facts.Evidence{{SourceClass: sc, Kind: "statement", Summary: in.Evidence, AgentsAccount: true}},
 		}
 		if in.SaidBy == "agent" {
-			it, err := review.ProposeRecord(d, clientName(req), r, time.Now())
+			// The proposal classifies its bucket from the config
+			// (phase 4, task 1): a config that cannot be read
+			// fails the proposal, it does not guess the bucket.
+			cfg, err := store.LoadConfig(home)
+			if err != nil {
+				return nil, nil, err
+			}
+			it, err := review.ProposeRecord(d, cfg, clientName(req), r, time.Now())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -923,7 +945,7 @@ type edgeIn struct {
 // and a second party approves it only while those quotes still hold.
 // Whole-repo ends are refused for agents (they take the user's
 // statement as evidence). Neither path writes a target repo.
-func edgeHandler(d *db.DB) mcp.ToolHandlerFor[edgeIn, any] {
+func edgeHandler(d *db.DB, home string) mcp.ToolHandlerFor[edgeIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in edgeIn) (*mcp.CallToolResult, any, error) {
 		if in.Up == "" || in.Down == "" || in.Relation == "" {
 			return nil, nil, errors.New("memorai: edge: up, down and relation are required")
@@ -944,7 +966,14 @@ func edgeHandler(d *db.DB) mcp.ToolHandlerFor[edgeIn, any] {
 			return nil, nil, err
 		}
 		if in.SaidBy == "agent" {
-			it, err := review.ProposeEdge(d, rs, clientName(req), edges.Edge{
+			// The proposal classifies its bucket from the config
+			// (phase 4, task 1): a config that cannot be read
+			// fails the proposal, it does not guess the bucket.
+			cfg, err := store.LoadConfig(home)
+			if err != nil {
+				return nil, nil, err
+			}
+			it, err := review.ProposeEdge(d, rs, cfg, clientName(req), edges.Edge{
 				Up: up, Down: down, Relation: in.Relation, Note: in.Note, SourceClass: "S3",
 			}, time.Now())
 			if err != nil {

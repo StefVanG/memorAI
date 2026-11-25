@@ -195,6 +195,79 @@ func TestLoadConfigRejectsRemovedKey(t *testing.T) {
 	}
 }
 
+// TestLedgerConfigKeys: the phase-4 ledger keys (clean_window_days,
+// cooldown_days, autonomy_floors) carry their defaults (7, 7,
+// ["kind=rule"]) when absent, accept a well-formed autonomy_floors
+// entry ("scope=global"), and refuse a malformed one (a name that is
+// not one of the seven bucket fields, or a bare field with no =value)
+// with an error naming the key. A negative day count is refused too.
+func TestLedgerConfigKeys(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (defaults): %v", err)
+	}
+	if cfg.CleanWindowDays != 7 {
+		t.Errorf("CleanWindowDays = %d, want default 7", cfg.CleanWindowDays)
+	}
+	if cfg.CooldownDays != 7 {
+		t.Errorf("CooldownDays = %d, want default 7", cfg.CooldownDays)
+	}
+	if len(cfg.AutonomyFloors) != 1 || cfg.AutonomyFloors[0] != "kind=rule" {
+		t.Errorf("AutonomyFloors = %v, want default [kind=rule]", cfg.AutonomyFloors)
+	}
+
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+	}
+
+	// A well-formed entry is accepted and read back.
+	write("{\n  \"autonomy_floors\": [\"scope=global\"]\n}\n")
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig (scope=global): %v", err)
+	}
+	if len(cfg.AutonomyFloors) != 1 || cfg.AutonomyFloors[0] != "scope=global" {
+		t.Errorf("AutonomyFloors = %v, want [scope=global]", cfg.AutonomyFloors)
+	}
+
+	// A name that is not one of the seven bucket fields is refused.
+	write("{\n  \"autonomy_floors\": [\"nofield=x\"]\n}\n")
+	_, err = LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted an unknown floor field; want an error")
+	}
+	if !strings.Contains(err.Error(), "autonomy_floors") {
+		t.Fatalf("error %q does not name the key", err)
+	}
+
+	// A bare field with no =value is refused.
+	write("{\n  \"autonomy_floors\": [\"kind\"]\n}\n")
+	_, err = LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted a floor entry without =value; want an error")
+	}
+	if !strings.Contains(err.Error(), "autonomy_floors") {
+		t.Fatalf("error %q does not name the key", err)
+	}
+
+	// A negative day count is refused, naming the key.
+	write("{\n  \"clean_window_days\": -1\n}\n")
+	_, err = LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted a negative clean_window_days; want an error")
+	}
+	if !strings.Contains(err.Error(), "clean_window_days") {
+		t.Fatalf("error %q does not name the key", err)
+	}
+}
+
 // TestLoadConfigHistoryDefaults: init writes the default history
 // roots into config.json, and a config without the key (written by an
 // older init) gets the same defaults at read time. Each entry keeps

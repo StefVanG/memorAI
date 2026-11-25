@@ -223,7 +223,7 @@ func TestProbeApprovalVerifies(t *testing.T) {
 	}
 	// The contrast: an item proposed by anyone else, approved the
 	// same way, stores stated-unverified.
-	prop, err := review.Propose(d, "other-agent", facts.Fact{
+	prop, err := review.Propose(d, store.Config{}, "other-agent", facts.Fact{
 		Key: "fixture.two", Kind: "version", Value: "5.5.5", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "an agent said so"}},
 	}, now)

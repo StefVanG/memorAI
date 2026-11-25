@@ -149,7 +149,7 @@ func TestBatchFlaggedStopsReviewerAndMine(t *testing.T) {
 
 	// The flag holds the batch, not every item: an old batch-0 item
 	// the age fallback already allows is not refused by it.
-	it, err := review.Propose(d, "mcp", facts.Fact{
+	it, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "batch0.key", Kind: "service", Value: "1", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed"}},
 	}, mineNow.Add(-time.Hour))

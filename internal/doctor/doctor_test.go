@@ -841,7 +841,7 @@ func TestDoctorKeepsMinedKeysInJSON(t *testing.T) {
 	}
 	// The real mined proposal path: the mining proposer, the item
 	// open, the mined row planted open as the backfill leaves it.
-	it, err := review.ProposeRecord(d, review.MinerProposer, rec, now)
+	it, err := review.ProposeRecord(d, store.Config{}, review.MinerProposer, rec, now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}

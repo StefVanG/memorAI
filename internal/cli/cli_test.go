@@ -210,7 +210,7 @@ func TestApproveFactProposal(t *testing.T) {
 	// S3, with the fact's value at proposal time frozen as the item's
 	// base value (8080, set above).
 	d := openDB(t, home)
-	it, err := review.Propose(d, "mcp", facts.Fact{
+	it, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key:         "app.port",
 		Kind:        "service",
 		Value:       "9090",
@@ -320,7 +320,7 @@ func TestPendingListsAndRejectsFactProposal(t *testing.T) {
 
 	// The queued proposal, as the MCP server writes it.
 	d := openDB(t, home)
-	it, err := review.Propose(d, "mcp", facts.Fact{
+	it, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key:         "app.port",
 		Kind:        "service",
 		Value:       "9090",
@@ -461,7 +461,7 @@ func TestPendingShowsRedactedProposalEvidence(t *testing.T) {
 	home, _, now := mainEnv(t)
 	var out, errOut bytes.Buffer
 	d := openDB(t, home)
-	it, err := review.Propose(d, "mcp", facts.Fact{
+	it, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key:         "app.port",
 		Kind:        "service",
 		Value:       "9090",
@@ -511,7 +511,7 @@ func TestShowPrintsTheDetail(t *testing.T) {
 	if _, _, err := records.Add(d, "cli", base, now); err != nil {
 		t.Fatalf("records.Add: %v", err)
 	}
-	it, err := review.ProposeRecord(d, "mcp", records.Record{
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
 		Kind: "decision", Key: "cache.ttl", Scope: "global", Text: "600",
 		Question: "how long to cache, revisited", Reason: "origin latency",
 		WhyChanged: "re-measured", SourceClass: "S3",
@@ -741,7 +741,7 @@ func TestSessionStartReportsThePendingOnce(t *testing.T) {
 	d := openDB(t, home)
 	for i := 0; i < 45; i++ {
 		id := fmt.Sprintf("f%02d", i)
-		if _, err := review.Propose(d, "mcp", facts.Fact{
+		if _, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 			Key:         id,
 			Kind:        "service",
 			Value:       "1",
@@ -1397,7 +1397,7 @@ func TestApproveRecordItemFromCLI(t *testing.T) {
 	var out, errOut bytes.Buffer
 	d := openDB(t, home)
 
-	it, err := review.ProposeRecord(d, "mcp", records.Record{
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
 		Kind: "note", Key: "greeting", Scope: "global", Text: "say hi",
 		SourceClass: "S3",
 		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
@@ -1572,13 +1572,13 @@ func TestSummaryNeedsYourEye(t *testing.T) {
 	// and one from now: only the old one needs the eye.
 	d := openDB(t, home)
 	oldNow := now.Add(-30 * 24 * time.Hour)
-	if _, err := review.Propose(d, "mcp", facts.Fact{
+	if _, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "old.key", Kind: "service", Value: "1", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed long ago"}},
 	}, oldNow); err != nil {
 		t.Fatalf("review.Propose (old): %v", err)
 	}
-	if _, err := review.Propose(d, "mcp", facts.Fact{
+	if _, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "new.key", Kind: "service", Value: "2", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed today"}},
 	}, now); err != nil {
@@ -1623,21 +1623,21 @@ func TestSummaryDecidedForYou(t *testing.T) {
 	home, _, now := mainEnv(t)
 	d := openDB(t, home)
 
-	codex, err := review.Propose(d, "mcp", facts.Fact{
+	codex, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "cache.ttl", Kind: "service", Value: "5m", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
 	}, now.Add(-2*time.Hour))
 	if err != nil {
 		t.Fatalf("review.Propose (codex): %v", err)
 	}
-	user, err := review.Propose(d, "mcp", facts.Fact{
+	user, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "db.host", Kind: "service", Value: "db1", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
 	}, now.Add(-2*time.Hour))
 	if err != nil {
 		t.Fatalf("review.Propose (user): %v", err)
 	}
-	codex2, err := review.Propose(d, "mcp", facts.Fact{
+	codex2, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "app.timeout", Kind: "service", Value: "30s", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
 	}, now.Add(-3*time.Hour))
@@ -2819,7 +2819,7 @@ func TestPendingShowsRepoNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEnd down: %v", err)
 	}
-	if _, err := review.ProposeEdge(d, rs, "executor", edges.Edge{
+	if _, err := review.ProposeEdge(d, rs, store.Config{}, "executor", edges.Edge{
 		Up: up, Down: down, Relation: "image", Note: "app builds from the base image",
 	}, now); err != nil {
 		t.Fatalf("ProposeEdge: %v", err)

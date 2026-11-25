@@ -15,6 +15,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // minedProposal is the rule the mining backfill proposes: source
@@ -42,14 +43,14 @@ func TestReviewNextBatch(t *testing.T) {
 	// fresh user item (an agent's guess, which waits for the user).
 	var minedIDs []int64
 	for _, key := range []string{"mined.a", "mined.b", "mined.c"} {
-		it, err := review.ProposeRecord(d, review.MinerProposer,
+		it, err := review.ProposeRecord(d, store.Config{}, review.MinerProposer,
 			minedProposal(key, "Always run the tests in CI."), now)
 		if err != nil {
 			t.Fatalf("ProposeRecord %s: %v", key, err)
 		}
 		minedIDs = append(minedIDs, it.ID)
 	}
-	userIt, err := review.Propose(d, "mcp", facts.Fact{
+	userIt, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "app.port", Kind: "service", Value: "9090", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
 	}, now)

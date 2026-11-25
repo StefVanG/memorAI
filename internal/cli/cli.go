@@ -1263,7 +1263,7 @@ func runVerify(rest []string, stdout, stderr io.Writer, now time.Time) int {
 				p.Fact, secrets.Redact(cur.Value), secrets.Redact(value))
 			continue
 		}
-		prop, err := review.Propose(d, review.ProbeProposer, facts.Fact{
+		prop, err := review.Propose(d, cfg, review.ProbeProposer, facts.Fact{
 			Key: cur.Key, Kind: cur.Kind, Scope: cur.Scope, SourceClass: "S2",
 			Value: value, LastChecked: nowStr,
 			Evidence: []facts.Evidence{{
@@ -1580,11 +1580,19 @@ func runEdgeSuggest(rest []string, stdout, stderr io.Writer, now time.Time) int 
 	if err != nil || len(pos) != 0 {
 		return usageErr(stderr, "usage: memorai edge suggest")
 	}
-	d, err := openDB(store.Home())
+	home := store.Home()
+	d, err := openDB(home)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	defer d.Close()
+	// The parser's proposals classify their buckets from the config
+	// (phase 4, task 1): a config that cannot be read fails the run,
+	// it does not propose with a guessed bucket.
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
 	rs, err := repos.Load(d)
 	if err != nil {
 		return fail(err, stderr)
@@ -1593,7 +1601,7 @@ func runEdgeSuggest(rest []string, stdout, stderr io.Writer, now time.Time) int 
 	if err != nil {
 		return fail(err, stderr)
 	}
-	rep, err := review.ProposeEdges(d, rs, review.ParserProposer, cands, now)
+	rep, err := review.ProposeEdges(d, rs, cfg, review.ParserProposer, cands, now)
 	if err != nil {
 		return fail(err, stderr)
 	}

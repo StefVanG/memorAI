@@ -449,7 +449,7 @@ func revertReason(body string) string {
 // world passes secrets.Clean before it is stored or queued (design
 // §8); a candidate the cleaning empties is dropped and counted. It
 // returns the candidate's outcome and the spans dropped.
-func mineRevert(d *db.DB, repoID, dir string, sig revertSignal, queueMax int, now time.Time, rep *Report) (candOutcome, int, int, error) {
+func mineRevert(d *db.DB, cfg store.Config, repoID, dir string, sig revertSignal, queueMax int, now time.Time, rep *Report) (candOutcome, int, int, error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	subject, err := revertedSubject(dir, sig.reverted)
 	if err != nil {
@@ -492,7 +492,7 @@ func mineRevert(d *db.DB, repoID, dir string, sig revertSignal, queueMax int, no
 			Quote:   revertSubject,
 		},
 	}
-	outcome, err := minedProposalTx(d, rec, hash, queueMax, now)
+	outcome, err := minedProposalTx(d, cfg, rec, hash, queueMax, now)
 	if err != nil {
 		return candNoop, certain, uncertain, err
 	}
@@ -712,7 +712,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 		if opt.Extract {
 			rep.Candidates += len(reverts)
 			for _, sig := range reverts {
-				outcome, dc, du, err := mineRevert(d, id, re.Path, sig, queueMax, now, rep)
+				outcome, dc, du, err := mineRevert(d, cfg, id, re.Path, sig, queueMax, now, rep)
 				droppedC += dc
 				droppedU += du
 				if err != nil {
@@ -768,7 +768,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 	if *queueFull {
 		pending = append(pending, scanSupersededDecisions, scanRejectedItems)
 	} else {
-		full, err := supersededDecisionLessons(d, queueMax, now, rep)
+		full, err := supersededDecisionLessons(d, cfg, queueMax, now, rep)
 		if err != nil {
 			return len(ids), nil, err
 		}
@@ -781,7 +781,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 			// way here, so it is unfinished too.
 			pending = append(pending, scanRejectedItems)
 		} else {
-			full, err = rejectedItemLessons(d, queueMax, now, rep)
+			full, err = rejectedItemLessons(d, cfg, queueMax, now, rep)
 			if err != nil {
 				return len(ids), nil, err
 			}
@@ -801,7 +801,7 @@ func repoPhase(d *db.DB, cfg store.Config, stored map[string]covRow, opt Options
 // counts fold into the report like every other source. A tried the
 // cleaning empties, or of which more than half the words were
 // dropped, is dropped and counted, never stored.
-func signalLesson(d *db.DB, kind, scope, tried, outcome, reason string, ev []facts.Evidence, class string, queueMax int, now time.Time, rep *Report) (bool, error) {
+func signalLesson(d *db.DB, cfg store.Config, kind, scope, tried, outcome, reason string, ev []facts.Evidence, class string, queueMax int, now time.Time, rep *Report) (bool, error) {
 	tried, td := secrets.Clean(tried)
 	outcome, od := secrets.Clean(outcome)
 	reason, rd := secrets.Clean(reason)
@@ -829,7 +829,7 @@ func signalLesson(d *db.DB, kind, scope, tried, outcome, reason string, ev []fac
 	rec.Scope = scope
 	rec.SourceClass = class
 	rec.Evidence = ev
-	out, err := minedProposalTx(d, rec, hash, queueMax, now)
+	out, err := minedProposalTx(d, cfg, rec, hash, queueMax, now)
 	if err != nil {
 		return false, err
 	}
@@ -852,7 +852,7 @@ func signalLesson(d *db.DB, kind, scope, tried, outcome, reason string, ev []fac
 // evidence is copied as-is. Each row found counts as a candidate;
 // a known hash is a no-op, so a re-run proposes nothing. It returns
 // whether the mined queue hit its cap.
-func supersededDecisionLessons(d *db.DB, queueMax int, now time.Time, rep *Report) (bool, error) {
+func supersededDecisionLessons(d *db.DB, cfg store.Config, queueMax int, now time.Time, rep *Report) (bool, error) {
 	rows, err := d.SQL().Query(
 		`SELECT x.row, x.scope, x.text, x.source_class, y.text, y.why_changed
 		 FROM records x JOIN records y ON y.supersedes = x.row
@@ -889,7 +889,7 @@ func supersededDecisionLessons(d *db.DB, queueMax int, now time.Time, rep *Repor
 			return false, fmt.Errorf("memorai: read the evidence of superseded decision %d: %w", x.row, err)
 		}
 		rep.Candidates++
-		full, err := signalLesson(d, "lesson", x.scope, x.text, "replaced by: "+x.newText,
+		full, err := signalLesson(d, cfg, "lesson", x.scope, x.text, "replaced by: "+x.newText,
 			x.why, ev, x.class, queueMax, now, rep)
 		if err != nil {
 			return false, err
@@ -910,7 +910,7 @@ func supersededDecisionLessons(d *db.DB, queueMax int, now time.Time, rep *Repor
 // and mining them again would propose the same lesson under a
 // different identity. Each item found counts as a candidate. It
 // returns whether the mined queue hit its cap.
-func rejectedItemLessons(d *db.DB, queueMax int, now time.Time, rep *Report) (bool, error) {
+func rejectedItemLessons(d *db.DB, cfg store.Config, queueMax int, now time.Time, rep *Report) (bool, error) {
 	rows, err := d.SQL().Query(
 		`SELECT id, target, scope, proposal, checked
 		 FROM review_items
@@ -942,7 +942,7 @@ func rejectedItemLessons(d *db.DB, queueMax int, now time.Time, rep *Report) (bo
 			tried, ev, class = r.Text, r.Evidence, r.SourceClass
 		}
 		rep.Candidates++
-		full, err := signalLesson(d, "lesson", scope, tried, "rejected", checked, ev, class, queueMax, now, rep)
+		full, err := signalLesson(d, cfg, "lesson", scope, tried, "rejected", checked, ev, class, queueMax, now, rep)
 		if err != nil {
 			return false, err
 		}

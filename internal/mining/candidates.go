@@ -85,7 +85,7 @@ func processSession(d *db.DB, cfg store.Config, s history.Session, now time.Time
 	}
 	droppedC, droppedU := 0, 0
 	for i, cand := range cands {
-		outcome, dc, du, err := oneCandidate(d, scope, s, cand, queueMax, now)
+		outcome, dc, du, err := oneCandidate(d, cfg, scope, s, cand, queueMax, now)
 		droppedC += dc
 		droppedU += du
 		if err != nil {
@@ -108,7 +108,7 @@ func processSession(d *db.DB, cfg store.Config, s history.Session, now time.Time
 // transaction as the write they guard (minedProposalTx), and a
 // proposed candidate's review item, audit events and mined row land
 // in one db.Write.
-func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, queueMax int, now time.Time) (candOutcome, int, int, error) {
+func oneCandidate(d *db.DB, cfg store.Config, scope string, s history.Session, cand Candidate, queueMax int, now time.Time) (candOutcome, int, int, error) {
 	text, dt := secrets.Clean(cand.Text)
 	ctx, dc := secrets.Clean(cand.Context)
 	certain := dt.Certain + dc.Certain
@@ -131,7 +131,7 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 		Summary: evidenceSummary(s.Adapter, cand.Time),
 		Quote:   text,
 	}}
-	outcome, err := minedProposalTx(d, rec, hash, queueMax, now)
+	outcome, err := minedProposalTx(d, cfg, rec, hash, queueMax, now)
 	if err != nil {
 		return candNoop, certain, uncertain, err
 	}
@@ -153,7 +153,7 @@ func oneCandidate(d *db.DB, scope string, s history.Session, cand Candidate, que
 // one transaction: minedCheckIn classifies against the state the
 // write will see, and the queue cap counts that same state's open
 // mined rows.
-func minedProposalTx(d *db.DB, rec records.Record, hash string, queueMax int, now time.Time) (candOutcome, error) {
+func minedProposalTx(d *db.DB, cfg store.Config, rec records.Record, hash string, queueMax int, now time.Time) (candOutcome, error) {
 	outcome := candNoop
 	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		oc, err := minedCheckIn(tx, &rec, hash, false)
@@ -177,7 +177,7 @@ func minedProposalTx(d *db.DB, rec records.Record, hash string, queueMax int, no
 			outcome = candQueueFull
 			return nil, nil
 		}
-		_, evs, err := minedWriteIn(tx, rec, hash, review.MinerProposer, now)
+		_, evs, err := minedWriteIn(tx, cfg, rec, hash, review.MinerProposer, now)
 		if err != nil {
 			return nil, err
 		}
@@ -295,8 +295,8 @@ func duplicateTextIn(tx *sql.Tx, scope, text string) (bool, error) {
 // id) with its event. The queue cap is not here: the caller checked
 // it — per candidate for the backfill, for the whole session for
 // the job's ProposeTx — against the state the transaction sees.
-func minedWriteIn(tx *sql.Tx, rec records.Record, hash, proposer string, now time.Time) (review.Item, []db.Event, error) {
-	it, evs, err := review.ProposeRecordTx(tx, proposer, rec, now)
+func minedWriteIn(tx *sql.Tx, cfg store.Config, rec records.Record, hash, proposer string, now time.Time) (review.Item, []db.Event, error) {
+	it, evs, err := review.ProposeRecordTx(tx, cfg, proposer, rec, now)
 	if err != nil {
 		return review.Item{}, nil, err
 	}

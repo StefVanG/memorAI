@@ -32,6 +32,7 @@ import (
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // impactFixture is the chain of the design test 3: the host's
@@ -363,7 +364,7 @@ func TestImpactUnknownBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEnd down: %v", err)
 	}
-	if _, err := review.ProposeEdge(d, rs, "executor", edges.Edge{
+	if _, err := review.ProposeEdge(d, rs, store.Config{}, "executor", edges.Edge{
 		Up: up, Down: down, Relation: "setting",
 		Note: "the base tag reaches svc-b too", SourceClass: "S3",
 	}, now); err != nil {

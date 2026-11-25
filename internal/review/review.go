@@ -16,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/secrets"
@@ -64,9 +67,22 @@ type Item struct {
 	// its requests in (migration 8, phase 3, task 4): set only for
 	// the memorai-model items, 0 for everything else — and 0 is not
 	// a batch: the batch quality (task 5) measures batches > 0.
-	Batch    int
-	Proposal facts.Fact
-	Record   records.Record
+	Batch int
+	// Bucket is the key of the bucket the ledger counts the item
+	// under (migration 12, phase 4, task 1): the seven-field key
+	// (op|kind|source|scope|repo_class|sensitivity|proposer)
+	// computed once at proposal time. "" on items proposed before
+	// the migration: they carry no bucket.
+	Bucket string
+	// ResultTbl and ResultRow name the row the approval wrote
+	// (migration 12, phase 4, task 1): "facts"/"records"/"edges"
+	// with the new row, "none" with 0 when the approval changed
+	// nothing (a no-op approval) — the undo looks the row up by
+	// this, not by the item.
+	ResultTbl string
+	ResultRow int64
+	Proposal  facts.Fact
+	Record    records.Record
 	// Edge is the proposed edge with its proposal-time evidence
 	// (target "edge" items only; nil for every other target and for
 	// a hand-corrupted proposal).
@@ -77,7 +93,7 @@ type Item struct {
 // nullable columns are COALESCEd so the row scans into plain fields.
 const itemColumns = `id, kind, fact_key, proposal, base_value, proposer, created_at, state, ` +
 	`COALESCE(decided_by, ''), COALESCE(decided_at, ''), COALESCE(checked, ''), ` +
-	`target, scope, base_row, batch`
+	`target, scope, base_row, batch, bucket, result_tbl, result_row`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -91,7 +107,8 @@ func scanItem(s rowScanner) (Item, error) {
 	var proposal string
 	if err := s.Scan(&it.ID, &it.Kind, &it.FactKey, &proposal, &it.BaseValue, &it.Proposer,
 		&it.CreatedAt, &it.State, &it.DecidedBy, &it.DecidedAt, &it.Checked,
-		&it.Target, &it.Scope, &it.BaseRow, &it.Batch); err != nil {
+		&it.Target, &it.Scope, &it.BaseRow, &it.Batch,
+		&it.Bucket, &it.ResultTbl, &it.ResultRow); err != nil {
 		return Item{}, err
 	}
 	switch it.Target {
@@ -127,6 +144,9 @@ type itemJSON struct {
 	Scope     string         `json:"scope"`
 	BaseRow   int64          `json:"base_row"`
 	Batch     int            `json:"batch"`
+	Bucket    string         `json:"bucket"`
+	ResultTbl string         `json:"result_tbl"`
+	ResultRow int64          `json:"result_row"`
 	Proposer  string         `json:"proposer"`
 	CreatedAt string         `json:"created_at"`
 	State     string         `json:"state"`
@@ -141,6 +161,7 @@ func jsonOf(it Item) string {
 		ID: it.ID, Kind: it.Kind, FactKey: it.FactKey, Proposal: it.Proposal,
 		Record: it.Record, Edge: it.Edge, BaseValue: it.BaseValue,
 		Target: it.Target, Scope: it.Scope, BaseRow: it.BaseRow, Batch: it.Batch,
+		Bucket: it.Bucket, ResultTbl: it.ResultTbl, ResultRow: it.ResultRow,
 		Proposer: it.Proposer, CreatedAt: it.CreatedAt, State: it.State,
 		DecidedBy: it.DecidedBy, DecidedAt: it.DecidedAt, Checked: it.Checked,
 	})
@@ -185,7 +206,7 @@ func batchHold(d *db.DB, cfg store.Config, batch int) (hold bool, rejectPct int,
 // under them. The open-item check and the insert run inside one
 // write transaction, so two concurrent proposals serialize on the
 // write lock.
-func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, error) {
+func Propose(d *db.DB, cfg store.Config, proposer string, f facts.Fact, now time.Time) (Item, error) {
 	if err := facts.Validate(f); err != nil {
 		return Item{}, err
 	}
@@ -214,10 +235,21 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 		if n > 0 {
 			return nil, fmt.Errorf("memorai: a proposal for %s is already pending; ask the user to approve or reject it first", f.Key)
 		}
+		// The bucket, classified once at proposal time from the item
+		// as proposed (phase 4, task 1): a classification that cannot
+		// be read fails the proposal, it does not store a guess.
+		b, err := BucketOf(tx, cfg, Item{
+			Kind: "fact", FactKey: f.Key, Proposal: f,
+			BaseValue: cur.Value, Proposer: proposer, CreatedAt: nowStr, State: "open",
+			Target: "fact", Scope: "global",
+		})
+		if err != nil {
+			return nil, err
+		}
 		res, err := tx.Exec(
-			`INSERT INTO review_items(kind, fact_key, proposal, base_value, proposer, created_at, state, target, scope, base_row) `+
-				`VALUES ('fact', ?, ?, ?, ?, ?, 'open', 'fact', 'global', 0)`,
-			f.Key, string(proposal), cur.Value, proposer, nowStr)
+			`INSERT INTO review_items(kind, fact_key, proposal, base_value, proposer, created_at, state, target, scope, base_row, bucket) `+
+				`VALUES ('fact', ?, ?, ?, ?, ?, 'open', 'fact', 'global', 0, ?)`,
+			f.Key, string(proposal), cur.Value, proposer, nowStr, b.Key())
 		if err != nil {
 			return nil, err
 		}
@@ -228,7 +260,7 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 		it = Item{
 			ID: id, Kind: "fact", FactKey: f.Key, Proposal: f,
 			BaseValue: cur.Value, Proposer: proposer, CreatedAt: nowStr, State: "open",
-			Target: "fact", Scope: "global",
+			Target: "fact", Scope: "global", Bucket: b.Key(),
 		}
 		return []db.Event{{
 			Actor: proposer, Op: "propose", Table: "review_items",
@@ -250,7 +282,7 @@ func Propose(d *db.DB, proposer string, f facts.Fact, now time.Time) (Item, erro
 // open item for the same (kind, key, scope) is refused — and it
 // returns the item with the events the caller writes with it; it
 // commits nothing on its own.
-func ProposeRecordTx(tx *sql.Tx, proposer string, r records.Record, now time.Time) (Item, []db.Event, error) {
+func ProposeRecordTx(tx *sql.Tx, cfg store.Config, proposer string, r records.Record, now time.Time) (Item, []db.Event, error) {
 	if err := records.Validate(r); err != nil {
 		return Item{}, nil, err
 	}
@@ -282,10 +314,21 @@ func ProposeRecordTx(tx *sql.Tx, proposer string, r records.Record, now time.Tim
 	if n > 0 {
 		return Item{}, nil, fmt.Errorf("memorai: a proposal for %s %s is already pending; ask the user to approve or reject it first", r.Kind, r.Key)
 	}
+	// The bucket, classified once at proposal time from the item as
+	// proposed (phase 4, task 1): a classification that cannot be
+	// read fails the proposal, it does not store a guess.
+	b, err := BucketOf(tx, cfg, Item{
+		Kind: r.Kind, FactKey: r.Key, Record: r,
+		Proposer: proposer, CreatedAt: nowStr, State: "open",
+		Target: r.Kind, Scope: scope, BaseRow: cur.Row,
+	})
+	if err != nil {
+		return Item{}, nil, err
+	}
 	res, err := tx.Exec(
-		`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row) `+
-			`VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-		r.Kind, r.Key, string(proposal), proposer, nowStr, r.Kind, scope, cur.Row)
+		`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row, bucket) `+
+			`VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+		r.Kind, r.Key, string(proposal), proposer, nowStr, r.Kind, scope, cur.Row, b.Key())
 	if err != nil {
 		return Item{}, nil, err
 	}
@@ -296,7 +339,7 @@ func ProposeRecordTx(tx *sql.Tx, proposer string, r records.Record, now time.Tim
 	it := Item{
 		ID: id, Kind: r.Kind, FactKey: r.Key, Record: r,
 		Proposer: proposer, CreatedAt: nowStr, State: "open",
-		Target: r.Kind, Scope: scope, BaseRow: cur.Row,
+		Target: r.Kind, Scope: scope, BaseRow: cur.Row, Bucket: b.Key(),
 	}
 	return it, []db.Event{{
 		Actor: proposer, Op: "propose", Table: "review_items",
@@ -315,12 +358,12 @@ func ProposeRecordTx(tx *sql.Tx, proposer string, r records.Record, now time.Tim
 // The open-item check and the insert run inside one write
 // transaction, so two concurrent proposals serialize on the write
 // lock.
-func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (Item, error) {
+func ProposeRecord(d *db.DB, cfg store.Config, proposer string, r records.Record, now time.Time) (Item, error) {
 	var it Item
 	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		var ev []db.Event
 		var err error
-		it, ev, err = ProposeRecordTx(tx, proposer, r, now)
+		it, ev, err = ProposeRecordTx(tx, cfg, proposer, r, now)
 		return ev, err
 	})
 	if err != nil {
@@ -345,7 +388,7 @@ func ProposeRecord(d *db.DB, proposer string, r records.Record, now time.Time) (
 // item for the same key is refused: a human's pending decision must
 // not be swapped under them. It returns the item with the events the
 // caller writes with it; it commits nothing on its own.
-func ProposeEdgeTx(tx *sql.Tx, proposer string, e edges.Edge, now time.Time) (Item, []db.Event, error) {
+func ProposeEdgeTx(tx *sql.Tx, cfg store.Config, proposer string, e edges.Edge, now time.Time) (Item, []db.Event, error) {
 	// The source class is what the proposer's kind earns on approval
 	// (Approve derives the same one), not a caller's input: the
 	// deterministic parser's edges are observed in a file (S2),
@@ -393,10 +436,22 @@ func ProposeEdgeTx(tx *sql.Tx, proposer string, e edges.Edge, now time.Time) (It
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Item{}, nil, err
 	}
+	stored := e
+	// The bucket, classified once at proposal time from the item as
+	// proposed (phase 4, task 1): a classification that cannot be
+	// read fails the proposal, it does not store a guess.
+	b, err := BucketOf(tx, cfg, Item{
+		Kind: "edge", FactKey: key,
+		Proposer: proposer, CreatedAt: nowStr, State: "open",
+		Target: "edge", Scope: "global", BaseRow: baseRow, Edge: &stored,
+	})
+	if err != nil {
+		return Item{}, nil, err
+	}
 	res, err := tx.Exec(
-		`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row) `+
-			`VALUES ('edge', ?, ?, ?, ?, 'open', 'edge', 'global', ?)`,
-		key, string(proposal), proposer, nowStr, baseRow)
+		`INSERT INTO review_items(kind, fact_key, proposal, proposer, created_at, state, target, scope, base_row, bucket) `+
+			`VALUES ('edge', ?, ?, ?, ?, 'open', 'edge', 'global', ?, ?)`,
+		key, string(proposal), proposer, nowStr, baseRow, b.Key())
 	if err != nil {
 		return Item{}, nil, err
 	}
@@ -404,11 +459,10 @@ func ProposeEdgeTx(tx *sql.Tx, proposer string, e edges.Edge, now time.Time) (It
 	if err != nil {
 		return Item{}, nil, err
 	}
-	stored := e
 	it := Item{
 		ID: id, Kind: "edge", FactKey: key,
 		Proposer: proposer, CreatedAt: nowStr, State: "open",
-		Target: "edge", Scope: "global", BaseRow: baseRow, Edge: &stored,
+		Target: "edge", Scope: "global", BaseRow: baseRow, Edge: &stored, Bucket: b.Key(),
 	}
 	return it, []db.Event{{
 		Actor: proposer, Op: "propose", Table: "review_items",
@@ -427,7 +481,7 @@ func ProposeEdgeTx(tx *sql.Tx, proposer string, e edges.Edge, now time.Time) (It
 // exactly one line — then runs ProposeEdgeTx in one Write. A refusal
 // commits nothing. The returned item carries the filled ends and its
 // evidence.
-func ProposeEdge(d *db.DB, rs map[string]repos.Repo, proposer string, e edges.Edge, now time.Time) (Item, error) {
+func ProposeEdge(d *db.DB, rs map[string]repos.Repo, cfg store.Config, proposer string, e edges.Edge, now time.Time) (Item, error) {
 	e.SourceClass = "S3"
 	if proposer == ParserProposer {
 		e.SourceClass = "S2"
@@ -463,7 +517,7 @@ func ProposeEdge(d *db.DB, rs map[string]repos.Repo, proposer string, e edges.Ed
 	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
 		var evts []db.Event
 		var werr error
-		it, evts, werr = ProposeEdgeTx(tx, proposer, e, now)
+		it, evts, werr = ProposeEdgeTx(tx, cfg, proposer, e, now)
 		return evts, werr
 	})
 	if err != nil {
@@ -491,7 +545,7 @@ type SuggestReport struct {
 // decided: the same run never proposes a key it proposed a moment
 // ago, and the proposer's own items are the ones it cannot approve
 // (the proposer rule in Approve).
-func ProposeEdges(d *db.DB, rs map[string]repos.Repo, proposer string, cands []edges.Edge, now time.Time) (SuggestReport, error) {
+func ProposeEdges(d *db.DB, rs map[string]repos.Repo, cfg store.Config, proposer string, cands []edges.Edge, now time.Time) (SuggestReport, error) {
 	if secrets.Contains(proposer) {
 		return SuggestReport{}, errors.New("memorai: proposer matches a secret pattern; not stored")
 	}
@@ -543,7 +597,7 @@ func ProposeEdges(d *db.DB, rs map[string]repos.Repo, proposer string, cands []e
 			}
 			c.Down = filled
 			c.Evidence = []facts.Evidence{ev, ev2}
-			if _, evs, err := ProposeEdgeTx(tx, proposer, c, now); err != nil {
+			if _, evs, err := ProposeEdgeTx(tx, cfg, proposer, c, now); err != nil {
 				return nil, err
 			} else {
 				rep.Proposed++
@@ -562,6 +616,243 @@ func ProposeEdges(d *db.DB, rs map[string]repos.Repo, proposer string, cands []e
 // verified edge of the key is what an edge proposal freezes as its
 // base and the approval looks for when it re-checks it.
 const edgeKeyWhere = `up_repo=? AND up_path=? AND up_setting=? AND down_repo=? AND down_path=? AND down_setting=? AND relation=?`
+
+// BucketOf classifies it into the bucket the ledger counts it under
+// (migration 12, phase 4, task 1, spec §3): the seven fields,
+// computed once at proposal time, from the item as proposed. Every
+// Propose* calls it inside its write transaction, before the insert:
+// a classification that cannot be read (a repos table the query
+// fails on) fails the proposal, it never stores a guess.
+//
+//	op:          retract for a retracted record proposal, change
+//	             when a base exists (a current fact value, a
+//	             current record or edge row), add otherwise;
+//	kind:        fact:<kind>, the record's kind, edge:<relation>;
+//	source:      the proposal's source class;
+//	scope:       global or repo;
+//	repo_class:  the scope repo's role (an edge: the ends' roles,
+//	             up>down), "-" for global, unknown when the
+//	             registry has no role for a repo;
+//	sensitivity: protected (an evidence target that is credential
+//	             material, live config or ci, or that cannot be
+//	             resolved — fail closed), machine (a fact of a
+//	             machine kind), else normal;
+//	proposer:    the proposer's class, never its name.
+func BucketOf(tx *sql.Tx, cfg store.Config, it Item) (ledger.Bucket, error) {
+	b := ledger.Bucket{
+		Op:       bucketOp(it),
+		Kind:     bucketKind(it),
+		Source:   bucketSource(it),
+		Scope:    bucketScope(it),
+		Proposer: ledger.ProposerClass(it.Proposer),
+	}
+	rc, err := bucketRepoClass(tx, it)
+	if err != nil {
+		return ledger.Bucket{}, err
+	}
+	b.RepoClass = rc
+	b.Sensitivity = bucketSensitivity(tx, cfg, it)
+	return b, nil
+}
+
+// bucketOp is the op field: what the proposal does to the base.
+func bucketOp(it Item) string {
+	switch it.Target {
+	case "fact":
+		// The base is the fact's current value, frozen as
+		// BaseValue at proposal time ("" when there is none).
+		if it.BaseValue != "" {
+			return "change"
+		}
+		return "add"
+	case "edge":
+		if it.BaseRow != 0 {
+			return "change"
+		}
+		return "add"
+	default: // a record kind: note, decision, lesson, rule
+		if it.Record.Status == "retracted" {
+			return "retract"
+		}
+		if it.BaseRow != 0 {
+			return "change"
+		}
+		return "add"
+	}
+}
+
+// bucketKind is the kind field (spec §3): fact:<kind>, the record's
+// kind, or edge:<relation>.
+func bucketKind(it Item) string {
+	switch it.Target {
+	case "fact":
+		return "fact:" + it.Proposal.Kind
+	case "edge":
+		rel := "unknown"
+		if it.Edge != nil {
+			rel = it.Edge.Relation
+		}
+		return "edge:" + rel
+	default:
+		return it.Target
+	}
+}
+
+// bucketSource is the source field: the proposal's source class.
+func bucketSource(it Item) string {
+	switch it.Target {
+	case "fact":
+		return it.Proposal.SourceClass
+	case "edge":
+		if it.Edge != nil {
+			return it.Edge.SourceClass
+		}
+		return ""
+	default:
+		return it.Record.SourceClass
+	}
+}
+
+// bucketScope is the scope field: global or repo.
+func bucketScope(it Item) string {
+	if it.Scope == "" || it.Scope == "global" {
+		return "global"
+	}
+	return "repo"
+}
+
+// repoRole is the role of repoID from the repos table (through tx,
+// so a repo saved earlier in the same transaction is visible), or
+// "unknown" when the registry has no repo under that id.
+func repoRole(tx *sql.Tx, repoID string) (string, error) {
+	var role string
+	err := tx.QueryRow(`SELECT role FROM repos WHERE id=?`, repoID).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "unknown", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return role, nil
+}
+
+// bucketRepoClass is the repo_class field: the scope repo's role,
+// the ends' roles up>down for an edge, "-" for global, unknown
+// when the registry has no role for a named repo (a scope repo the
+// registry does not know cannot be classed, so the decision stays
+// with a human later).
+func bucketRepoClass(tx *sql.Tx, it Item) (string, error) {
+	if it.Target == "edge" {
+		if it.Edge == nil {
+			return "unknown", nil
+		}
+		up, err := repoRole(tx, it.Edge.Up.Repo)
+		if err != nil {
+			return "", err
+		}
+		down, err := repoRole(tx, it.Edge.Down.Repo)
+		if err != nil {
+			return "", err
+		}
+		return up + ">" + down, nil
+	}
+	if it.Scope == "" || it.Scope == "global" {
+		return "-", nil
+	}
+	// The scope is repo:<id>[-name]: the id is the 40-hex root
+	// commit, the name fragment after the first '-'.
+	id := it.Scope[len("repo:"):]
+	if i := strings.IndexByte(id, '-'); i > 0 {
+		id = id[:i]
+	}
+	return repoRole(tx, id)
+}
+
+// bucketSensitivity is the sensitivity field: protected, machine or
+// normal, in that order of precedence.
+func bucketSensitivity(tx *sql.Tx, cfg store.Config, it Item) string {
+	var evidence []facts.Evidence
+	switch it.Target {
+	case "fact":
+		evidence = it.Proposal.Evidence
+	case "edge":
+		if it.Edge != nil {
+			evidence = it.Edge.Evidence
+		}
+	default:
+		evidence = it.Record.Evidence
+	}
+	home, homeErr := os.UserHomeDir()
+	for _, ev := range evidence {
+		switch ev.Kind {
+		case "repo_file", "repo_commit":
+			// A repo-located target: credential material, live
+			// config or ci is protected — and so is a target in a
+			// repo the registry has no path for: what cannot be
+			// verified is protected (fail closed).
+			var path string
+			if err := tx.QueryRow(`SELECT path FROM repos WHERE id=?`, ev.RepoID).Scan(&path); err != nil || path == "" {
+				return "protected"
+			}
+			if ledger.IsCredentialTarget(path, ev.RelPath) {
+				return "protected"
+			}
+			if c := ledger.ClassifyTarget(path, ev.RelPath, cfg.LiveConfigDirs); c == "live_config" || c == "ci" {
+				return "protected"
+			}
+		case "home_file":
+			// A home target, resolved against the user's home
+			// through symlinks: the given path or the resolved one
+			// (relative to the resolved home) naming credential
+			// material, or the resolved path lying in a live-config
+			// folder, is protected; anything that cannot be
+			// resolved is too (fail closed).
+			if homeErr != nil || home == "" {
+				return "protected"
+			}
+			abs := ev.RelPath
+			if !filepath.IsAbs(abs) {
+				abs = filepath.Join(home, abs)
+			}
+			resolved, err := filepath.EvalSymlinks(abs)
+			if err != nil {
+				return "protected"
+			}
+			homeResolved, err := filepath.EvalSymlinks(home)
+			if err != nil {
+				return "protected"
+			}
+			rel, err := filepath.Rel(homeResolved, resolved)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+				return "protected"
+			}
+			if ledger.IsCredentialPath(filepath.ToSlash(ev.RelPath)) || ledger.IsCredentialPath(rel) {
+				return "protected"
+			}
+			for _, dir := range cfg.LiveConfigDirs {
+				live := dir
+				if !filepath.IsAbs(live) {
+					live = filepath.Join(home, live)
+				}
+				liveResolved, err := filepath.EvalSymlinks(live)
+				if err != nil {
+					return "protected"
+				}
+				if resolved == liveResolved || strings.HasPrefix(resolved, liveResolved+string(filepath.Separator)) {
+					return "protected"
+				}
+			}
+		}
+	}
+	if it.Target == "fact" {
+		for _, k := range cfg.MachineKinds {
+			if k == it.Proposal.Kind {
+				return "machine"
+			}
+		}
+	}
+	return "normal"
+}
 
 // unattendedKey is the settings key holding the unattended mode's
 // end time (migration 3).
@@ -1125,15 +1416,45 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 		} else if ev != nil {
 			changeEvents = append(changeEvents, *ev)
 		}
+		// The row the approval wrote is stored on the item
+		// (phase 4, task 1): the change's own audit event — the
+		// facts/records set event, the edges add event, the
+		// retraction's retract event — never a supersede (that is
+		// the old row being closed, not the row the change wrote),
+		// never the change function's returned old. An approval
+		// with no change events changed nothing (a fact set to its
+		// current value): result_tbl "none", no row to undo.
+		resultTbl, resultRow := "none", int64(0)
+		targetTbl := "facts"
+		switch it.Target {
+		case "edge":
+			targetTbl = "edges"
+		default:
+			if it.Target != "fact" {
+				targetTbl = "records"
+			}
+		}
+		for i := range changeEvents {
+			if ev := &changeEvents[i]; ev.Table == targetTbl && ev.Op != "supersede" {
+				resultTbl = targetTbl
+				if n, err := strconv.ParseInt(ev.RecordID, 10, 64); err == nil {
+					resultRow = n
+				}
+				break
+			}
+		}
 		if _, err := tx.Exec(
-			`UPDATE review_items SET state='approved', decided_by=?, decided_at=?, checked=? WHERE id=?`,
-			decidedBy, nowStr, checked, id); err != nil {
+			`UPDATE review_items SET state='approved', decided_by=?, decided_at=?, checked=?, `+
+				`result_tbl=?, result_row=? WHERE id=?`,
+			decidedBy, nowStr, checked, resultTbl, resultRow, id); err != nil {
 			return nil, err
 		}
 		it.State = "approved"
 		it.DecidedBy = decidedBy
 		it.DecidedAt = nowStr
 		it.Checked = checked
+		it.ResultTbl = resultTbl
+		it.ResultRow = resultRow
 		return append(changeEvents, db.Event{
 			Actor: decidedBy, Op: "approve", Table: "review_items",
 			RecordID: strconv.FormatInt(id, 10), Before: before, After: jsonOf(it),

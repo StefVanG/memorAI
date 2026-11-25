@@ -133,6 +133,27 @@ type Config struct {
 	// until a probe confirms it there (phase 2, task 6, design
 	// §8). Default: version, port, path.
 	MachineKinds []string `json:"machine_kinds"`
+	// CleanWindowDays is the length, in days, of the window after an
+	// approval in which an undo of it still counts against the
+	// bucket's clean-approval count (phase 4, task 1): a bucket
+	// graduates on clean approvals, and an undo inside the window
+	// makes the approval not clean. Zero keeps the default (7); a
+	// negative value is a config error.
+	CleanWindowDays int `json:"clean_window_days"`
+	// CooldownDays is how long, in days, a bucket stays at ask level
+	// after one of its auto-approved changes is undone (phase 4,
+	// task 1): the undo costs the bucket its autonomy for the
+	// cooldown, it does not erase its history. Zero keeps the
+	// default (7); a negative value is a config error.
+	CooldownDays int `json:"cooldown_days"`
+	// AutonomyFloors are the buckets the ledger never moves to auto:
+	// each entry is field=value, field one of the seven bucket
+	// fields (op, kind, source, scope, repo_class, sensitivity,
+	// proposer), and a bucket matching any entry is floored at the
+	// level the entry names it (phase 4, task 1). Default:
+	// kind=rule — a rule is never auto-approved. An entry without a
+	// =value or with a field outside the seven is a config error.
+	AutonomyFloors []string `json:"autonomy_floors"`
 	// Model is the optional local-model block the mining job reads
 	// (phase 3, task 1, design §7 pass 2). It is off by default
 	// (Enabled false): with it disabled, or with base_url or model
@@ -267,6 +288,15 @@ func defaultConfig() Config {
 		// list reuses the slice's backing array in place — the shared
 		// var would be clobbered.
 		Pass2AgentMarkers: append([]string(nil), defaultPass2AgentMarkers...),
+		// The default ledger keys (phase 4, task 1): a clean window
+		// and a cooldown of 7 days each, and a floor on rules — a
+		// rule is never auto-approved, whatever its history. A
+		// config that lists autonomy_floors replaces the list
+		// (LoadConfig restores it for an absent or null key, like
+		// machine_kinds).
+		CleanWindowDays: 7,
+		CooldownDays:    7,
+		AutonomyFloors:  []string{"kind=rule"},
 	}
 }
 
@@ -319,6 +349,9 @@ var configKeys = map[string]bool{
 	"memory_files":            true,
 	"probes":                  true,
 	"machine_kinds":           true,
+	"clean_window_days":       true,
+	"cooldown_days":           true,
+	"autonomy_floors":         true,
 	"model":                   true,
 }
 
@@ -327,6 +360,13 @@ var configKeys = map[string]bool{
 // sentence.
 var miningMarkerKinds = map[string]bool{
 	"rule": true, "decision": true, "correction": true, "note": true,
+}
+
+// autonomyFloorFields are the fields an autonomy_floors entry may
+// match (phase 4, task 1): the seven bucket fields, nothing else.
+var autonomyFloorFields = map[string]bool{
+	"op": true, "kind": true, "source": true, "scope": true,
+	"repo_class": true, "sensitivity": true, "proposer": true,
 }
 
 // removedConfigKeys are named in the unknown-key error so a user with
@@ -738,6 +778,11 @@ func parseConfig(data []byte) (Config, error) {
 	if raw, ok := keySet["pass2_agent_markers"]; !ok || string(raw) == "null" {
 		cfg.Pass2AgentMarkers = defaultConfig().Pass2AgentMarkers
 	}
+	// autonomy_floors: the same null-clobber as machine_kinds — only
+	// an explicit list replaces the built-in floor (phase 4, task 1).
+	if raw, ok := keySet["autonomy_floors"]; !ok || string(raw) == "null" {
+		cfg.AutonomyFloors = defaultConfig().AutonomyFloors
+	}
 	for i, p := range cfg.Roots {
 		expanded, err := expandHome(p)
 		if err != nil {
@@ -853,6 +898,25 @@ func parseConfig(data []byte) (Config, error) {
 	// built-in default; a non-zero value must be in (0,1].
 	if cfg.Pass2MaxRejectRate < 0 || cfg.Pass2MaxRejectRate > 1 {
 		return cfg, fmt.Errorf("memorai: config.json: pass2_max_reject_rate must be in (0,1] (0 keeps the default)")
+	}
+	// The ledger day counts (phase 4, task 1): a negative value is a
+	// config error naming the key; zero keeps the default (applied
+	// by the ledger, not here).
+	if cfg.CleanWindowDays < 0 {
+		return cfg, fmt.Errorf("memorai: config.json: clean_window_days must not be negative (0 keeps the default)")
+	}
+	if cfg.CooldownDays < 0 {
+		return cfg, fmt.Errorf("memorai: config.json: cooldown_days must not be negative (0 keeps the default)")
+	}
+	// autonomy_floors (phase 4, task 1): each entry is field=value,
+	// field one of the seven bucket fields; a malformed entry (a
+	// field outside the seven, or no =value) is a config error, so
+	// the floor list can never be silently weakened.
+	for i, f := range cfg.AutonomyFloors {
+		eq := strings.IndexByte(f, '=')
+		if eq <= 0 || !autonomyFloorFields[f[:eq]] {
+			return cfg, fmt.Errorf("memorai: config.json: autonomy_floors: entry %d %q must be field=value with the field one of the seven bucket fields", i, f)
+		}
 	}
 	// The model block (phase 3, task 1): validated and defaulted only
 	// when enabled — a disabled (or absent) block is never an error,

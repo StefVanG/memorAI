@@ -30,6 +30,7 @@ import (
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // newDB opens a fresh database for the test and closes it on
@@ -290,14 +291,14 @@ func TestBriefLessonLineKeepsOutcome(t *testing.T) {
 // and a decision outside the window (7 days) is reported to no one.
 func TestBriefDecidedForYouSection(t *testing.T) {
 	d := newDB(t)
-	codex, err := review.Propose(d, "mcp", facts.Fact{
+	codex, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "cache.ttl", Kind: "service", Value: "5m", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
 	}, now0.Add(-time.Hour))
 	if err != nil {
 		t.Fatalf("review.Propose: %v", err)
 	}
-	user, err := review.Propose(d, "mcp", facts.Fact{
+	user, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "db.host", Kind: "service", Value: "db1", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
 	}, now0.Add(-time.Hour))
@@ -311,7 +312,7 @@ func TestBriefDecidedForYouSection(t *testing.T) {
 		t.Fatalf("review.Approve (user): %v", err)
 	}
 	// A decision 10 days old is outside the 7-day window.
-	old, err := review.Propose(d, "mcp", facts.Fact{
+	old, err := review.Propose(d, store.Config{}, "mcp", facts.Fact{
 		Key: "old.key", Kind: "service", Value: "1", SourceClass: "S3",
 		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed long ago"}},
 	}, now0.Add(-12*24*time.Hour))

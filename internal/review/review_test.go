@@ -25,6 +25,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // newDB opens a fresh database for the test and closes it on cleanup.
@@ -51,9 +52,9 @@ func proposedFact(key, value, summary string) facts.Fact {
 }
 
 // mustPropose stores the proposal and fails the test on error.
-func mustPropose(t *testing.T, d *db.DB, proposer string, f facts.Fact, now time.Time) Item {
+func mustPropose(t *testing.T, d *db.DB, cfg store.Config, proposer string, f facts.Fact, now time.Time) Item {
 	t.Helper()
-	it, err := Propose(d, proposer, f, now)
+	it, err := Propose(d, cfg, proposer, f, now)
 	if err != nil {
 		t.Fatalf("Propose %s: %v", f.Key, err)
 	}
@@ -80,7 +81,7 @@ func statedFact(key, value string) facts.Fact {
 func TestProposeThenApproveSetsFactAndClosesItem(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 
 	if err := Approve(d, "user", "checked notes.txt", it.ID, now); err != nil {
 		t.Fatalf("Approve: %v", err)
@@ -134,9 +135,9 @@ func TestProposeThenApproveSetsFactAndClosesItem(t *testing.T) {
 func TestSecondOpenProposalRefused(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	first := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "first guess"), now)
+	first := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "first guess"), now)
 
-	_, err := Propose(d, "mcp", proposedFact("app.port", "7070", "second guess"), now)
+	_, err := Propose(d, store.Config{}, "mcp", proposedFact("app.port", "7070", "second guess"), now)
 	if err == nil {
 		t.Fatal("second Propose succeeded, want a refusal")
 	}
@@ -160,7 +161,7 @@ func TestSecondOpenProposalRefused(t *testing.T) {
 func TestProposerCannotApprove(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 
 	err := Approve(d, "mcp", "checked notes.txt", it.ID, now)
 	if err == nil {
@@ -192,7 +193,7 @@ func TestApproveRefusesWhenFactMoved(t *testing.T) {
 	if _, err := facts.Set(d, "cli", statedFact("app.port", "8080"), now); err != nil {
 		t.Fatalf("facts.Set: %v", err)
 	}
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 	if it.BaseValue != "8080" {
 		t.Fatalf("base value = %q, want 8080 (the value at proposal time)", it.BaseValue)
 	}
@@ -232,7 +233,7 @@ func TestApproveRevalidatesStoredProposal(t *testing.T) {
 	}
 	t.Cleanup(func() { d.Close() })
 	now := time.Now()
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 
 	// A hand edit puts a secret value into the stored proposal: a
 	// plain database/sql connection to the file, simulating an edit
@@ -278,7 +279,7 @@ func TestApproveRevalidatesStoredProposal(t *testing.T) {
 func TestRejectedItemsAreKept(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 
 	if err := Reject(d, "user", "not now", it.ID, now); err != nil {
 		t.Fatalf("Reject: %v", err)
@@ -308,7 +309,7 @@ func TestRejectedItemsAreKept(t *testing.T) {
 func TestDecideRefusesNonOpenItem(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 	if err := Reject(d, "user", "no", it.ID, now); err != nil {
 		t.Fatalf("Reject: %v", err)
 	}
@@ -321,7 +322,7 @@ func TestDecideRefusesNonOpenItem(t *testing.T) {
 		t.Fatalf("error = %q, want %q", err, want)
 	}
 
-	other := mustPropose(t, d, "mcp", proposedFact("other.key", "1", "guessed"), now)
+	other := mustPropose(t, d, store.Config{}, "mcp", proposedFact("other.key", "1", "guessed"), now)
 	if err := Approve(d, "user", "checked notes.txt", other.ID, now); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
@@ -348,7 +349,7 @@ func TestProposeRefusesSecrets(t *testing.T) {
 	}
 	cases[1].Kind = secret
 	for _, f := range cases {
-		if _, err := Propose(d, "mcp", f, now); err == nil {
+		if _, err := Propose(d, store.Config{}, "mcp", f, now); err == nil {
 			t.Fatalf("Propose accepted a fact with a secret field")
 		} else if !isSecretRefusal(err) {
 			t.Fatalf("Propose error %q does not refuse a secret", err)
@@ -402,7 +403,7 @@ func TestConcurrentProposeSameKeySerializes(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = Propose(d, "mcp", proposedFact("app.port", "9090", "guess"), now)
+			_, errs[i] = Propose(d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guess"), now)
 		}(i)
 	}
 	wg.Wait()
@@ -441,7 +442,7 @@ func proposedRecord(key, choice, reason, whyChanged string) records.Record {
 func TestProposeRecordThenApprove(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	it, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now)
+	it, err := ProposeRecord(d, store.Config{}, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
@@ -504,12 +505,12 @@ func TestProposeRecordThenApprove(t *testing.T) {
 func TestProposeRecordSecondOpenRefused(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	first, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now)
+	first, err := ProposeRecord(d, store.Config{}, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
 
-	_, err = ProposeRecord(d, "mcp", proposedRecord("db.driver", "mattn", "faster", ""), now)
+	_, err = ProposeRecord(d, store.Config{}, "mcp", proposedRecord("db.driver", "mattn", "faster", ""), now)
 	if err == nil {
 		t.Fatal("second ProposeRecord succeeded, want a refusal")
 	}
@@ -539,10 +540,10 @@ func TestProposeRecordSecondOpenRefused(t *testing.T) {
 func TestFactAndRecordSameKeyCanBothBeOpen(t *testing.T) {
 	d := newDB(t)
 	now := time.Now()
-	if _, err := Propose(d, "mcp", proposedFact("db.driver", "8080", "guessed"), now); err != nil {
+	if _, err := Propose(d, store.Config{}, "mcp", proposedFact("db.driver", "8080", "guessed"), now); err != nil {
 		t.Fatalf("Propose fact: %v", err)
 	}
-	if _, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now); err != nil {
+	if _, err := ProposeRecord(d, store.Config{}, "mcp", proposedRecord("db.driver", "modernc", "pure Go", ""), now); err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
 	open, err := Open(d)
@@ -568,7 +569,7 @@ func TestApproveRecordRefusedAfterSameTextChange(t *testing.T) {
 	if _, _, err := records.Add(d, "cli", base, now); err != nil {
 		t.Fatalf("records.Add: %v", err)
 	}
-	it, err := ProposeRecord(d, "mcp", proposedRecord("db.driver", "mattn", "the cgo driver", "revisited"), now)
+	it, err := ProposeRecord(d, store.Config{}, "mcp", proposedRecord("db.driver", "mattn", "the cgo driver", "revisited"), now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
@@ -625,7 +626,7 @@ func TestDetailShowsTheWholeProposal(t *testing.T) {
 	}
 	prop := proposedRecord("db.driver", "libsql", "the vendor maintains it", "revisit the driver")
 	prop.Question = "which sqlite driver, round two?"
-	it, err := ProposeRecord(d, "mcp", prop, now)
+	it, err := ProposeRecord(d, store.Config{}, "mcp", prop, now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
@@ -662,19 +663,19 @@ func TestDecideGatesMetadataSecrets(t *testing.T) {
 
 	// A secret proposer is refused at propose time, for facts and
 	// records alike; nothing is stored.
-	if _, err := Propose(d, secret, proposedFact("app.port", "9090", "guess"), now); err == nil {
+	if _, err := Propose(d, store.Config{}, secret, proposedFact("app.port", "9090", "guess"), now); err == nil {
 		t.Fatal("Propose with a secret proposer succeeded, want a refusal")
 	} else if !strings.Contains(err.Error(), "proposer") || !strings.Contains(err.Error(), "secret pattern") || strings.Contains(err.Error(), secret) {
 		t.Fatalf("proposer refusal = %q, want the field named without the value", err)
 	}
-	if _, err := ProposeRecord(d, secret, proposedRecord("db.driver", "modernc", "pure Go", ""), now); err == nil {
+	if _, err := ProposeRecord(d, store.Config{}, secret, proposedRecord("db.driver", "modernc", "pure Go", ""), now); err == nil {
 		t.Fatal("ProposeRecord with a secret proposer succeeded, want a refusal")
 	} else if !strings.Contains(err.Error(), "proposer") || strings.Contains(err.Error(), secret) {
 		t.Fatalf("proposer refusal = %q, want the field named without the value", err)
 	}
 
 	// A secret checked note is refused at approve time.
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guess"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guess"), now)
 	err := Approve(d, "user", secret, it.ID, now)
 	if err == nil {
 		t.Fatal("Approve with a secret checked note succeeded, want a refusal")
@@ -724,7 +725,7 @@ func TestDetailFactItem(t *testing.T) {
 	if _, err := facts.Set(d, "cli", statedFact("app.port", "8080"), now); err != nil {
 		t.Fatalf("facts.Set: %v", err)
 	}
-	it := mustPropose(t, d, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
 	text, err := Detail(d, it, nil)
 	if err != nil {
 		t.Fatalf("Detail: %v", err)
@@ -741,7 +742,7 @@ func TestDetailFactItem(t *testing.T) {
 		}
 	}
 	// A new fact has nothing to replace.
-	fresh := mustPropose(t, d, "mcp", proposedFact("other.port", "1", "guessed"), now)
+	fresh := mustPropose(t, d, store.Config{}, "mcp", proposedFact("other.port", "1", "guessed"), now)
 	text2, err := Detail(d, fresh, nil)
 	if err != nil {
 		t.Fatalf("Detail: %v", err)
@@ -770,7 +771,7 @@ func TestDetailShowsLessonSubjects(t *testing.T) {
 		SourceClass: "S1",
 		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}},
 	}
-	it, err := ProposeRecord(d, "mcp", r, now)
+	it, err := ProposeRecord(d, store.Config{}, "mcp", r, now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
@@ -796,7 +797,7 @@ func TestDetailShowsLessonSubjects(t *testing.T) {
 		t.Errorf("Detail without repos lacks the verbatim subjects line:\n%s", text2)
 	}
 	// A lesson without subjects shows (none).
-	it2, err := ProposeRecord(d, "mcp", records.Record{
+	it2, err := ProposeRecord(d, store.Config{}, "mcp", records.Record{
 		Kind: "lesson", Key: "base-bump2", Scope: "global",
 		Text: "bumped the tag again", Outcome: "fine this time",
 		SourceClass: "S1",
@@ -866,7 +867,7 @@ func TestDetailLessonSubjectsExactIDs(t *testing.T) {
 		SourceClass: "S1",
 		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}},
 	}
-	it, err := ProposeRecord(d, "mcp", r, now)
+	it, err := ProposeRecord(d, store.Config{}, "mcp", r, now)
 	if err != nil {
 		t.Fatalf("ProposeRecord: %v", err)
 	}
@@ -972,7 +973,7 @@ func proposeImageEdge(t *testing.T, d *db.DB, rs map[string]repos.Repo, proposer
 	if err != nil {
 		t.Fatalf("ParseEnd down: %v", err)
 	}
-	it, err := ProposeEdge(d, rs, proposer, edges.Edge{
+	it, err := ProposeEdge(d, rs, store.Config{}, proposer, edges.Edge{
 		Up: up, Down: down, Relation: "image", Note: "b runs a's base image",
 	}, now)
 	if err != nil {
@@ -1038,7 +1039,7 @@ func TestProposeEdgeQueued(t *testing.T) {
 	}
 	// A second proposal for the same key is refused while the first
 	// is open.
-	_, err = ProposeEdge(d, rs, "mcp", edges.Edge{
+	_, err = ProposeEdge(d, rs, store.Config{}, "mcp", edges.Edge{
 		Up: it.Edge.Up, Down: it.Edge.Down, Relation: "image", Note: "again",
 	}, now)
 	if err == nil {
@@ -1129,7 +1130,7 @@ func TestApproveEdgeStoresVerified(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEnd down2: %v", err)
 	}
-	it2, err := ProposeEdge(d, rs, "mcp", edges.Edge{
+	it2, err := ProposeEdge(d, rs, store.Config{}, "mcp", edges.Edge{
 		Up: up2, Down: down2, Relation: "image", Note: "second lines",
 	}, now)
 	if err != nil {
@@ -1308,7 +1309,7 @@ func TestProposeEdgeRefusesWholeRepoEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEnd: %v", err)
 	}
-	_, err = ProposeEdge(d, rs, "mcp", edges.Edge{
+	_, err = ProposeEdge(d, rs, store.Config{}, "mcp", edges.Edge{
 		Up: edges.End{Repo: idA}, Down: down, Relation: "template", Note: "b copies a",
 	}, now)
 	if err == nil {
@@ -1355,7 +1356,7 @@ func TestSuggestIdempotent(t *testing.T) {
 		t.Fatalf("candidates = %d (%+v), want 2", len(cands), cands)
 	}
 
-	rep, err := ProposeEdges(d, rs, ParserProposer, cands, now)
+	rep, err := ProposeEdges(d, rs, store.Config{}, ParserProposer, cands, now)
 	if err != nil {
 		t.Fatalf("first run: %v", err)
 	}
@@ -1363,7 +1364,7 @@ func TestSuggestIdempotent(t *testing.T) {
 		t.Fatalf("first run = %+v, want Proposed 2", rep)
 	}
 
-	rep, err = ProposeEdges(d, rs, ParserProposer, cands, now)
+	rep, err = ProposeEdges(d, rs, store.Config{}, ParserProposer, cands, now)
 	if err != nil {
 		t.Fatalf("second run: %v", err)
 	}
@@ -1381,7 +1382,7 @@ func TestSuggestIdempotent(t *testing.T) {
 	if err := Reject(d, "user", "not an edge", open[0].ID, now); err != nil {
 		t.Fatalf("Reject: %v", err)
 	}
-	rep, err = ProposeEdges(d, rs, ParserProposer, cands, now)
+	rep, err = ProposeEdges(d, rs, store.Config{}, ParserProposer, cands, now)
 	if err != nil {
 		t.Fatalf("third run: %v", err)
 	}
@@ -1392,7 +1393,7 @@ func TestSuggestIdempotent(t *testing.T) {
 	if err := Approve(d, "user", "checked both ends", open[1].ID, now); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
-	rep, err = ProposeEdges(d, rs, ParserProposer, cands, now)
+	rep, err = ProposeEdges(d, rs, store.Config{}, ParserProposer, cands, now)
 	if err != nil {
 		t.Fatalf("fourth run: %v", err)
 	}
@@ -1406,5 +1407,378 @@ func TestSuggestIdempotent(t *testing.T) {
 	}
 	if len(es) != 1 || es[0].SourceClass != "S2" || es[0].Relation != "image" {
 		t.Fatalf("edges.Current = %+v, want one verified S2 image edge", es)
+	}
+}
+
+// fixtureSymlinkRepo is fixtureRepo with one extra file that is a
+// symlink: linkName is the repo-relative link, target the relative
+// link target. Git stores the symlink as a symlink, so the resolved
+// target of the link is what a file check reads.
+func fixtureSymlinkRepo(t *testing.T, d *db.DB, root, dirName, name string, files map[string]string, linkName, target string) string {
+	t.Helper()
+	dir := filepath.Join(root, dirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dirName, err)
+	}
+	git(t, dir, "init")
+	for n, content := range files {
+		p := filepath.Join(dir, n)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", n, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", n, err)
+		}
+	}
+	linkPath := filepath.Join(dir, linkName)
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		t.Fatalf("mkdir for %s: %v", linkName, err)
+	}
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatalf("symlink %s: %v", linkName, err)
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-m", "initial")
+	id, err := repos.Identity(dir, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity(%s): %v", dirName, err)
+	}
+	if err := repos.Save(d, "test", []repos.Repo{{ID: id, Name: name, Path: dir, Role: "unknown"}}); err != nil {
+		t.Fatalf("repos.Save(%s): %v", name, err)
+	}
+	return id
+}
+
+// roleFixtureRepo is fixtureRepo with the repo's role assigned
+// (SetRole, by its recorded path): the roles the bucket's repo_class
+// reads from the repos table.
+func roleFixtureRepo(t *testing.T, d *db.DB, root, dirName, name, role string, files map[string]string) string {
+	t.Helper()
+	id := fixtureRepo(t, d, root, dirName, name, files)
+	if err := repos.SetRole(d, "test", filepath.Join(root, dirName), role); err != nil {
+		t.Fatalf("repos.SetRole(%s): %v", name, err)
+	}
+	return id
+}
+
+// sensitivityField is the sensitivity field of a bucket key.
+func sensitivityField(t *testing.T, key string) string {
+	t.Helper()
+	parts := strings.Split(key, "|")
+	if len(parts) != 7 {
+		t.Fatalf("bucket key %q has %d fields, want 7", key, len(parts))
+	}
+	return parts[5]
+}
+
+// TestProposeStoresBucket (phase 4, task 1): every proposal stores
+// its bucket key on the item — the seven fields the ledger counts
+// per class of change, computed once at proposal time. The tests
+// cover the op (add, change, retract), the scope's repo role, an
+// edge's up>down class, the machine sensitivity, the protected
+// sensitivity (a .env, a symlink into a secrets folder, a home file
+// under a live-config folder) and a scope repo the registry does not
+// know (unknown).
+func TestProposeStoresBucket(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	root := t.TempDir()
+
+	docsID := roleFixtureRepo(t, d, root, "docs", "docs", "docs", map[string]string{
+		"readme.md": "the docs\n",
+	})
+	serviceID := roleFixtureRepo(t, d, root, "svc", "service", "service", map[string]string{
+		"svc.txt": "port 8080\n",
+	})
+	siteID := roleFixtureRepo(t, d, root, "site", "site", "site", map[string]string{
+		"site.txt": "hello\n",
+	})
+	cfg := store.Config{}
+	_ = serviceID
+	_ = siteID
+
+	// 1. An agent note scoped to the docs repo: a new note, S3,
+	// normal (statement evidence), proposed by an agent.
+	r1 := records.Record{
+		Kind: "note", Key: "docs.style", Scope: "repo:" + docsID,
+		Text: "keep the docs short", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+	}
+	it1, err := ProposeRecord(d, cfg, "mcp", r1, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (docs note): %v", err)
+	}
+	if it1.Bucket != "add|note|S3|repo|docs|normal|agent" {
+		t.Fatalf("bucket = %q, want add|note|S3|repo|docs|normal|agent", it1.Bucket)
+	}
+	// Stored on the row, not only on the returned item.
+	var stored string
+	if err := d.SQL().QueryRow(`SELECT bucket FROM review_items WHERE id=?`, it1.ID).Scan(&stored); err != nil {
+		t.Fatalf("read the stored bucket: %v", err)
+	}
+	if stored != it1.Bucket {
+		t.Fatalf("stored bucket = %q, want %q", stored, it1.Bucket)
+	}
+
+	// 2. After the approval, a second proposal for the key is a
+	// change: a current version exists.
+	if err := Approve(d, "user", "checked the docs", it1.ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	r2 := r1
+	r2.Text = "keep the docs shorter"
+	it2, err := ProposeRecord(d, cfg, "mcp", r2, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (second docs note): %v", err)
+	}
+	if it2.Bucket != "change|note|S3|repo|docs|normal|agent" {
+		t.Fatalf("bucket = %q, want change|note|S3|repo|docs|normal|agent", it2.Bucket)
+	}
+
+	// 3. A fact of a machine kind is machine, not normal.
+	mcfg := store.Config{MachineKinds: []string{"version"}}
+	f := facts.Fact{
+		Key: "app.version", Kind: "version", Value: "1.2.3", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "from a session"}},
+	}
+	it3, err := Propose(d, mcfg, "mcp", f, now)
+	if err != nil {
+		t.Fatalf("Propose (version fact): %v", err)
+	}
+	if it3.Bucket != "add|fact:version|S3|global|-|machine|agent" {
+		t.Fatalf("bucket = %q, want add|fact:version|S3|global|-|machine|agent", it3.Bucket)
+	}
+
+	// 4. An edge's repo class is the ends' roles, up>down.
+	rs := loadRS(t, d)
+	up, err := edges.ParseEnd("service:svc.txt:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd up: %v", err)
+	}
+	down, err := edges.ParseEnd("site:site.txt:1", rs)
+	if err != nil {
+		t.Fatalf("ParseEnd down: %v", err)
+	}
+	it4, err := ProposeEdge(d, rs, cfg, "mcp", edges.Edge{
+		Up: up, Down: down, Relation: "image", Note: "b runs a's image",
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeEdge: %v", err)
+	}
+	if it4.Bucket != "add|edge:image|S3|global|service>site|normal|agent" {
+		t.Fatalf("bucket = %q, want add|edge:image|S3|global|service>site|normal|agent", it4.Bucket)
+	}
+
+	// 5. A retraction proposal is op retract.
+	base := records.Record{
+		Kind: "note", Key: "golang.version", Scope: "global", Text: "1.22", SourceClass: "S1",
+		Evidence: []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}},
+	}
+	if _, _, err := records.Add(d, "cli", base, now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	ret := records.Record{
+		Kind: "note", Key: "golang.version", Scope: "global", Text: "1.22",
+		Status: "retracted", WhyChanged: "the file changed", SourceClass: "S2",
+		Evidence: []facts.Evidence{{SourceClass: "S2", Kind: "statement", Summary: "the file changed"}},
+	}
+	it5, err := ProposeRecord(d, cfg, "mcp", ret, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (retraction): %v", err)
+	}
+	if it5.Bucket != "retract|note|S2|global|-|normal|agent" {
+		t.Fatalf("bucket = %q, want retract|note|S2|global|-|normal|agent", it5.Bucket)
+	}
+
+	// 6. repo_file evidence on a .env is protected.
+	appID := roleFixtureRepo(t, d, root, "app", "app", "service", map[string]string{
+		".env": "FOO=bar\n",
+	})
+	r6 := records.Record{
+		Kind: "note", Key: "app.env.note", Scope: "repo:" + appID,
+		Text: "the env file", SourceClass: "S2",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S2", Kind: "repo_file", RepoID: appID, RelPath: ".env",
+			LineStart: 1, ObservedAt: now.UTC().Format(time.RFC3339),
+			Summary: "the .env file", Quote: "FOO=bar",
+		}},
+	}
+	it6, err := ProposeRecord(d, cfg, "mcp", r6, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (.env note): %v", err)
+	}
+	if it6.Bucket != "add|note|S2|repo|service|protected|agent" {
+		t.Fatalf("bucket = %q, want add|note|S2|repo|service|protected|agent", it6.Bucket)
+	}
+
+	// 7. A repo file that symlinks into a secrets folder is
+	// protected: the name says config, the resolved target does not.
+	linkID := fixtureSymlinkRepo(t, d, root, "link", "link",
+		map[string]string{"secrets/key.json": "{}\n"},
+		"config/app.json", "../secrets/key.json")
+	if err := repos.SetRole(d, "test", filepath.Join(root, "link"), "service"); err != nil {
+		t.Fatalf("repos.SetRole(link): %v", err)
+	}
+	r7 := records.Record{
+		Kind: "note", Key: "link.app.note", Scope: "repo:" + linkID,
+		Text: "the app config", SourceClass: "S2",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S2", Kind: "repo_file", RepoID: linkID, RelPath: "config/app.json",
+			LineStart: 1, ObservedAt: now.UTC().Format(time.RFC3339),
+			Summary: "config/app.json", Quote: "{}",
+		}},
+	}
+	it7, err := ProposeRecord(d, cfg, "mcp", r7, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (symlink note): %v", err)
+	}
+	if it7.Bucket != "add|note|S2|repo|service|protected|agent" {
+		t.Fatalf("bucket = %q, want add|note|S2|repo|service|protected|agent", it7.Bucket)
+	}
+
+	// 8. home_file evidence under a live_config_dirs folder is
+	// protected: the live config is not a place for agent changes.
+	live := filepath.Join(userHome, "liveconf")
+	if err := os.MkdirAll(live, 0o755); err != nil {
+		t.Fatalf("mkdir liveconf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(live, "app.toml"), []byte("a = 1\n"), 0o644); err != nil {
+		t.Fatalf("write app.toml: %v", err)
+	}
+	lcfg := store.Config{LiveConfigDirs: []string{live}}
+	r8 := records.Record{
+		Kind: "note", Key: "live.note", Scope: "global",
+		Text: "the live config", SourceClass: "S2",
+		Evidence: []facts.Evidence{{
+			SourceClass: "S2", Kind: "home_file", RelPath: "liveconf/app.toml",
+			ObservedAt: now.UTC().Format(time.RFC3339),
+			Summary:    "the live config file", Quote: "a = 1",
+		}},
+	}
+	it8, err := ProposeRecord(d, lcfg, "mcp", r8, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (live config note): %v", err)
+	}
+	if got := sensitivityField(t, it8.Bucket); got != "protected" {
+		t.Fatalf("bucket = %q, want sensitivity protected", it8.Bucket)
+	}
+
+	// 9. A scope repo the registry does not know is unknown: the
+	// class cannot be read, so the decision stays with a human later.
+	unknownID := strings.Repeat("a", 40)
+	r9 := records.Record{
+		Kind: "note", Key: "unknown.note", Scope: "repo:" + unknownID,
+		Text: "a note for an untracked repo", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+	}
+	it9, err := ProposeRecord(d, cfg, "mcp", r9, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (unknown repo note): %v", err)
+	}
+	if it9.Bucket != "add|note|S3|repo|unknown|normal|agent" {
+		t.Fatalf("bucket = %q, want add|note|S3|repo|unknown|normal|agent", it9.Bucket)
+	}
+}
+
+// TestApproveStoresResultRow (phase 4, task 1): the approval stores
+// the row the change wrote on the item — the new facts row, the new
+// (or, for a retraction, the retracted) records row, the new edges
+// row — taken from the change's own audit event, so a supersede never
+// passes for the new row. An approval that changed nothing (a fact
+// set to its current value) stores result_tbl "none": there is no
+// row to undo.
+func TestApproveStoresResultRow(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	cfg := store.Config{}
+
+	// A note: the result is the new records row, current for the key.
+	it, err := ProposeRecord(d, cfg, "mcp", records.Record{
+		Kind: "note", Key: "a.note", Scope: "global", Text: "a note", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if err := Approve(d, "user", "checked", it.ID, now); err != nil {
+		t.Fatalf("Approve (note): %v", err)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	cur, err := records.CurrentRow(d.SQL(), "note", "a.note", "global")
+	if err != nil {
+		t.Fatalf("records.CurrentRow: %v", err)
+	}
+	if got.ResultTbl != "records" || got.ResultRow != cur.Row {
+		t.Fatalf("result = %s/%d, want records/%d (the current row)", got.ResultTbl, got.ResultRow, cur.Row)
+	}
+
+	// A fact: the result is the new facts row.
+	it2, err := Propose(d, cfg, "mcp", proposedFact("app.port", "9090", "guessed in session"), now)
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if err := Approve(d, "user", "checked", it2.ID, now); err != nil {
+		t.Fatalf("Approve (fact): %v", err)
+	}
+	got2, err := Get(d, it2.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	f, err := facts.Get(d, "app.port")
+	if err != nil {
+		t.Fatalf("facts.Get: %v", err)
+	}
+	if got2.ResultTbl != "facts" || got2.ResultRow != f.Row {
+		t.Fatalf("result = %s/%d, want facts/%d (the current row)", got2.ResultTbl, got2.ResultRow, f.Row)
+	}
+
+	// An edge: the result is the new edges row.
+	edgeFixture(t, d)
+	rs := loadRS(t, d)
+	ite := proposeImageEdge(t, d, rs, "mcp", now)
+	if err := Approve(d, "user", "checked both ends", ite.ID, now); err != nil {
+		t.Fatalf("Approve (edge): %v", err)
+	}
+	got3, err := Get(d, ite.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	es, err := edges.Current(d)
+	if err != nil {
+		t.Fatalf("edges.Current: %v", err)
+	}
+	if len(es) != 1 {
+		t.Fatalf("edges.Current = %d rows, want 1", len(es))
+	}
+	if got3.ResultTbl != "edges" || got3.ResultRow != es[0].Row {
+		t.Fatalf("result = %s/%d, want edges/%d (the verified row)", got3.ResultTbl, got3.ResultRow, es[0].Row)
+	}
+
+	// A fact proposal equal to the current value changes nothing:
+	// the approval is a no-op and stores "none", with no row.
+	if _, err := facts.Set(d, "cli", statedFact("app.timeout", "30s"), now); err != nil {
+		t.Fatalf("facts.Set: %v", err)
+	}
+	it4, err := Propose(d, cfg, "mcp", facts.Fact{
+		Key: "app.timeout", Kind: "service", Value: "30s", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("Propose (no-op fact): %v", err)
+	}
+	if err := Approve(d, "user", "checked", it4.ID, now); err != nil {
+		t.Fatalf("Approve (no-op fact): %v", err)
+	}
+	got4, err := Get(d, it4.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got4.ResultTbl != "none" || got4.ResultRow != 0 {
+		t.Fatalf("result = %s/%d, want none/0 (the approval changed nothing)", got4.ResultTbl, got4.ResultRow)
 	}
 }
