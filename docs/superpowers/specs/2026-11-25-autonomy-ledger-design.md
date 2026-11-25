@@ -1,6 +1,6 @@
 # Autonomy ledger, undo, summary (design phase 4)
 
-Status: draft, written unattended on 2026-11-25 from `docs/design.md` §6 and revised after a Codex review (14 findings, 12 accepted). The owner's answers are pending (§9). Where it meets `docs/design.md`, the design wins, except for the deviations listed in §10. Exit: acceptance test 7.
+Status: approved by the owner, 2026-11-25 (§9 answered: Q1 yes, Q2 no, Q3 yes). Written from `docs/design.md` §6 and revised after a Codex review (14 findings, 12 accepted). Where it meets `docs/design.md`, the design wins, except for the deviations listed in §10. Exit: acceptance test 7.
 
 ## 1. Why
 
