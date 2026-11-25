@@ -1787,3 +1787,115 @@ func evidenceLocator(e facts.Evidence) string {
 	}
 	return strings.Join(parts, " ")
 }
+
+// --- the autonomy ledger (phase 4, task 2) ---
+
+// BucketDecisions returns the stored decisions of a bucket: every
+// approved or rejected item that carries the bucket's key,
+// left-joined with the undos table, in item order. An undone
+// approval carries the undo's time, and the undo's own retraction is
+// not a correction — the row's valid_to is the undo's doing, so the
+// undone approval's LeftAt stays zero. Every other decision whose
+// approval wrote a row (result_tbl facts, records or edges) carries
+// that row's valid_to as LeftAt: zero while the row is still
+// current, and zero for a no-op approval (result_tbl "none"), which
+// wrote nothing. The table name comes from that fixed set, so it is
+// safe to splice into the query; the store is the only writer of it.
+func BucketDecisions(q facts.Querier, bucket string) ([]ledger.Decision, error) {
+	rows, err := q.Query(
+		`SELECT ri.id, ri.state, COALESCE(ri.decided_by, ''), COALESCE(ri.checked, ''), `+
+			`ri.decided_at, ri.result_tbl, ri.result_row, COALESCE(u.at, '') `+
+			`FROM review_items AS ri LEFT JOIN undos AS u ON u.item_id = ri.id `+
+			`WHERE ri.state IN ('approved','rejected') AND ri.bucket = ? `+
+			`ORDER BY ri.id`, bucket)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: read the decisions of bucket %s: %w", bucket, err)
+	}
+	defer rows.Close()
+	var out []ledger.Decision
+	for rows.Next() {
+		var d ledger.Decision
+		var decidedAt, undoneAt string
+		var resultTbl string
+		var resultRow int64
+		if err := rows.Scan(&d.ItemID, &d.State, &d.DecidedBy, &d.Checked, &decidedAt,
+			&resultTbl, &resultRow, &undoneAt); err != nil {
+			return nil, fmt.Errorf("memorai: scan a decision of bucket %s: %w", bucket, err)
+		}
+		d.NoOp = resultTbl == "none"
+		t, err := time.Parse(time.RFC3339, decidedAt)
+		if err != nil {
+			return nil, fmt.Errorf("memorai: parse the decision time of review item %d: %w", d.ItemID, err)
+		}
+		d.DecidedAt = t
+		if undoneAt != "" {
+			ut, err := time.Parse(time.RFC3339, undoneAt)
+			if err != nil {
+				return nil, fmt.Errorf("memorai: parse the undo time of review item %d: %w", d.ItemID, err)
+			}
+			d.UndoneAt = ut
+		} else if !d.NoOp && resultRow > 0 &&
+			(resultTbl == "facts" || resultTbl == "records" || resultTbl == "edges") {
+			var validTo string
+			err := q.QueryRow(`SELECT COALESCE(valid_to, '') FROM `+resultTbl+` WHERE row=?`,
+				resultRow).Scan(&validTo)
+			if err != nil {
+				return nil, fmt.Errorf("memorai: read the result row of review item %d: %w", d.ItemID, err)
+			}
+			if validTo != "" {
+				lt, err := time.Parse(time.RFC3339, validTo)
+				if err != nil {
+					return nil, fmt.Errorf("memorai: parse the valid_to of the result row of review item %d: %w", d.ItemID, err)
+				}
+				d.LeftAt = lt
+			}
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// BucketState returns the state of a bucket at now under cfg
+// (phase 4, task 2): the ledger's parameters from the config — the
+// graduation threshold, the clean window and the cooldown (a zero
+// day count keeps the default of 7 days), the reviewer agent and the
+// configured floors — and ledger_since from the settings (the count
+// starts there: the spec's Q2), over the bucket's stored decisions.
+func BucketState(q facts.Querier, cfg store.Config, bucket string, now time.Time) (ledger.State, error) {
+	b, err := ledger.ParseBucket(bucket)
+	if err != nil {
+		return ledger.State{}, err
+	}
+	var sinceStr string
+	err = q.QueryRow(`SELECT value FROM settings WHERE key='ledger_since'`).Scan(&sinceStr)
+	if err == sql.ErrNoRows {
+		return ledger.State{}, errors.New("memorai: the database has no ledger_since; it is older than the ledger")
+	}
+	if err != nil {
+		return ledger.State{}, fmt.Errorf("memorai: read ledger_since: %w", err)
+	}
+	since, err := time.Parse(time.RFC3339, sinceStr)
+	if err != nil {
+		return ledger.State{}, fmt.Errorf("memorai: parse ledger_since %q: %w", sinceStr, err)
+	}
+	window := 7 * 24 * time.Hour
+	if cfg.CleanWindowDays > 0 {
+		window = time.Duration(cfg.CleanWindowDays) * 24 * time.Hour
+	}
+	cooldown := 7 * 24 * time.Hour
+	if cfg.CooldownDays > 0 {
+		cooldown = time.Duration(cfg.CooldownDays) * 24 * time.Hour
+	}
+	ds, err := BucketDecisions(q, bucket)
+	if err != nil {
+		return ledger.State{}, err
+	}
+	return ledger.Level(ds, b, ledger.Policy{
+		Threshold:   cfg.GraduationThreshold,
+		CleanWindow: window,
+		Cooldown:    cooldown,
+		Since:       since,
+		Reviewer:    cfg.ReviewerAgent,
+		Floors:      cfg.AutonomyFloors,
+	}, now), nil
+}

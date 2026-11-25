@@ -2962,3 +2962,87 @@ func TestLessonSubjectsStored(t *testing.T) {
 		t.Fatalf("records has %d lesson rows, want 2 (the refusals store nothing)", n)
 	}
 }
+
+// TestCLILedger (phase 4, task 2): memorai ledger prints one line
+// per bucket with a decided item — the level and the clean count
+// over the threshold the bucket still needs, sorted by bucket key —
+// with the floor when one holds the bucket at ask, and nothing at
+// all for a store with no buckets: there is nothing to decide yet.
+func TestCLILedger(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+	repoID, err := repos.Identity(repoPath, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity: %v", err)
+	}
+	// The ledger counts from ledger_since (the spec's Q2): a fresh
+	// database stamps the setting with the migration time, not the
+	// test's clock, so the test moves it before its own weeks-old
+	// approvals. SQL() is the query-only handle; the write goes
+	// through d.Write like every other.
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(`UPDATE settings SET value='2026-01-01T00:00:00Z' WHERE key='ledger_since'`); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: "test", Op: "set", Table: "settings", RecordID: "ledger_since",
+			After: `{"value":"2026-01-01T00:00:00Z"}`,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("move ledger_since: %v", err)
+	}
+	old := now.AddDate(0, 0, -8)
+	// One clean user approval in the repo's (role site) note bucket,
+	// one decided rule — the default floor holds rules at ask.
+	for kind, key := range map[string]string{"note": "ledger.note", "rule": "ledger.rule"} {
+		it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
+			Kind: kind, Key: key, Scope: "repo:" + repoID, Text: "a ledger test record",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+		}, old)
+		if err != nil {
+			t.Fatalf("ProposeRecord (%s): %v", kind, err)
+		}
+		if rc := cli.Run([]string{"approve", kind + "-" + strconv.FormatInt(it.ID, 10)},
+			&out, &errOut, old); rc != 0 {
+			t.Fatalf("approve %s exited %d: %s", kind, rc, errOut.String())
+		}
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"ledger"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("ledger exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	if want := "add|note|S3|repo|site|normal|agent  ask  1/10"; !strings.Contains(s, want) {
+		t.Fatalf("ledger output does not carry the note bucket line:\n%s", s)
+	}
+	if want := "add|rule|S3|repo|site|normal|agent  ask  0/10"; !strings.Contains(s, want) {
+		t.Fatalf("ledger output does not carry the rule bucket line:\n%s", s)
+	}
+	if want := "  floor: autonomy_floors kind=rule"; !strings.Contains(s, want) {
+		t.Fatalf("ledger output does not name the rule floor:\n%s", s)
+	}
+	// The buckets are sorted by key: note before rule.
+	if strings.Index(s, "add|note") > strings.Index(s, "add|rule") {
+		t.Fatalf("ledger did not sort by bucket key:\n%s", s)
+	}
+
+	// A store with no buckets prints nothing and exits 0.
+	home2 := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home2)
+	var out2, errOut2 bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out2, &errOut2, now); rc != 0 {
+		t.Fatalf("init (empty home) exited %d: %s", rc, errOut2.String())
+	}
+	out2.Reset()
+	errOut2.Reset()
+	if rc := cli.Run([]string{"ledger"}, &out2, &errOut2, now); rc != 0 {
+		t.Fatalf("ledger (empty home) exited %d: %s", rc, errOut2.String())
+	}
+	if got := out2.String(); got != "" {
+		t.Fatalf("ledger of a store with no buckets printed %q, want nothing", got)
+	}
+}

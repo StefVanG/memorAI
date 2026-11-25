@@ -104,6 +104,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runEdge(rest, stdout, stderr, now)
 	case "impact":
 		return runImpact(rest, stdout, stderr, now)
+	case "ledger":
+		return runLedger(rest, stdout, stderr, now)
 	case "summary":
 		return runSummary(rest, stdout, stderr, now)
 	case "unattended":
@@ -266,6 +268,7 @@ Usage:
   memorai edge retract <row> --reason <text>
   memorai edge suggest
   memorai impact <path[#SETTING]|repo:path[:line][#SETTING]|repo>
+  memorai ledger [--all]
   memorai summary [--days N] [--all]
   memorai unattended [until <HH:MM> | off]
   memorai session-start
@@ -1927,6 +1930,78 @@ func nextWallClock(now time.Time, s string) (time.Time, bool) {
 		target = target.AddDate(0, 0, 1)
 	}
 	return target, true
+}
+
+// --- ledger ---
+
+// runLedger prints the autonomy ledger (phase 4, task 2, spec §6):
+// one line per bucket with a decided item — the level, the clean
+// count over the threshold the bucket still needs — plus, when set,
+// the last reset, the cooldown end and the floor that holds the
+// bucket at ask. --all lists every bucket with an item, the open
+// ones included. A store with no buckets prints nothing (exit 0):
+// there is nothing to decide yet. The levels are computed from the
+// stored decisions and the config's floors; the bucket key, the
+// deciders and the checked notes can be edited by hand, and the
+// state reads them as stored.
+func runLedger(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("ledger", stderr)
+	all := fs.Bool("all", false, "list every bucket with an item, the open ones included")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai ledger [--all]")
+	}
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	// The floors come from the config: a proposal path that cannot
+	// load it fails, and the ledger never runs without its floors.
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	q := `SELECT DISTINCT bucket FROM review_items WHERE bucket != ''`
+	if !*all {
+		q += ` AND state IN ('approved','rejected')`
+	}
+	q += ` ORDER BY bucket`
+	rows, err := d.SQL().Query(q)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	var buckets []string
+	for rows.Next() {
+		var b string
+		if err := rows.Scan(&b); err != nil {
+			rows.Close()
+			return fail(err, stderr)
+		}
+		buckets = append(buckets, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fail(err, stderr)
+	}
+	for _, b := range buckets {
+		st, err := review.BucketState(d.SQL(), cfg, b, now)
+		if err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintf(stdout, "%s  %s  %d/%d\n", b, st.Level, st.Clean, st.Need)
+		if !st.LastReset.IsZero() {
+			fmt.Fprintf(stdout, "  reset %s\n", st.LastReset.Format("2006-01-02"))
+		}
+		if !st.CooldownEnd.IsZero() {
+			fmt.Fprintf(stdout, "  cooldown until %s\n", st.CooldownEnd.Format("2006-01-02"))
+		}
+		if st.Floor != "" {
+			fmt.Fprintf(stdout, "  floor: %s\n", st.Floor)
+		}
+	}
+	return 0
 }
 
 // RunMCP runs the MCP server on stdin/stdout for the data home home.

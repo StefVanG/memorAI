@@ -23,6 +23,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/ledger"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/store"
@@ -1781,4 +1782,92 @@ func TestApproveStoresResultRow(t *testing.T) {
 	if got4.ResultTbl != "none" || got4.ResultRow != 0 {
 		t.Fatalf("result = %s/%d, want none/0 (the approval changed nothing)", got4.ResultTbl, got4.ResultRow)
 	}
+}
+
+// TestLevelBucketsIsolated (phase 4, task 2, the phase's review
+// focus): trust must not leak between buckets — four clean user
+// approvals of agent notes in a docs repo take the docs note bucket
+// to auto, while the same note class in a site repo, a host-config
+// repo and global stays ask 0/2: the docs bucket's history is not
+// the site's, the host's or the global one's, and those proposals
+// wait as today.
+func TestLevelBucketsIsolated(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	docsID := roleFixtureRepo(t, d, root, "docs", "docs", "docs", map[string]string{
+		"readme.md": "the docs\n",
+	})
+	siteID := roleFixtureRepo(t, d, root, "site", "site", "site", map[string]string{
+		"site.txt": "hello\n",
+	})
+	hostID := roleFixtureRepo(t, d, root, "host", "host", "host-config", map[string]string{
+		"host.toml": "a = 1\n",
+	})
+	// The ledger counts from ledger_since (the spec's Q2): a fresh
+	// database stamps the setting with the migration time, not the
+	// test's clock, so the test moves it before its own weeks-old
+	// approvals. SQL() is the query-only handle; the write goes
+	// through d.Write like every other.
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(`UPDATE settings SET value='2026-01-01T00:00:00Z' WHERE key='ledger_since'`); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: "test", Op: "set", Table: "settings", RecordID: "ledger_since",
+			After: `{"value":"2026-01-01T00:00:00Z"}`,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("move ledger_since: %v", err)
+	}
+	cfg := store.Config{GraduationThreshold: 2}
+	proposal := func(key, scope string) records.Record {
+		return records.Record{
+			Kind: "note", Key: key, Scope: scope, Text: "a note for the bucket test",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+		}
+	}
+	// Four clean user approvals in the docs bucket, weeks old (the
+	// clean window is 7 days).
+	for i := 1; i <= 4; i++ {
+		at := now.AddDate(0, 0, -8-i)
+		it, err := ProposeRecord(d, cfg, "mcp", proposal("docs.note."+strconv.Itoa(i), "repo:"+docsID), at)
+		if err != nil {
+			t.Fatalf("ProposeRecord (docs note %d): %v", i, err)
+		}
+		if it.Bucket != "add|note|S3|repo|docs|normal|agent" {
+			t.Fatalf("docs note %d bucket = %q, want the docs note bucket", i, it.Bucket)
+		}
+		if err := Approve(d, "user", "checked the docs", it.ID, at); err != nil {
+			t.Fatalf("Approve (docs note %d): %v", i, err)
+		}
+	}
+	// The same note class elsewhere: proposed and still open —
+	// waiting as today, whatever docs has earned.
+	for key, scope := range map[string]string{
+		"site.note":   "repo:" + siteID,
+		"host.note":   "repo:" + hostID,
+		"global.note": "global",
+	} {
+		if _, err := ProposeRecord(d, cfg, "mcp", proposal(key, scope), now); err != nil {
+			t.Fatalf("ProposeRecord (%s): %v", key, err)
+		}
+	}
+	check := func(bucket, wantLevel string, wantClean, wantNeed int) {
+		t.Helper()
+		var st ledger.State
+		var err error
+		if st, err = BucketState(d.SQL(), cfg, bucket, now); err != nil {
+			t.Fatalf("BucketState (%s): %v", bucket, err)
+		}
+		if st.Level != wantLevel || st.Clean != wantClean || st.Need != wantNeed {
+			t.Errorf("%s = %s %d/%d, want %s %d/%d", bucket, st.Level, st.Clean, st.Need, wantLevel, wantClean, wantNeed)
+		}
+	}
+	check("add|note|S3|repo|docs|normal|agent", "auto", 4, 4)
+	check("add|note|S3|repo|site|normal|agent", "ask", 0, 2)
+	check("add|note|S3|repo|host-config|normal|agent", "ask", 0, 2)
+	check("add|note|S3|global|-|normal|agent", "ask", 0, 2)
 }
