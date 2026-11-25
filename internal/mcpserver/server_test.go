@@ -1744,3 +1744,80 @@ func TestClientNameReserved(t *testing.T) {
 		})
 	}
 }
+
+// TestMCPAppliedAloneReply (phase 4, task 3): a proposal whose
+// bucket has earned auto is applied alone in the proposal's own
+// transaction, and the reply says so — with the rule that allowed
+// it and the undo route — instead of the queued wording: the user
+// must see the change and be able to reverse it.
+func TestMCPAppliedAloneReply(t *testing.T) {
+	home, _, d := newEnv(t)
+	// The ledger is on with the brief's numbers: 2 clean
+	// approvals take a bucket to trial, 4 to auto, the window is a
+	// day. The server loads the config per call, so it must be on
+	// disk.
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.GraduationThreshold = 2
+	cfg.CleanWindowDays = 1
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(home, "config.json"), data, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	// The ledger counts from ledger_since (the spec's Q2): a fresh
+	// database stamps the setting with the migration time, not the
+	// test's clock, so the test moves it before its own ten-day-old
+	// approvals. The server's clock is time.Now, so the approvals
+	// sit ten days in the past, past the one-day clean window.
+	const since = "2026-01-01T00:00:00Z"
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(`UPDATE settings SET value=? WHERE key='ledger_since'`, since); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: "test", Op: "set", Table: "settings", RecordID: "ledger_since",
+			After: `{"value":"` + since + `"}`,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("move ledger_since: %v", err)
+	}
+	t0 := time.Now().AddDate(0, 0, -10)
+	for i := 1; i <= 4; i++ {
+		it, err := review.ProposeRecord(d, cfg, "mcp", records.Record{
+			Kind: "note", Key: "reply.n" + strconv.Itoa(i), Scope: "global",
+			Text: "a note for the reply test", SourceClass: "S3",
+			Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+		}, t0)
+		if err != nil {
+			t.Fatalf("ProposeRecord (note %d): %v", i, err)
+		}
+		if err := review.Approve(d, "user", "checked", it.ID, t0); err != nil {
+			t.Fatalf("Approve (note %d): %v", i, err)
+		}
+	}
+	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
+	text, isErr := callTool(t, ctx, cs, "memorai_note", map[string]any{
+		"key": "reply.n5", "text": "a fifth note", "scope": "global",
+		"said_by": "agent", "evidence": "guessed from the repo",
+	})
+	if isErr {
+		t.Fatalf("note (said_by agent) failed: %s", text)
+	}
+	if !strings.Contains(text, "applied alone") || !strings.Contains(text, "memorai undo") {
+		t.Fatalf("reply %q does not name the applied-alone outcome and the undo route", text)
+	}
+	open, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	if len(open) != 0 {
+		t.Fatalf("open items = %d, want none (the proposal applied alone)", len(open))
+	}
+}

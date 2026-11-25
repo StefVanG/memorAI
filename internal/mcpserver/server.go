@@ -413,6 +413,9 @@ func factProposeHandler(d *db.DB, home string) mcp.ToolHandlerFor[factProposeIn,
 			if err != nil {
 				return nil, nil, err
 			}
+			if text, ok := appliedAloneReply(it); ok {
+				return textResult(text), nil, nil
+			}
 			msg := fmt.Sprintf("queued for approval: %s = %s; ask the user to run: memorai approve fact-%d", in.ID, in.Value, it.ID)
 			return textResult(msg), nil, nil
 		}
@@ -527,6 +530,25 @@ func clientName(req *mcp.CallToolRequest) string {
 	return "mcp"
 }
 
+// appliedAloneReply renders the reply to a proposal the policy
+// applied alone in the proposal's own transaction (phase 4, task
+// 3): the applied-alone line with the rule that allowed it (the
+// item's checked note) and the undo route, the item addressed by
+// its target so memorai undo finds it. A no-op approval — the
+// change matched the current value and wrote no row — gets its own
+// line. ok is false for an item that is still queued: the caller
+// renders the queued wording.
+func appliedAloneReply(it review.Item) (string, bool) {
+	if it.State != "approved" {
+		return "", false
+	}
+	if it.ResultTbl == "none" {
+		return "already current; nothing changed", true
+	}
+	return fmt.Sprintf("applied alone (%s); the user can undo it with memorai undo %s-%d",
+		it.Checked, it.Target, it.ID), true
+}
+
 // recordInput is the input of the four record tools; fields the
 // tool's kind does not use are ignored. scope is global or repo —
 // repo resolves to the repo the server runs in (once, at start-up);
@@ -639,6 +661,9 @@ func recordToolHandler(d *db.DB, home, serverRepo, kind string) mcp.ToolHandlerF
 			it, err := review.ProposeRecord(d, cfg, clientName(req), r, time.Now())
 			if err != nil {
 				return nil, nil, err
+			}
+			if text, ok := appliedAloneReply(it); ok {
+				return textResult(text), nil, nil
 			}
 			return textResult(fmt.Sprintf("queued for review: %s-%d", kind, it.ID)), nil, nil
 		}
@@ -978,6 +1003,9 @@ func edgeHandler(d *db.DB, home string) mcp.ToolHandlerFor[edgeIn, any] {
 			}, time.Now())
 			if err != nil {
 				return nil, nil, err
+			}
+			if text, ok := appliedAloneReply(it); ok {
+				return textResult(text), nil, nil
 			}
 			return textResult(fmt.Sprintf("queued for review: edge-%d", it.ID)), nil, nil
 		}

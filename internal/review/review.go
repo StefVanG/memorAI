@@ -262,10 +262,16 @@ func Propose(d *db.DB, cfg store.Config, proposer string, f facts.Fact, now time
 			BaseValue: cur.Value, Proposer: proposer, CreatedAt: nowStr, State: "open",
 			Target: "fact", Scope: "global", Bucket: b.Key(),
 		}
-		return []db.Event{{
+		events := []db.Event{{
 			Actor: proposer, Op: "propose", Table: "review_items",
 			RecordID: strconv.FormatInt(id, 10), After: jsonOf(it),
-		}}, nil
+		}}
+		if aev, err := applyAlone(tx, cfg, &it, now); err != nil {
+			return nil, err
+		} else if len(aev) > 0 {
+			events = append(events, aev...)
+		}
+		return events, nil
 	})
 	if err != nil {
 		return Item{}, err
@@ -341,10 +347,16 @@ func ProposeRecordTx(tx *sql.Tx, cfg store.Config, proposer string, r records.Re
 		Proposer: proposer, CreatedAt: nowStr, State: "open",
 		Target: r.Kind, Scope: scope, BaseRow: cur.Row, Bucket: b.Key(),
 	}
-	return it, []db.Event{{
+	events := []db.Event{{
 		Actor: proposer, Op: "propose", Table: "review_items",
 		RecordID: strconv.FormatInt(id, 10), After: jsonOf(it),
-	}}, nil
+	}}
+	if aev, err := applyAlone(tx, cfg, &it, now); err != nil {
+		return Item{}, nil, err
+	} else if len(aev) > 0 {
+		events = append(events, aev...)
+	}
+	return it, events, nil
 }
 
 // ProposeRecord queues r for a human decision as an open review item
@@ -464,10 +476,16 @@ func ProposeEdgeTx(tx *sql.Tx, cfg store.Config, proposer string, e edges.Edge, 
 		Proposer: proposer, CreatedAt: nowStr, State: "open",
 		Target: "edge", Scope: "global", BaseRow: baseRow, Edge: &stored, Bucket: b.Key(),
 	}
-	return it, []db.Event{{
+	events := []db.Event{{
 		Actor: proposer, Op: "propose", Table: "review_items",
 		RecordID: strconv.FormatInt(id, 10), After: jsonOf(it),
-	}}, nil
+	}}
+	if aev, err := applyAlone(tx, cfg, &it, now); err != nil {
+		return Item{}, nil, err
+	} else if len(aev) > 0 {
+		events = append(events, aev...)
+	}
+	return it, events, nil
 }
 
 // ProposeEdge queues an agent-proposed edge e (the agent path: the
@@ -1010,10 +1028,15 @@ func waitsForUser(cfg store.Config) error {
 // (phase 3, task 5, design §7): an item of a flagged, not-cleared
 // mine batch waits for the user, whatever the proposer is, until the
 // user reviews the batch and clears the flag (memorai mine clear).
-// The scope of the item no longer matters for deciding; the
-// proposer rule stays in Approve, so the reviewer agent's own
-// proposals always wait for the user. The CLI never calls this: the
-// user is never refused.
+// A bucket that has earned trial or auto (phase 4, task 3, spec §4)
+// lets the reviewer agent decide a new proposal in it at once, the
+// way it decides the mined ones — its own proposal excepted (a
+// rejection would reset the bucket, so the reviewer's own items keep
+// today's rules) and the items without a bucket (pre-migration),
+// which keep today's rules too. The scope of the item no longer
+// matters for deciding; the proposer rule stays in Approve, so the
+// reviewer agent's own proposals always wait for the user. The CLI
+// never calls this: the user is never refused.
 func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Time) error {
 	if cfg.ReviewerAgent == "" || decider != cfg.ReviewerAgent {
 		return waitsForUser(cfg)
@@ -1031,6 +1054,21 @@ func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Tim
 		if hold {
 			return fmt.Errorf("memorai: this item waits for the user: batch %d flagged (%d%% rejected); review it, then memorai mine clear %d",
 				it.Batch, rejectPct, it.Batch)
+		}
+	}
+	// The trial shortcut (phase 4, task 3, spec §4): a bucket that
+	// has earned trial or auto lets the reviewer agent decide a new
+	// proposal in it at once, the way it decides the mined ones.
+	// The reviewer's own proposal is excepted — a rejection would
+	// reset the bucket, so it keeps today's rules — and so is an
+	// item without a bucket (pre-migration).
+	if it.Proposer != decider && it.Bucket != "" {
+		st, err := BucketState(d.SQL(), cfg, it.Bucket, now)
+		if err != nil {
+			return err
+		}
+		if st.Level == "trial" || st.Level == "auto" {
+			return nil
 		}
 	}
 	if IsMachineProposer(it.Proposer) {
@@ -1227,19 +1265,93 @@ func openItem(tx *sql.Tx, id int64) (Item, error) {
 	return it, nil
 }
 
+// afterPolicyWrite is a test hook (phase 4, task 3): approveTx
+// calls it after the change is written and before the item closes,
+// only when the decider is policy — a test makes it fail, to check
+// that the applyAlone savepoint rolls the change back and the item
+// stays open. It is nil in production.
+var afterPolicyWrite func() error
+
+// applyAlone applies it alone, in the proposal's own transaction,
+// when the ledger has earned it (phase 4, task 3, spec §4): the
+// bucket is auto (2N clean approvals), the item is not the reviewer
+// agent's own (policy would let the reviewer decide its own
+// proposal) and the ledger is on (a graduation threshold below 1
+// turns it off). The approval is the existing approval — every
+// check included — run with the decider policy and the checked note
+// naming the rule that allowed it, inside a savepoint: a failure of
+// the approval rolls the savepoint back, the item stays open, and
+// the proposal succeeds (the approval's error is dropped); only a
+// failure of the rollback itself aborts the proposal. On success it
+// returns the item as approved and the approval's events, which
+// join the proposal's.
+func applyAlone(tx *sql.Tx, cfg store.Config, it *Item, now time.Time) ([]db.Event, error) {
+	if it.Bucket == "" || it.Proposer == cfg.ReviewerAgent || cfg.GraduationThreshold < 1 {
+		return nil, nil
+	}
+	st, err := BucketState(tx, cfg, it.Bucket, now)
+	if err != nil {
+		return nil, err
+	}
+	if st.Level != "auto" {
+		return nil, nil
+	}
+	checked := fmt.Sprintf("ledger: auto, %d clean approvals since %s",
+		st.Clean, st.From.Format("2006-01-02"))
+	if _, err := tx.Exec(`SAVEPOINT policy_apply`); err != nil {
+		return nil, fmt.Errorf("memorai: save the policy apply of item %d: %w", it.ID, err)
+	}
+	decided, events, err := approveTx(tx, "policy", checked, it.ID, now)
+	if err != nil {
+		// The approval failed: the savepoint rolls back
+		// everything it wrote, the item stays open, and the
+		// approval's error is dropped — the proposal succeeded.
+		// Only a failure of the rollback itself aborts the
+		// proposal.
+		if _, rbErr := tx.Exec(`ROLLBACK TO policy_apply`); rbErr != nil {
+			return nil, fmt.Errorf("memorai: roll back the policy apply of item %d: %w", it.ID, rbErr)
+		}
+		if _, relErr := tx.Exec(`RELEASE policy_apply`); relErr != nil {
+			return nil, fmt.Errorf("memorai: release the policy apply of item %d: %w", it.ID, relErr)
+		}
+		return nil, nil
+	}
+	if _, err := tx.Exec(`RELEASE policy_apply`); err != nil {
+		return nil, fmt.Errorf("memorai: release the policy apply of item %d: %w", it.ID, err)
+	}
+	*it = decided
+	return events, nil
+}
+
+// reposTx reads the tracked repos into a map keyed by repo ID,
+// through the decision's write transaction (phase 4, task 3): the
+// edge approval re-checks the ends' files inside its own
+// transaction, and a repo saved earlier in that transaction must be
+// visible to it — repos.Load(d) would read the other handle's
+// snapshot, not the transaction's.
+func reposTx(tx *sql.Tx) (map[string]repos.Repo, error) {
+	rows, err := tx.Query(`SELECT id, name, role, remote, path FROM repos ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: load repos: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]repos.Repo{}
+	for rows.Next() {
+		var r repos.Repo
+		if err := rows.Scan(&r.ID, &r.Name, &r.Role, &r.Remote, &r.Path); err != nil {
+			return nil, err
+		}
+		out[r.ID] = r
+	}
+	return out, rows.Err()
+}
+
 // Approve stores the proposed change as the human decided and closes
-// the item, all in one Write (design §3): it reads the item and the
-// base through the write transaction, refuses when the decider is the
-// proposer (an agent can never approve its own change) or when the
-// base has moved on since the proposal (the human must approve the
-// change they were shown), then re-runs the validation on the stored
-// proposal — the proposal column can be edited by hand outside the
-// propose checks, and a secret planted in it must not become a stored
-// change (design §8) — and only then applies it (facts via
-// facts.SetTx, records via records.AddTx) and marks the item approved
-// with the decider, the decision time and the checked note. The
-// change's audit events and the item update event commit together,
-// with the same timestamp.
+// the item, all in one Write (design §3): the decision's metadata
+// goes through the secret gate before the transaction writes, and
+// the decision itself runs in approveTx — a refusal commits nothing,
+// and the change's audit events and the item update event commit
+// together, with the same timestamp.
 func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error {
 	// The decision's metadata is stored on the item (and in the
 	// audit): both go through the secret gate before the
@@ -1250,216 +1362,246 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 	if secrets.Contains(checked) {
 		return errors.New("memorai: checked matches a secret pattern; not stored")
 	}
-	nowStr := now.UTC().Format(time.RFC3339)
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
-		it, err := openItem(tx, id)
-		if err != nil {
-			return nil, err
-		}
-		if decidedBy == it.Proposer {
-			return nil, errors.New("memorai: the proposer of a change cannot approve it")
-		}
-		// The item as proposed: the audit Before field, taken before
-		// the decision touches the item or its record.
-		before := jsonOf(it)
-		var changeEvents []db.Event
-		if it.Target == "fact" {
-			// The base-value check runs on the row as it stands
-			// inside this transaction: the proposal froze the fact's
-			// value at proposal time, and a fact that moved on since
-			// is a different value from the one the human was shown.
-			var cur facts.Fact
-			cur, err = facts.CurrentRow(tx, it.FactKey)
-			if err != nil {
-				return nil, err
-			}
-			if cur.Key != "" && cur.Value != it.BaseValue {
-				return nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
-			}
-			// The stored proposal is validated again, not trusted
-			// from Propose time: the column is editable by hand, and
-			// a refusal here must commit nothing.
-			if err := facts.Validate(it.Proposal); err != nil {
-				return nil, err
-			}
-			// The one approval that verifies (phase 2, task 6): a
-			// proposal from the probe stores the observed value with
-			// status verified and last_checked the probe's time, in
-			// the same write; every other proposer stores
-			// stated-unverified, as before.
-			if it.Proposer == ProbeProposer {
-				_, changeEvents, err = facts.SetVerifiedTx(tx, decidedBy, it.Proposal, now)
-			} else {
-				_, changeEvents, err = facts.SetTx(tx, decidedBy, it.Proposal, now)
-			}
-		} else if it.Target == "edge" {
-			// The base check runs on the row as it stands inside
-			// this transaction: the proposal froze the row of the
-			// current verified edge of the edge's key (0 = none),
-			// and a key with a different current row since — a user
-			// edge stored after the proposal — is a different edge
-			// from the one the human was shown.
-			if it.Edge == nil || len(it.Edge.Evidence) != 2 {
-				return nil, fmt.Errorf("memorai: review item %d has no complete edge proposal", id)
-			}
-			var curRow int64
-			err = tx.QueryRow(`SELECT row FROM edges WHERE status='verified' AND `+edgeKeyWhere,
-				it.Edge.Up.Repo, it.Edge.Up.Path, it.Edge.Up.Setting,
-				it.Edge.Down.Repo, it.Edge.Down.Path, it.Edge.Down.Setting,
-				it.Edge.Relation).Scan(&curRow)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
-			}
-			if curRow != it.BaseRow {
-				return nil, errors.New("memorai: the edge changed since this proposal; reject it and propose again")
-			}
-			// The proposal's quotes are memorAI's own, taken at
-			// proposal time; the approval re-reads both ends and
-			// trusts them only while the files still say what was
-			// quoted — an image reference swapped on the same line
-			// number is refused. A whole-repo end has no file to
-			// re-read: its statement evidence is frozen with the
-			// proposal.
-			// loadErr, not := on err: a new err here would shadow the
-			// callback's, and the base check's sql.ErrNoRows (no
-			// current edge: the normal case for a new one) would leak
-			// past the branch and read as a failure of the approval.
-			rs, loadErr := repos.Load(d)
-			if loadErr != nil {
-				return nil, loadErr
-			}
-			ends := []struct {
-				name string
-				end  edges.End
-			}{
-				{"up", it.Edge.Up},
-				{"down", it.Edge.Down},
-			}
-			var fresh []facts.Evidence
-			var filled []edges.End
-			for i, part := range ends {
-				if part.end.Path == "" {
-					fresh = append(fresh, it.Edge.Evidence[i])
-					filled = append(filled, part.end)
-					continue
-				}
-				ev, e2, err := edges.EndEvidence(rs, part.end, now)
-				if err != nil {
-					return nil, err
-				}
-				if ev.Quote != it.Edge.Evidence[i].Quote {
-					return nil, fmt.Errorf("memorai: the %s end of the edge changed since this proposal (the quoted line no longer holds); reject it and propose again", part.name)
-				}
-				fresh = append(fresh, ev)
-				filled = append(filled, e2)
-			}
-			// The approved edge is the proposal re-checked: fresh
-			// evidence, the filled ends, and the source class the
-			// proposer's kind earns — the deterministic parser's
-			// approved proposal is observed-in-a-file (S2), an
-			// agent's is S3. The note is cleaned again: the stored
-			// proposal can be edited by hand outside the propose
-			// checks.
-			e := *it.Edge
-			e.SourceClass = "S3"
-			if it.Proposer == ParserProposer {
-				e.SourceClass = "S2"
-			}
-			e.Note, _ = secrets.Clean(e.Note)
-			e.Up, e.Down = filled[0], filled[1]
-			e.Evidence = fresh
-			changeEvents, err = edges.AddTx(tx, decidedBy, e, now)
-		} else {
-			// The base-row check runs on the row as it stands inside
-			// this transaction: the proposal froze the row of the
-			// current record at proposal time (0 = still none), and
-			// a record that moved on since — a new row — is a
-			// different record from the one the human was shown.
-			var cur records.Record
-			cur, err = records.CurrentRow(tx, it.Record.Kind, it.Record.Key, it.Record.Scope)
-			if err != nil {
-				return nil, err
-			}
-			if cur.Row != it.BaseRow {
-				return nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
-			}
-			if err := records.Validate(it.Record); err != nil {
-				return nil, err
-			}
-			if it.Record.Status == "retracted" {
-				// A retraction proposal (phase 2, task 4): the
-				// record's only backing source line changed or was
-				// removed. The approval marks the current row
-				// retracted — supersede-style, with valid_to — so
-				// the record leaves the current view, not the
-				// store. The proposal's reason becomes the row's
-				// why_changed (phase 2, fixes D), so the retraction
-				// answers why in History.
-				_, changeEvents, err = records.RetractTx(tx, decidedBy, it.Record.Kind, it.Record.Key, it.Record.Scope, it.Record.WhyChanged, now)
-			} else {
-				// The approver is the second party that decided the
-				// change: record who made the decision, not only who
-				// proposed it.
-				it.Record.DecidedBy = decidedBy
-				_, changeEvents, err = records.AddTx(tx, decidedBy, it.Record, now)
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-		// The mined row of this item, if any, leaves the open queue
-		// in the same transaction as the decision (phase 2, task 3):
-		// a decided mined candidate is remembered by its state, and
-		// the row change carries its own audit event.
-		if ev, err := minedDecisionEvent(tx, decidedBy, id, "approved"); err != nil {
-			return nil, err
-		} else if ev != nil {
-			changeEvents = append(changeEvents, *ev)
-		}
-		// The row the approval wrote is stored on the item
-		// (phase 4, task 1): the change's own audit event — the
-		// facts/records set event, the edges add event, the
-		// retraction's retract event — never a supersede (that is
-		// the old row being closed, not the row the change wrote),
-		// never the change function's returned old. An approval
-		// with no change events changed nothing (a fact set to its
-		// current value): result_tbl "none", no row to undo.
-		resultTbl, resultRow := "none", int64(0)
-		targetTbl := "facts"
-		switch it.Target {
-		case "edge":
-			targetTbl = "edges"
-		default:
-			if it.Target != "fact" {
-				targetTbl = "records"
-			}
-		}
-		for i := range changeEvents {
-			if ev := &changeEvents[i]; ev.Table == targetTbl && ev.Op != "supersede" {
-				resultTbl = targetTbl
-				if n, err := strconv.ParseInt(ev.RecordID, 10, 64); err == nil {
-					resultRow = n
-				}
-				break
-			}
-		}
-		if _, err := tx.Exec(
-			`UPDATE review_items SET state='approved', decided_by=?, decided_at=?, checked=?, `+
-				`result_tbl=?, result_row=? WHERE id=?`,
-			decidedBy, nowStr, checked, resultTbl, resultRow, id); err != nil {
-			return nil, err
-		}
-		it.State = "approved"
-		it.DecidedBy = decidedBy
-		it.DecidedAt = nowStr
-		it.Checked = checked
-		it.ResultTbl = resultTbl
-		it.ResultRow = resultRow
-		return append(changeEvents, db.Event{
-			Actor: decidedBy, Op: "approve", Table: "review_items",
-			RecordID: strconv.FormatInt(id, 10), Before: before, After: jsonOf(it),
-		}), nil
+		_, events, err := approveTx(tx, decidedBy, checked, id, now)
+		return events, err
 	})
+}
+
+// approveTx is the decision of Approve inside the caller's write
+// transaction (phase 4, task 3): it reads the item and the base
+// through tx, refuses when the decider is the proposer (an agent can
+// never approve its own change) or when the base has moved on since
+// the proposal (the human must approve the change they were shown),
+// re-runs the validation on the stored proposal — the proposal
+// column can be edited by hand outside the propose checks, and a
+// secret planted in it must not become a stored change (design §8) —
+// and only then applies it (facts via facts.SetTx, records via
+// records.AddTx) and marks the item approved with the decider, the
+// decision time, the checked note and the row the change wrote. It
+// returns the closed item with the events the caller commits with
+// it: Approve commits them in its own Write, and applyAlone runs the
+// decision under a savepoint of the proposal's transaction, where
+// the events join the proposal's. When the decider is policy it
+// calls afterPolicyWrite — the test hook — after the change is
+// written and before the item closes.
+func approveTx(tx *sql.Tx, decidedBy, checked string, id int64, now time.Time) (Item, []db.Event, error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	it, err := openItem(tx, id)
+	if err != nil {
+		return Item{}, nil, err
+	}
+	if decidedBy == it.Proposer {
+		return Item{}, nil, errors.New("memorai: the proposer of a change cannot approve it")
+	}
+	// The item as proposed: the audit Before field, taken before
+	// the decision touches the item or its record.
+	before := jsonOf(it)
+	var changeEvents []db.Event
+	if it.Target == "fact" {
+		// The base-value check runs on the row as it stands
+		// inside this transaction: the proposal froze the fact's
+		// value at proposal time, and a fact that moved on since
+		// is a different value from the one the human was shown.
+		var cur facts.Fact
+		cur, err = facts.CurrentRow(tx, it.FactKey)
+		if err != nil {
+			return Item{}, nil, err
+		}
+		if cur.Key != "" && cur.Value != it.BaseValue {
+			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+		}
+		// The stored proposal is validated again, not trusted
+		// from Propose time: the column is editable by hand, and
+		// a refusal here must commit nothing.
+		if err := facts.Validate(it.Proposal); err != nil {
+			return Item{}, nil, err
+		}
+		// The one approval that verifies (phase 2, task 6): a
+		// proposal from the probe stores the observed value with
+		// status verified and last_checked the probe's time, in
+		// the same write; every other proposer stores
+		// stated-unverified, as before.
+		if it.Proposer == ProbeProposer {
+			_, changeEvents, err = facts.SetVerifiedTx(tx, decidedBy, it.Proposal, now)
+		} else {
+			_, changeEvents, err = facts.SetTx(tx, decidedBy, it.Proposal, now)
+		}
+	} else if it.Target == "edge" {
+		// The base check runs on the row as it stands inside
+		// this transaction: the proposal froze the row of the
+		// current verified edge of the edge's key (0 = none),
+		// and a key with a different current row since — a user
+		// edge stored after the proposal — is a different edge
+		// from the one the human was shown.
+		if it.Edge == nil || len(it.Edge.Evidence) != 2 {
+			return Item{}, nil, fmt.Errorf("memorai: review item %d has no complete edge proposal", id)
+		}
+		var curRow int64
+		err = tx.QueryRow(`SELECT row FROM edges WHERE status='verified' AND `+edgeKeyWhere,
+			it.Edge.Up.Repo, it.Edge.Up.Path, it.Edge.Up.Setting,
+			it.Edge.Down.Repo, it.Edge.Down.Path, it.Edge.Down.Setting,
+			it.Edge.Relation).Scan(&curRow)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Item{}, nil, err
+		}
+		if curRow != it.BaseRow {
+			return Item{}, nil, errors.New("memorai: the edge changed since this proposal; reject it and propose again")
+		}
+		// The proposal's quotes are memorAI's own, taken at
+		// proposal time; the approval re-reads both ends and
+		// trusts them only while the files still say what was
+		// quoted — an image reference swapped on the same line
+		// number is refused. A whole-repo end has no file to
+		// re-read: its statement evidence is frozen with the
+		// proposal.
+		// loadErr, not := on err: a new err here would shadow the
+		// function's, and the base check's sql.ErrNoRows (no
+		// current edge: the normal case for a new one) would leak
+		// past the branch and read as a failure of the approval.
+		rs, loadErr := reposTx(tx)
+		if loadErr != nil {
+			return Item{}, nil, loadErr
+		}
+		ends := []struct {
+			name string
+			end  edges.End
+		}{
+			{"up", it.Edge.Up},
+			{"down", it.Edge.Down},
+		}
+		var fresh []facts.Evidence
+		var filled []edges.End
+		for i, part := range ends {
+			if part.end.Path == "" {
+				fresh = append(fresh, it.Edge.Evidence[i])
+				filled = append(filled, part.end)
+				continue
+			}
+			ev, e2, err := edges.EndEvidence(rs, part.end, now)
+			if err != nil {
+				return Item{}, nil, err
+			}
+			if ev.Quote != it.Edge.Evidence[i].Quote {
+				return Item{}, nil, fmt.Errorf("memorai: the %s end of the edge changed since this proposal (the quoted line no longer holds); reject it and propose again", part.name)
+			}
+			fresh = append(fresh, ev)
+			filled = append(filled, e2)
+		}
+		// The approved edge is the proposal re-checked: fresh
+		// evidence, the filled ends, and the source class the
+		// proposer's kind earns — the deterministic parser's
+		// approved proposal is observed-in-a-file (S2), an
+		// agent's is S3. The note is cleaned again: the stored
+		// proposal can be edited by hand outside the propose
+		// checks.
+		e := *it.Edge
+		e.SourceClass = "S3"
+		if it.Proposer == ParserProposer {
+			e.SourceClass = "S2"
+		}
+		e.Note, _ = secrets.Clean(e.Note)
+		e.Up, e.Down = filled[0], filled[1]
+		e.Evidence = fresh
+		changeEvents, err = edges.AddTx(tx, decidedBy, e, now)
+	} else {
+		// The base-row check runs on the row as it stands inside
+		// this transaction: the proposal froze the row of the
+		// current record at proposal time (0 = still none), and
+		// a record that moved on since — a new row — is a
+		// different record from the one the human was shown.
+		var cur records.Record
+		cur, err = records.CurrentRow(tx, it.Record.Kind, it.Record.Key, it.Record.Scope)
+		if err != nil {
+			return Item{}, nil, err
+		}
+		if cur.Row != it.BaseRow {
+			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+		}
+		if err := records.Validate(it.Record); err != nil {
+			return Item{}, nil, err
+		}
+		if it.Record.Status == "retracted" {
+			// A retraction proposal (phase 2, task 4): the
+			// record's only backing source line changed or was
+			// removed. The approval marks the current row
+			// retracted — supersede-style, with valid_to — so
+			// the record leaves the current view, not the
+			// store. The proposal's reason becomes the row's
+			// why_changed (phase 2, fixes D), so the retraction
+			// answers why in History.
+			_, changeEvents, err = records.RetractTx(tx, decidedBy, it.Record.Kind, it.Record.Key, it.Record.Scope, it.Record.WhyChanged, now)
+		} else {
+			// The approver is the second party that decided the
+			// change: record who made the decision, not only who
+			// proposed it.
+			it.Record.DecidedBy = decidedBy
+			_, changeEvents, err = records.AddTx(tx, decidedBy, it.Record, now)
+		}
+	}
+	if err != nil {
+		return Item{}, nil, err
+	}
+	// The mined row of this item, if any, leaves the open queue
+	// in the same transaction as the decision (phase 2, task 3):
+	// a decided mined candidate is remembered by its state, and
+	// the row change carries its own audit event.
+	if ev, err := minedDecisionEvent(tx, decidedBy, id, "approved"); err != nil {
+		return Item{}, nil, err
+	} else if ev != nil {
+		changeEvents = append(changeEvents, *ev)
+	}
+	// The row the approval wrote is stored on the item
+	// (phase 4, task 1): the change's own audit event — the
+	// facts/records set event, the edges add event, the
+	// retraction's retract event — never a supersede (that is
+	// the old row being closed, not the row the change wrote),
+	// never the change function's returned old. An approval
+	// with no change events changed nothing (a fact set to its
+	// current value): result_tbl "none", no row to undo.
+	resultTbl, resultRow := "none", int64(0)
+	targetTbl := "facts"
+	switch it.Target {
+	case "edge":
+		targetTbl = "edges"
+	default:
+		if it.Target != "fact" {
+			targetTbl = "records"
+		}
+	}
+	for i := range changeEvents {
+		if ev := &changeEvents[i]; ev.Table == targetTbl && ev.Op != "supersede" {
+			resultTbl = targetTbl
+			if n, err := strconv.ParseInt(ev.RecordID, 10, 64); err == nil {
+				resultRow = n
+			}
+			break
+		}
+	}
+	// The test hook (phase 4, task 3): a policy approval may
+	// fail after the change is written and before the item
+	// closes — the applyAlone savepoint then rolls both back.
+	if decidedBy == "policy" && afterPolicyWrite != nil {
+		if err := afterPolicyWrite(); err != nil {
+			return Item{}, nil, err
+		}
+	}
+	if _, err := tx.Exec(
+		`UPDATE review_items SET state='approved', decided_by=?, decided_at=?, checked=?, `+
+			`result_tbl=?, result_row=? WHERE id=?`,
+		decidedBy, nowStr, checked, resultTbl, resultRow, id); err != nil {
+		return Item{}, nil, err
+	}
+	it.State = "approved"
+	it.DecidedBy = decidedBy
+	it.DecidedAt = nowStr
+	it.Checked = checked
+	it.ResultTbl = resultTbl
+	it.ResultRow = resultRow
+	return it, append(changeEvents, db.Event{
+		Actor: decidedBy, Op: "approve", Table: "review_items",
+		RecordID: strconv.FormatInt(id, 10), Before: before, After: jsonOf(it),
+	}), nil
 }
 
 // Reject closes the item as rejected with the reason as its checked
