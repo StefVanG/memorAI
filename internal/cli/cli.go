@@ -98,6 +98,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runApprove(rest, stdout, stderr, now)
 	case "reject":
 		return runReject(rest, stdout, stderr, now)
+	case "undo":
+		return runUndo(rest, stdout, stderr, now)
 	case "retract":
 		return runRetract(rest, stdout, stderr, now)
 	case "edge":
@@ -262,6 +264,7 @@ Usage:
   memorai show <id>
   memorai approve <id>
   memorai reject <id>
+  memorai undo <id> --reason <text>
   memorai retract <kind> <key> --reason <text> [--repo <path>]
   memorai edge add <up> <down> --relation R [--note N]
   memorai edge list
@@ -1408,6 +1411,76 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 	fmt.Fprintf(stdout, "rejected: %s\n", pos[0])
 	return 0
+}
+
+// runUndo reverses the approved change of a review item (phase 4,
+// task 4, spec §5): memorai undo <id> --reason <text>. The line says
+// what is current now, each evidence row of the restored version is
+// printed with its resolved status and locator (a statement has no
+// locator), and the queued lesson is named. The reason is required
+// — it is stored with the undo and the lesson; a refusal exits 1
+// with its text on stderr, a missing reason a usage error.
+func runUndo(rest []string, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("undo", stderr)
+	var reason string
+	fs.StringVar(&reason, "reason", "", "why the change is undone (required; stored with the undo and the queued lesson)")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 1 || reason == "" {
+		return usageErr(stderr, "usage: memorai undo <id> --reason <text>")
+	}
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	res, err := review.Undo(d, cfg, pos[0], reason, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "undone %s: %s\n", pos[0], res.Restored)
+	r, err := resolve.NewResolver(d, home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for _, e := range res.Evidence {
+		line := "evidence: " + string(r.Resolve(e))
+		if loc := undoEvidenceLocator(e); loc != "" {
+			line += " " + loc
+		}
+		fmt.Fprintln(stdout, line)
+	}
+	fmt.Fprintf(stdout, "lesson queued: %s\n", res.LessonID)
+	return 0
+}
+
+// undoEvidenceLocator is the one-line locator of one evidence row in
+// the undo output: repo files and home files by repo identity and
+// path (the home file by its path), sessions by adapter and
+// fingerprint, commits by repo and sha; a statement has no source,
+// so no locator.
+func undoEvidenceLocator(e facts.Evidence) string {
+	switch e.Kind {
+	case "repo_file":
+		if e.RelPath == "" {
+			return e.RepoID
+		}
+		return e.RepoID + ":" + e.RelPath
+	case "home_file":
+		return e.RelPath
+	case "session":
+		return e.Adapter + ":" + e.SessionFP
+	case "repo_commit":
+		if e.Fingerprint == "" {
+			return e.RepoID
+		}
+		return e.RepoID + ":" + e.Fingerprint
+	}
+	return ""
 }
 
 // runRetract takes back a stored record: it is the user's own undo

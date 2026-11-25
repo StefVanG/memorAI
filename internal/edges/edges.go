@@ -677,6 +677,41 @@ func Add(d *db.DB, rs map[string]repos.Repo, actor string, e Edge, now time.Time
 	return e, nil
 }
 
+// RetractTx marks the edge at row retracted with the reason (already
+// cleaned, required), setting valid_to, inside the already open
+// write transaction tx, and returns the change's audit event: the
+// row stays in the store with its reason (supersede or retract,
+// never delete, design §4) and leaves Current. A missing row, or a
+// row that is no longer verified, is an error naming it. The caller
+// commits the transaction; the event it returns commits the change
+// and its audit row together (design §3). Exported so the undo can
+// retract an edge inside its own decision write.
+func RetractTx(tx *sql.Tx, actor string, row int64, reason string, now time.Time) ([]db.Event, error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	cur, err := scanEdgeRow(tx, row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("memorai: no edge %d", row)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status != "verified" {
+		return nil, fmt.Errorf("memorai: edge %d is %s, not verified", row, cur.Status)
+	}
+	if _, err := tx.Exec(`UPDATE edges SET status='retracted', valid_to=?, reason=? WHERE row=? AND status='verified'`, nowStr, reason, row); err != nil {
+		return nil, err
+	}
+	after := cur
+	after.Status = "retracted"
+	after.ValidTo = nowStr
+	after.Reason = reason
+	return []db.Event{{
+		Actor: actor, Op: "retract", Table: "edges",
+		RecordID: strconv.FormatInt(row, 10),
+		Before:   rowJSON(cur), After: rowJSON(after),
+	}}, nil
+}
+
 // Retract marks the edge at row retracted with the reason (cleaned;
 // required), setting valid_to: the row stays in the store with its
 // reason (supersede or retract, never delete, design §4) and leaves
@@ -688,30 +723,8 @@ func Retract(d *db.DB, actor string, row int64, reason string, now time.Time) er
 	if reason == "" {
 		return fmt.Errorf("memorai: retracting edge %d needs a reason", row)
 	}
-	nowStr := now.UTC().Format(time.RFC3339)
 	return d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
-		cur, err := scanEdgeRow(tx, row)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("memorai: no edge %d", row)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if cur.Status != "verified" {
-			return nil, fmt.Errorf("memorai: edge %d is %s, not verified", row, cur.Status)
-		}
-		if _, err := tx.Exec(`UPDATE edges SET status='retracted', valid_to=?, reason=? WHERE row=? AND status='verified'`, nowStr, reason, row); err != nil {
-			return nil, err
-		}
-		after := cur
-		after.Status = "retracted"
-		after.ValidTo = nowStr
-		after.Reason = reason
-		return []db.Event{{
-			Actor: actor, Op: "retract", Table: "edges",
-			RecordID: strconv.FormatInt(row, 10),
-			Before:   rowJSON(cur), After: rowJSON(after),
-		}}, nil
+		return RetractTx(tx, actor, row, reason, now)
 	})
 }
 

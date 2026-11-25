@@ -885,18 +885,22 @@ const unattendedKey = "unattended_until"
 // checks them (phase 3, task 4); memorai-probe surfaces verified
 // findings (phase 2, task 6); memorai-parser proposes the image
 // edges it reads from Dockerfiles and compose files (phase 5,
-// tasks 2–3), with the quotes memorAI took from both ends.
+// tasks 2–3), with the quotes memorAI took from both ends;
+// memorai-undo queues the lesson an undone approval leaves (phase 4,
+// task 4) — the undo is the user's act, its lesson is the machine's.
 const (
 	MinerProposer  = "memorai-mining"
 	ModelProposer  = "memorai-model"
 	ProbeProposer  = "memorai-probe"
 	ParserProposer = "memorai-parser"
+	UndoProposer   = "memorai-undo"
 )
 
 // IsMachineProposer reports whether p is a machine proposer: the
-// mining backfill, the model mining, the probe or the image parser.
+// mining backfill, the model mining, the probe, the image parser or
+// the undo.
 func IsMachineProposer(p string) bool {
-	return p == MinerProposer || p == ModelProposer || p == ProbeProposer || p == ParserProposer
+	return p == MinerProposer || p == ModelProposer || p == ProbeProposer || p == ParserProposer || p == UndoProposer
 }
 
 // readingSetting returns the settings table's value for key, or ""

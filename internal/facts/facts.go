@@ -282,7 +282,9 @@ func History(d *db.DB, key string) ([]Fact, error) {
 }
 
 // factRow is the JSON shape of a facts row in audit Before/After
-// fields.
+// fields. Reason is set only in a retraction's after-image: the
+// table has no why_changed column, so the reason lives in the audit
+// row (and, for the undo, in the undos row and the queued lesson).
 type factRow struct {
 	Row         int64  `json:"row"`
 	Key         string `json:"key"`
@@ -295,13 +297,21 @@ type factRow struct {
 	ValidTo     string `json:"valid_to,omitempty"`
 	LastChecked string `json:"last_checked,omitempty"`
 	Supersedes  int64  `json:"supersedes,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 func rowJSON(f Fact) string {
+	return rowJSONReason(f, "")
+}
+
+// rowJSONReason is rowJSON with the retraction's reason in the
+// after-image (facts.RetractTx).
+func rowJSONReason(f Fact, reason string) string {
 	b, _ := json.Marshal(factRow{
 		Row: f.Row, Key: f.Key, Value: f.Value, Kind: f.Kind, Scope: f.Scope,
 		SourceClass: f.SourceClass, Status: f.Status, ValidFrom: f.ValidFrom,
 		ValidTo: f.ValidTo, LastChecked: f.LastChecked, Supersedes: f.Supersedes,
+		Reason: reason,
 	})
 	return string(b)
 }
@@ -572,6 +582,40 @@ func Set(d *db.DB, actor string, f Fact, now time.Time) (old Fact, err error) {
 		return ev, werr
 	})
 	return old, err
+}
+
+// RetractTx marks the current row of key retracted — with valid_to —
+// inside the already open write transaction tx, and returns the
+// change's audit event. A retracted fact leaves the current view,
+// not the store (design §4): it is kept, shown as retracted,
+// recallable through History. The reason is not a facts column (the
+// table has no why_changed): it is carried in the audit after-image,
+// and, for the undo that calls this, in the undos row and the queued
+// lesson. A key with no current row is an error naming it. The
+// caller commits the transaction; the event it returns commits the
+// change and its audit row together (design §3). Exported so the
+// undo can retract a fact inside its own decision write.
+func RetractTx(tx *sql.Tx, actor, key, reason string, now time.Time) (old Fact, events []db.Event, err error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	cur, err := CurrentRow(tx, key)
+	if err != nil {
+		return old, nil, err
+	}
+	if cur.Key == "" {
+		return old, nil, fmt.Errorf("memorai: no current fact %s", key)
+	}
+	if _, err := tx.Exec(`UPDATE facts SET status='retracted', valid_to=? WHERE row=?`, nowStr, cur.Row); err != nil {
+		return old, nil, err
+	}
+	after := cur
+	after.Status = "retracted"
+	after.ValidTo = nowStr
+	events = append(events, db.Event{
+		Actor: actor, Op: "retract", Table: "facts",
+		RecordID: strconv.FormatInt(cur.Row, 10),
+		Before:   rowJSON(cur), After: rowJSONReason(after, reason),
+	})
+	return cur, events, nil
 }
 
 // MarkStatus changes the current row of key's status — and, when

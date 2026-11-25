@@ -3046,3 +3046,76 @@ func TestCLILedger(t *testing.T) {
 		t.Fatalf("ledger of a store with no buckets printed %q, want nothing", got)
 	}
 }
+
+// TestCLIUndo (phase 4, task 4): memorai undo <id> --reason reverses
+// the approved change at the CLI: the line says what is current now,
+// the restored version's evidence is resolved and printed with its
+// status, and the queued lesson is named. A refusal goes to stderr
+// with exit 1, and a missing reason is a usage error.
+func TestCLIUndo(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+
+	// A user note the agent's proposal changes, approved at the CLI:
+	// the undo rolls the key back to the user's version.
+	if rc := cli.Run([]string{"note", "undo.cli", "version one"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("note exited %d: %s", rc, errOut.String())
+	}
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
+		Kind: "note", Key: "undo.cli", Scope: "global", Text: "version two",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	id := "note-" + strconv.FormatInt(it.ID, 10)
+	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"undo", id, "--reason", "back to version one"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("undo exited %d: %s", rc, errOut.String())
+	}
+	s := out.String()
+	if want := "undone " + id + ": note undo.cli: version one"; !strings.Contains(s, want) {
+		t.Fatalf("undo output does not carry %q:\n%s", want, s)
+	}
+	// The restored version's evidence (the user's statement) resolves
+	// ok; a statement has no locator.
+	if want := "evidence: ok"; !strings.Contains(s, want) {
+		t.Fatalf("undo output does not resolve the restored evidence:\n%s", s)
+	}
+	if want := "lesson queued: lesson-"; !strings.Contains(s, want) {
+		t.Fatalf("undo output does not name the queued lesson:\n%s", s)
+	}
+	// The store is back at version one.
+	var text string
+	if err := d.SQL().QueryRow(`SELECT text FROM records WHERE kind='note' AND key='undo.cli' AND status NOT IN ('superseded','retracted')`).Scan(&text); err != nil {
+		t.Fatalf("read the current note: %v", err)
+	}
+	if text != "version one" {
+		t.Fatalf("current note = %q, want version one", text)
+	}
+	// The second undo is a refusal: exit 1, the text on stderr,
+	// nothing on stdout.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"undo", id, "--reason", "again"}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("second undo exited %d, want 1", rc)
+	}
+	if want := "is already undone"; !strings.Contains(errOut.String(), want) {
+		t.Fatalf("second undo stderr = %q, want it to carry %q", errOut.String(), want)
+	}
+	if got := out.String(); got != "" {
+		t.Fatalf("the refusal printed to stdout: %q", got)
+	}
+	// A missing reason is a usage error.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"undo", id}, &out, &errOut, now); rc != 2 {
+		t.Fatalf("undo without --reason exited %d, want 2", rc)
+	}
+}
