@@ -188,7 +188,9 @@ func Floor(b Bucket, floors []string) string {
 // never counts), and sits after the cutoff — ledger_since itself
 // included, but strictly after the last reset, a rejection or an
 // undo, and the cooldown an undo starts. ask under N clean
-// approvals, trial under 2N, auto from 2N.
+// approvals, trial under 2N, auto from 2N. A zero cooldown is a
+// value (phase 4, review round 3, F2): the undo still resets the
+// bucket, but it starts no cooldown and CooldownEnd stays zero.
 func Level(ds []Decision, b Bucket, p Policy, now time.Time) State {
 	floor := Floor(b, p.Floors)
 	if floor == "" && p.Threshold < 1 {
@@ -204,8 +206,12 @@ func Level(ds []Decision, b Bucket, p Policy, now time.Time) State {
 			if d.UndoneAt.After(lastReset) {
 				lastReset = d.UndoneAt
 			}
-			if end := d.UndoneAt.Add(p.Cooldown); end.After(cooldownEnd) {
-				cooldownEnd = end
+			// A zero cooldown is a value: no window is started,
+			// CooldownEnd stays zero (phase 4, review round 3, F2).
+			if p.Cooldown > 0 {
+				if end := d.UndoneAt.Add(p.Cooldown); end.After(cooldownEnd) {
+					cooldownEnd = end
+				}
 			}
 		}
 		if d.State == "rejected" && d.DecidedAt.After(lastReset) {

@@ -531,6 +531,63 @@ func TestAcceptanceLedger(t *testing.T) {
 	}
 }
 
+// TestLedgerZeroCooldown (phase 4, review round 3, F2): a config
+// with an explicit cooldown_days 0 — after an undo the ledger still
+// shows the reset line, but no cooldown line: a zero is a value, not
+// the default's absence.
+func TestLedgerZeroCooldown(t *testing.T) {
+	home, cfg, docsID, _, _ := ledgerTestEnv(t)
+	cfg.CooldownDays = 0
+	writeConfigFile(t, home, cfg)
+	d := openDB(t, home)
+
+	var sinceStr string
+	if err := d.SQL().QueryRow(`SELECT value FROM settings WHERE key='ledger_since'`).Scan(&sinceStr); err != nil {
+		t.Fatalf("read ledger_since: %v", err)
+	}
+	since, err := time.Parse(time.RFC3339, sinceStr)
+	if err != nil {
+		t.Fatalf("parse ledger_since: %v", err)
+	}
+	t0 := since.Add(time.Minute)
+	docs := "repo:" + docsID
+	note := func(key string) records.Record {
+		return records.Record{
+			Kind: "note", Key: key, Scope: docs, Text: "a zero-cooldown note", SourceClass: "S3",
+			Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+		}
+	}
+
+	// Two clean user approvals take the docs bucket to trial, the
+	// reviewer agent decides the third note at once, and the user
+	// undoes it.
+	cleanApproveNote(t, d, cfg, "zc.1", docs, t0)
+	cleanApproveNote(t, d, cfg, "zc.2", docs, t0)
+	now1 := t0.AddDate(0, 0, 7).Add(time.Hour)
+	it3, err := review.ProposeRecord(d, cfg, "mcp", note("zc.3"), now1)
+	if err != nil {
+		t.Fatalf("ProposeRecord (third): %v", err)
+	}
+	if err := review.MayDecide(d, cfg, it3, "codex", now1); err != nil {
+		t.Fatalf("MayDecide refused the trial-bucket note: %v", err)
+	}
+	if err := review.Approve(d, "codex", "read the source", it3.ID, now1); err != nil {
+		t.Fatalf("Approve (third): %v", err)
+	}
+	cliRunOut(t, []string{"undo", "note-" + strconv.FormatInt(it3.ID, 10), "--reason", "the note was wrong"}, now1)
+
+	led := cliRunOut(t, []string{"ledger"}, now1)
+	if want := "add|note|S3|repo|docs|normal|agent  ask  0/2"; !strings.Contains(led, want) {
+		t.Fatalf("ledger does not show docs back at ask:\n%s", led)
+	}
+	if want := "  reset " + now1.Format("2006-01-02"); !strings.Contains(led, want) {
+		t.Fatalf("ledger does not show the reset:\n%s", led)
+	}
+	if strings.Contains(led, "cooldown until") {
+		t.Fatalf("ledger prints a cooldown line with cooldown_days 0:\n%s", led)
+	}
+}
+
 // cleanApproveNote proposes an agent note and approves it at the CLI
 // (the user's decider) at at — one clean approval in its bucket.
 func cleanApproveNote(t *testing.T, d *db.DB, cfg store.Config, key, scope string, at time.Time) {

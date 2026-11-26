@@ -193,6 +193,27 @@ func TestLevelThresholds(t *testing.T) {
 	}
 }
 
+// TestLevelZeroCooldown (phase 4, review round 3, F2): a zero
+// cooldown is a value — the undo still resets the bucket, but it
+// starts no cooldown: CooldownEnd stays zero and LastReset is the
+// undo's time.
+func TestLevelZeroCooldown(t *testing.T) {
+	pol := levelPolicy()
+	pol.Cooldown = 0
+	undoAt := levelNow.Add(-10 * 24 * time.Hour)
+	ds := []Decision{{
+		State: "approved", DecidedBy: "user",
+		DecidedAt: levelNow.Add(-30 * 24 * time.Hour), UndoneAt: undoAt,
+	}}
+	st := Level(ds, levelBucket, pol, levelNow)
+	if !st.CooldownEnd.IsZero() {
+		t.Fatalf("cooldown end = %v, want zero (a zero cooldown starts nothing)", st.CooldownEnd)
+	}
+	if !st.LastReset.Equal(undoAt) {
+		t.Fatalf("last reset = %v, want the undo's time %v", st.LastReset, undoAt)
+	}
+}
+
 // TestLevelFloors (phase 4, task 2): the floors hold a bucket at ask
 // no matter its history (spec §3) — the built-in floors in the order
 // the spec lists them (a retraction is a deletion, the model output,

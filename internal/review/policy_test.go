@@ -427,7 +427,9 @@ func TestPolicyFloors(t *testing.T) {
 // proposal succeeds: the approval's error is dropped. The hook-ran
 // assertion pins the failure to the point after the change write, so
 // the rollback assertions hold for that point and not for an early
-// return before it (phase 4, review round 1, C9).
+// return before it (phase 4, review round 1, C9); the audit
+// assertions cover every table, not just review_items (phase 4,
+// review round 3, C9).
 func TestPolicyApplyFailsOpen(t *testing.T) {
 	d := newDB(t)
 	cfg := policyCfg()
@@ -444,6 +446,13 @@ func TestPolicyApplyFailsOpen(t *testing.T) {
 	var evBefore int
 	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM evidence`).Scan(&evBefore); err != nil {
 		t.Fatalf("count evidence: %v", err)
+	}
+	// The highest audit id before the call: the proposal's propose
+	// event must be the only new row after it, in any table (phase 4,
+	// review round 3, C9).
+	var auditBefore int64
+	if err := d.SQL().QueryRow(`SELECT COALESCE(MAX(id), 0) FROM audit`).Scan(&auditBefore); err != nil {
+		t.Fatalf("max audit id: %v", err)
 	}
 
 	it, err := ProposeRecord(d, cfg, "mcp", policyNote("fails.five", "global"), policyNow)
@@ -470,19 +479,38 @@ func TestPolicyApplyFailsOpen(t *testing.T) {
 	if evAfter != evBefore {
 		t.Fatalf("evidence rows %d -> %d, want none added (the change's evidence rolls back)", evBefore, evAfter)
 	}
-	rows, err := d.Audit(context.Background(), 100)
+	// The proposal's propose event is the only new audit row of the
+	// whole call, in any table: the failed approval's events rolled
+	// back with the savepoint (phase 4, review round 3, C9).
+	rows, err := d.SQL().Query(`SELECT id, tbl, op, actor, record_id FROM audit WHERE id > ? ORDER BY id`, auditBefore)
 	if err != nil {
-		t.Fatalf("Audit: %v", err)
+		t.Fatalf("new audit rows: %v", err)
 	}
-	id := strconv.FormatInt(it.ID, 10)
-	var ops []string
-	for _, r := range rows {
-		if r.Table == "review_items" && r.RecordID == id {
-			ops = append(ops, r.Op)
+	var newRows []string
+	for rows.Next() {
+		var id int64
+		var tbl, op, actor, recordID string
+		if err := rows.Scan(&id, &tbl, &op, &actor, &recordID); err != nil {
+			rows.Close()
+			t.Fatalf("scan new audit rows: %v", err)
 		}
+		newRows = append(newRows, tbl+" "+op+" "+actor+" "+recordID)
 	}
-	if len(ops) != 1 || ops[0] != "propose" {
-		t.Fatalf("audit ops for the item = %v, want [propose] only (no approve event)", ops)
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("new audit rows: %v", err)
+	}
+	want := "review_items propose mcp " + strconv.FormatInt(it.ID, 10)
+	if len(newRows) != 1 || newRows[0] != want {
+		t.Fatalf("new audit rows = %v, want [%s] only (the failed approval's events roll back)", newRows, want)
+	}
+	// The stored item is still open, reloaded from the store.
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "open" {
+		t.Fatalf("stored item state = %q, want open (the failed approval rolls back)", got.State)
 	}
 }
 
