@@ -1675,12 +1675,10 @@ func TestSummaryDecidedForYou(t *testing.T) {
 	if !strings.Contains(s, header) {
 		t.Fatalf("summary lacks the decided section:\n%s", s)
 	}
-	// The section sits after the change lines, before "Needs your
-	// eye:" — cut it there for the assertions below.
+	// The section sits after the change lines; "Needs your eye:"
+	// now precedes it, so nothing follows to cut — the doctor line
+	// is the last line and carries no item id.
 	dec := s[strings.Index(s, header):]
-	if i := strings.Index(dec, "Needs your eye:"); i >= 0 {
-		dec = dec[:i]
-	}
 	// The approved item: the id, the verb, the decider, the decision
 	// time (UTC RFC3339, as stored), the item's line, the checked
 	// note.
@@ -1708,8 +1706,8 @@ func TestSummaryDecidedForYou(t *testing.T) {
 	if strings.Contains(dec, "db.host") {
 		t.Fatalf("the user-decided item is listed under the decided section:\n%s", dec)
 	}
-	// The way to reverse.
-	wantReverse := "To reverse one, record the previous version again (memorai record history shows it); memorai undo comes in a later phase."
+	// The way to reverse: the undo (phase 4, task 4).
+	wantReverse := `To reverse one: memorai undo <id> --reason "<why>"`
 	if !strings.Contains(s, wantReverse) {
 		t.Fatalf("summary lacks the reversal line:\n%s", s)
 	}

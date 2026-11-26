@@ -87,6 +87,12 @@ type Item struct {
 	// (target "edge" items only; nil for every other target and for
 	// a hand-corrupted proposal).
 	Edge *edges.Edge
+	// Undone is true when the item's approval was undone (the
+	// undos table holds its id, phase 4, task 4). It is derived,
+	// never stored on the item row: the queries that list decided
+	// items (DecidedByOthers, DoneAlone) join the undos table and
+	// set it, so their lines can carry the (undone) mark.
+	Undone bool
 }
 
 // itemColumns is the column list every review_items scan shares; the
@@ -99,18 +105,10 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-// scanItem scans one review_items row into an Item, decoding the
-// proposal column back into a facts.Fact (fact items), an
-// edges.Edge (edge items) or a records.Record (record items).
-func scanItem(s rowScanner) (Item, error) {
-	var it Item
-	var proposal string
-	if err := s.Scan(&it.ID, &it.Kind, &it.FactKey, &proposal, &it.BaseValue, &it.Proposer,
-		&it.CreatedAt, &it.State, &it.DecidedBy, &it.DecidedAt, &it.Checked,
-		&it.Target, &it.Scope, &it.BaseRow, &it.Batch,
-		&it.Bucket, &it.ResultTbl, &it.ResultRow); err != nil {
-		return Item{}, err
-	}
+// decodeProposal decodes the proposal column of it back into a
+// facts.Fact (fact items), an edges.Edge (edge items) or a
+// records.Record (record items).
+func decodeProposal(it Item, proposal string) (Item, error) {
 	switch it.Target {
 	case "fact":
 		if err := json.Unmarshal([]byte(proposal), &it.Proposal); err != nil {
@@ -128,6 +126,38 @@ func scanItem(s rowScanner) (Item, error) {
 		}
 	}
 	return it, nil
+}
+
+// scanItem scans one review_items row into an Item, decoding the
+// proposal column back into a facts.Fact (fact items), an
+// edges.Edge (edge items) or a records.Record (record items).
+func scanItem(s rowScanner) (Item, error) {
+	var it Item
+	var proposal string
+	if err := s.Scan(&it.ID, &it.Kind, &it.FactKey, &proposal, &it.BaseValue, &it.Proposer,
+		&it.CreatedAt, &it.State, &it.DecidedBy, &it.DecidedAt, &it.Checked,
+		&it.Target, &it.Scope, &it.BaseRow, &it.Batch,
+		&it.Bucket, &it.ResultTbl, &it.ResultRow); err != nil {
+		return Item{}, err
+	}
+	return decodeProposal(it, proposal)
+}
+
+// scanItemUndone scans the decided-item variant: itemColumns plus
+// the undos-table EXISTS as a 19th column, which sets the derived
+// Undone field the lines render as the (undone) mark.
+func scanItemUndone(s rowScanner) (Item, error) {
+	var it Item
+	var proposal string
+	var undone bool
+	if err := s.Scan(&it.ID, &it.Kind, &it.FactKey, &proposal, &it.BaseValue, &it.Proposer,
+		&it.CreatedAt, &it.State, &it.DecidedBy, &it.DecidedAt, &it.Checked,
+		&it.Target, &it.Scope, &it.BaseRow, &it.Batch,
+		&it.Bucket, &it.ResultTbl, &it.ResultRow, &undone); err != nil {
+		return Item{}, err
+	}
+	it.Undone = undone
+	return decodeProposal(it, proposal)
 }
 
 // itemJSON is the JSON shape of a review_items row in audit
@@ -1677,18 +1707,20 @@ func minedDecisionEvent(tx *sql.Tx, actor string, itemID int64, state string) (*
 	}, nil
 }
 
-// Line is the one-line summary of a review item for the CLI and the
-// MCP pending report: the approval ID, the proposed change and the
-// evidence summary it was proposed with. Fact items keep the phase-0
-// form; edge items show the change they propose in one line —
-// up -> down (relation); record items carry the proposer's client
-// name and the scope, which the decider needs to know (design §6).
-// The text, the value, the proposer and the summary go through
-// secrets.Redact: the line is shown to agents. An edge item's ends
-// render with the repos' logical names from rs (the caller's
-// repos.Load) — the human reviewing the queue reads names, not the
-// 40-hex identity; ends that do not resolve keep it.
-func Line(it Item, rs map[string]repos.Repo) string {
+// lineBody is the one-line body of a review item without the
+// (undone) mark: Line, DecidedLine and DoneAloneLine build their
+// lines from it and each appends the mark when the item's approval
+// was undone. The approval ID, the proposed change and the evidence
+// summary it was proposed with: fact items keep the phase-0 form;
+// edge items show the change they propose in one line — up -> down
+// (relation); record items carry the proposer's client name and the
+// scope, which the decider needs to know (design §6). The text, the
+// value, the proposer and the summary go through secrets.Redact: the
+// line is shown to agents. An edge item's ends render with the
+// repos' logical names from rs (the caller's repos.Load) — the human
+// reviewing the queue reads names, not the 40-hex identity; ends
+// that do not resolve keep it.
+func lineBody(it Item, rs map[string]repos.Repo) string {
 	if it.Target == "fact" {
 		summary := ""
 		if len(it.Proposal.Evidence) > 0 {
@@ -1714,22 +1746,40 @@ func Line(it Item, rs map[string]repos.Repo) string {
 		secrets.Redact(it.Proposer), it.Scope, secrets.Redact(summary))
 }
 
+// Line is the one-line summary of a review item for the CLI and the
+// MCP pending report: lineBody, with the (undone) mark when the
+// item's approval was undone (the queries that set Item.Undone are
+// the decided-item lists; an open item is never undone).
+func Line(it Item, rs map[string]repos.Repo) string {
+	line := lineBody(it, rs)
+	if it.Undone {
+		line += " (undone)"
+	}
+	return line
+}
+
 // DecidedByOthers returns the items decided in the window —
-// decided_at at or after since — by someone other than the user
-// (phase 1, task 8): the reviewer agent's decisions are reported to
-// the user, the user's own are not. Newest first; open items are
-// never listed.
+// decided_at at or after since — by someone other than the user or
+// the policy (phase 1, task 8, phase 4, task 5): the reviewer
+// agent's decisions are reported to the user, the user's own are
+// not, and the changes the ledger applied alone are not — they have
+// their own section (DoneAlone). Newest first; open items are never
+// listed. The undos-table EXISTS sets the derived Undone field: an
+// undone decision is still reported, marked.
 func DecidedByOthers(d *db.DB, since time.Time) ([]Item, error) {
 	rows, err := d.SQL().Query(
-		`SELECT ` + itemColumns + ` FROM review_items ` +
-			`WHERE state IN ('approved','rejected') AND decided_by != 'user' ORDER BY id DESC`)
+		`SELECT ` + itemColumns + `, ` +
+			`EXISTS(SELECT 1 FROM undos WHERE undos.item_id = review_items.id) ` +
+			`FROM review_items ` +
+			`WHERE state IN ('approved','rejected') AND decided_by NOT IN ('user','policy') ` +
+			`ORDER BY id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("memorai: list decided review items: %w", err)
 	}
 	defer rows.Close()
 	var out []Item
 	for rows.Next() {
-		it, err := scanItem(rows)
+		it, err := scanItemUndone(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -1744,19 +1794,195 @@ func DecidedByOthers(d *db.DB, since time.Time) ([]Item, error) {
 	return out, rows.Err()
 }
 
+// DoneAlone returns the changes the ledger applied alone — the items
+// the policy decided by itself that wrote a row (result_tbl not
+// "none": a no-op approval is not a change) — decided at or after
+// since, newest first. With scopes nil (the summary) every store
+// change is listed; with scopes named (the brief) a record or fact
+// is visible when its scope is named and an edge when one of its
+// ends' repos is named — a global-only brief sees no edge, because
+// an edge belongs to the repos its ends name. An approval the undo
+// took back keeps its row: the undos-table EXISTS sets the derived
+// Undone field the line renders as the (undone) mark.
+func DoneAlone(d *db.DB, since time.Time, scopes []string) ([]Item, error) {
+	rows, err := d.SQL().Query(
+		`SELECT ` + itemColumns + `, ` +
+			`EXISTS(SELECT 1 FROM undos WHERE undos.item_id = review_items.id) ` +
+			`FROM review_items ` +
+			`WHERE state='approved' AND decided_by='policy' AND result_tbl != 'none' ` +
+			`ORDER BY id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: list the alone-applied items: %w", err)
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		it, err := scanItemUndone(rows)
+		if err != nil {
+			return nil, err
+		}
+		decided, err := time.Parse(time.RFC3339, it.DecidedAt)
+		if err != nil {
+			continue
+		}
+		if decided.Before(since) {
+			continue
+		}
+		if scopes != nil && !doneAloneVisible(it, scopes) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// doneAloneVisible reports whether the alone-applied item it is in
+// the named scopes: a record or fact by its own scope, an edge by
+// one of its ends' repos — the ends store the bare repo identity,
+// the scopes carry it as repo:<identity> (the global-only brief sees
+// no edge).
+func doneAloneVisible(it Item, scopes []string) bool {
+	if it.Target == "edge" {
+		if it.Edge == nil {
+			return false
+		}
+		up := "repo:" + it.Edge.Up.Repo
+		down := "repo:" + it.Edge.Down.Repo
+		for _, sc := range scopes {
+			if sc == up || sc == down {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sc := range scopes {
+		if it.Scope == sc {
+			return true
+		}
+	}
+	return false
+}
+
+// DoneAloneLine is one line of the "Done alone:" section: the
+// item's id, the old -> new values — (new) where the change wrote a
+// first row, the base row's text or note where it superseded, and
+// for a same-text record change the first differing field, reason
+// over outcome over conditions over question — the evidence summary
+// the item was proposed with, and the rule that allowed it (the
+// checked note). Every field goes through secrets.Redact (the store
+// can be edited by hand); an undone item carries the mark. The q is
+// the read handle the caller passes: the base row is read through
+// it, and a base row the store lost is an error, not a guess.
+func DoneAloneLine(q facts.Querier, it Item, rs map[string]repos.Repo) (string, error) {
+	mid, err := doneAloneMid(q, it, rs)
+	if err != nil {
+		return "", err
+	}
+	summary := ""
+	switch it.Target {
+	case "fact":
+		if len(it.Proposal.Evidence) > 0 {
+			summary = it.Proposal.Evidence[0].Summary
+		}
+	case "edge":
+		if it.Edge != nil && len(it.Edge.Evidence) > 0 {
+			summary = it.Edge.Evidence[0].Summary
+		}
+	default:
+		if len(it.Record.Evidence) > 0 {
+			summary = it.Record.Evidence[0].Summary
+		}
+	}
+	line := fmt.Sprintf("%s-%d %s (%s) [%s]",
+		it.Target, it.ID, mid, secrets.Redact(summary), secrets.Redact(it.Checked))
+	if it.Undone {
+		line += " (undone)"
+	}
+	return line, nil
+}
+
+// doneAloneMid renders the old -> new middle of a DoneAloneLine
+// line, redacted: (new) -> the new text for a first row, old -> new
+// for a superseded one, and <field>: old -> new for a record change
+// that kept its text and moved one of the other fields.
+func doneAloneMid(q facts.Querier, it Item, rs map[string]repos.Repo) (string, error) {
+	switch it.Target {
+	case "fact":
+		old := it.BaseValue
+		if old == "" {
+			old = "(new)"
+		}
+		return fmt.Sprintf("%s -> %s", secrets.Redact(old), secrets.Redact(it.Proposal.Value)), nil
+	case "edge":
+		if it.Edge == nil {
+			return "", fmt.Errorf("memorai: edge item %d carries no edge proposal", it.ID)
+		}
+		old := "(new)"
+		if it.BaseRow != 0 {
+			var note string
+			if err := q.QueryRow(`SELECT note FROM edges WHERE row=?`, it.BaseRow).Scan(&note); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return "", fmt.Errorf("memorai: the base edge row of item %d is gone", it.ID)
+				}
+				return "", fmt.Errorf("memorai: read the base edge of item %d: %w", it.ID, err)
+			}
+			if note != "" {
+				old = note
+			}
+		}
+		nw := it.Edge.Up.String(rs) + " -> " + it.Edge.Down.String(rs) + " (" + it.Edge.Relation + ")"
+		if it.Edge.Note != "" {
+			nw += " (note: " + it.Edge.Note + ")"
+		}
+		return fmt.Sprintf("%s -> %s", secrets.Redact(old), secrets.Redact(nw)), nil
+	default:
+		if it.BaseRow == 0 {
+			return fmt.Sprintf("(new) -> %s", secrets.Redact(it.Record.Text)), nil
+		}
+		var baseText, question, reason, outcome, conditions string
+		if err := q.QueryRow(
+			`SELECT text, question, reason, outcome, conditions FROM records WHERE row=?`,
+			it.BaseRow).Scan(&baseText, &question, &reason, &outcome, &conditions); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", fmt.Errorf("memorai: the base record row of item %d is gone", it.ID)
+			}
+			return "", fmt.Errorf("memorai: read the base record of item %d: %w", it.ID, err)
+		}
+		if baseText != it.Record.Text {
+			return fmt.Sprintf("%s -> %s", secrets.Redact(baseText), secrets.Redact(it.Record.Text)), nil
+		}
+		for _, f := range [][3]string{
+			{"reason", reason, it.Record.Reason},
+			{"outcome", outcome, it.Record.Outcome},
+			{"conditions", conditions, it.Record.Conditions},
+			{"question", question, it.Record.Question},
+		} {
+			if f[1] != f[2] {
+				return fmt.Sprintf("%s: %s -> %s", f[0], secrets.Redact(f[1]), secrets.Redact(f[2])), nil
+			}
+		}
+		return fmt.Sprintf("%s -> %s", secrets.Redact(baseText), secrets.Redact(it.Record.Text)), nil
+	}
+}
+
 // DecidedLine is one line of the summary's and the brief's
 // "Decided for you by the reviewer agent:" section: the item's id,
 // the verb, the decider, the stored decision time, the item's own
-// line, and the checked note. Every field goes through
-// secrets.Redact (the store can be edited by hand).
+// line, the checked note, and the (undone) mark when the undo took
+// the decision back. Every field goes through secrets.Redact (the
+// store can be edited by hand).
 func DecidedLine(it Item, rs map[string]repos.Repo) string {
 	verb := "approved"
 	if it.State == "rejected" {
 		verb = "rejected"
 	}
-	return fmt.Sprintf("%s-%d %s by %s at %s: %s — checked: %s",
+	line := fmt.Sprintf("%s-%d %s by %s at %s: %s — checked: %s",
 		it.Target, it.ID, verb, secrets.Redact(it.DecidedBy), secrets.Redact(it.DecidedAt),
-		Line(it, rs), secrets.Redact(it.Checked))
+		lineBody(it, rs), secrets.Redact(it.Checked))
+	if it.Undone {
+		line += " (undone)"
+	}
+	return line
 }
 
 // Detail renders the review item in full: the Line header, every

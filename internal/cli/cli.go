@@ -1738,27 +1738,30 @@ func runImpact(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	return 0
 }
 
-// decidedCap caps the summary's decided section: a busy week must
-// not flood the summary, and --all reaches the rest.
+// decidedCap caps the summary's Done alone and decided sections: a
+// busy week must not flood the summary, and --all reaches the rest.
 const decidedCap = 20
 
-// runSummary reports the memory that changed in the window — the
-// records and facts created or superseded, one line each from the
-// audit table, newest first — then, under "Decided for you by the
-// reviewer agent:", the items the reviewer agent decided in the
-// window, with the way to reverse one (the section caps at 20
-// lines; --all lifts the cap), and the mined decisions reduced to
-// one count line per decider, and, under "Needs your eye:", one line
+// runSummary reports what needs the user and what happened while the
+// user was away, in this order: under "Needs your eye:", one line
 // per flagged mine batch (design §7: a falling confirmation rate
 // stops promotion from the batch until the user reviews it) and
-// every open review item older than review_max_age_days: the queue
-// must not pile up silently, and a decision made while the user was
-// away must be seen (design §6). Quiet when there is nothing to
-// report, like check when everything is in sync.
+// every open review item older than review_max_age_days — the queue
+// must not pile up silently; under "Done alone:", the changes the
+// ledger applied alone by policy in the window, each with its
+// old -> new values and the rule that allowed it (caps at 20 lines;
+// --all lifts the cap); the records and facts created or superseded
+// in the window, one line each from the audit table, newest first;
+// then, under "Decided for you by the reviewer agent:", the items
+// the reviewer agent decided in the window (the policy's own changes
+// are the Done alone section, not the reviewer's), with the way to
+// reverse one — memorai undo — and the mined decisions reduced to
+// one count line per decider; and the doctor's line, which always
+// prints.
 func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("summary", stderr)
 	days := fs.Int("days", 7, "the window in days (default 7)")
-	all := fs.Bool("all", false, "do not cap the decided section at 20 lines")
+	all := fs.Bool("all", false, "do not cap the Done alone and decided sections at 20 lines")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 0 {
 		return usageErr(stderr, "usage: memorai summary [--days N] [--all]")
@@ -1778,66 +1781,6 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		return fail(err, stderr)
 	}
 	since := now.AddDate(0, 0, -*days).UTC()
-	rows, err := d.SQL().Query(
-		`SELECT at, op, tbl, after FROM audit ` +
-			`WHERE tbl IN ('facts','records') AND op IN ('set','supersede') ORDER BY id DESC`)
-	if err != nil {
-		return fail(err, stderr)
-	}
-	for rows.Next() {
-		var at, op, tbl, after string
-		if err := rows.Scan(&at, &op, &tbl, &after); err != nil {
-			rows.Close()
-			return fail(err, stderr)
-		}
-		when, err := time.Parse(time.RFC3339Nano, at)
-		if err != nil {
-			continue
-		}
-		if when.Before(since) {
-			break // newest first: past the window
-		}
-		fmt.Fprintln(stdout, summaryLine(at, op, tbl, after))
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fail(err, stderr)
-	}
-	// What the reviewer agent decided for the user in the window
-	// (design §6, task 8): the decisions are made while the user is
-	// away, and the user must see them, with the way to reverse one.
-	// Items the user decided are not reported (they are the user's
-	// own). The mined items do not list out: the count lines (phase
-	// 2, task 3). The section caps at 20 lines, the rest named by
-	// the more line; --all lifts the cap.
-	decided, err := review.DecidedByOthers(d, since)
-	if err != nil {
-		return fail(err, stderr)
-	}
-	var listed []review.Item
-	for _, it := range decided {
-		if !review.IsMachineProposer(it.Proposer) {
-			listed = append(listed, it)
-		}
-	}
-	minedLines := review.MinedDecisionLines(decided)
-	if len(listed) > 0 || len(minedLines) > 0 {
-		fmt.Fprintln(stdout, "Decided for you by the reviewer agent:")
-		shown := listed
-		if !*all && len(shown) > decidedCap {
-			shown = shown[:decidedCap]
-		}
-		for i := range shown {
-			fmt.Fprintln(stdout, review.DecidedLine(shown[i], rs))
-		}
-		if !*all && len(listed) > decidedCap {
-			fmt.Fprintf(stdout, "… %d more (memorai summary --all)\n", len(listed)-decidedCap)
-		}
-		for _, l := range minedLines {
-			fmt.Fprintln(stdout, l)
-		}
-		fmt.Fprintln(stdout, "To reverse one, record the previous version again (memorai record history shows it); memorai undo comes in a later phase.")
-	}
 	// The flagged mine batches (phase 3, task 5, design §7): one
 	// line per flagged, not-cleared batch at the top of the section —
 	// a falling confirmation rate stops promotion from the batch
@@ -1880,6 +1823,97 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		for i := range old {
 			fmt.Fprintln(stdout, review.Line(old[i], rs))
 		}
+	}
+	// The changes the ledger applied alone by policy in the window
+	// (phase 4, task 5, spec §6): the user is told what was done
+	// without them, each with the rule that allowed it — the
+	// section caps at 20 lines, the rest named by the more line;
+	// --all lifts the cap.
+	done, err := review.DoneAlone(d, since, nil)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if len(done) > 0 {
+		fmt.Fprintln(stdout, "Done alone:")
+		shown := done
+		if !*all && len(shown) > decidedCap {
+			shown = shown[:decidedCap]
+		}
+		for i := range shown {
+			line, err := review.DoneAloneLine(d.SQL(), shown[i], rs)
+			if err != nil {
+				return fail(err, stderr)
+			}
+			fmt.Fprintln(stdout, line)
+		}
+		if !*all && len(done) > decidedCap {
+			fmt.Fprintf(stdout, "… %d more (memorai summary --all)\n", len(done)-decidedCap)
+		}
+	}
+	// The memory that changed in the window: the records and facts
+	// created or superseded, one line each from the audit table,
+	// newest first.
+	rows, err := d.SQL().Query(
+		`SELECT at, op, tbl, after FROM audit ` +
+			`WHERE tbl IN ('facts','records') AND op IN ('set','supersede') ORDER BY id DESC`)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	for rows.Next() {
+		var at, op, tbl, after string
+		if err := rows.Scan(&at, &op, &tbl, &after); err != nil {
+			rows.Close()
+			return fail(err, stderr)
+		}
+		when, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			continue
+		}
+		if when.Before(since) {
+			break // newest first: past the window
+		}
+		fmt.Fprintln(stdout, summaryLine(at, op, tbl, after))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fail(err, stderr)
+	}
+	// What the reviewer agent decided for the user in the window
+	// (design §6, task 8): the decisions are made while the user is
+	// away, and the user must see them, with the way to reverse one
+	// — memorai undo (phase 4, task 4). Items the user decided are
+	// not reported (they are the user's own), and neither are the
+	// policy's own changes (they are the Done alone section). The
+	// mined items do not list out: the count lines (phase 2, task
+	// 3). The section caps at 20 lines, the rest named by the more
+	// line; --all lifts the cap.
+	decided, err := review.DecidedByOthers(d, since)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	var listed []review.Item
+	for _, it := range decided {
+		if !review.IsMachineProposer(it.Proposer) {
+			listed = append(listed, it)
+		}
+	}
+	minedLines := review.MinedDecisionLines(decided)
+	if len(listed) > 0 || len(minedLines) > 0 {
+		fmt.Fprintln(stdout, "Decided for you by the reviewer agent:")
+		shown := listed
+		if !*all && len(shown) > decidedCap {
+			shown = shown[:decidedCap]
+		}
+		for i := range shown {
+			fmt.Fprintln(stdout, review.DecidedLine(shown[i], rs))
+		}
+		if !*all && len(listed) > decidedCap {
+			fmt.Fprintf(stdout, "… %d more (memorai summary --all)\n", len(listed)-decidedCap)
+		}
+		for _, l := range minedLines {
+			fmt.Fprintln(stdout, l)
+		}
+		fmt.Fprintln(stdout, `To reverse one: memorai undo <id> --reason "<why>"`)
 	}
 	// The doctor's line: when the store was last rescanned with the
 	// current secret rules (phase 2, task 7, design §8).

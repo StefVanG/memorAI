@@ -6,11 +6,14 @@ private local database, reports every registered copy that has
 drifted from it, and lets you (not an agent) decide what to do with
 agent-proposed values.
 
-**Status: design phases 0–3 and 5 of [`docs/design.md`](docs/design.md)
+**Status: design phases 0–5 of [`docs/design.md`](docs/design.md)
 complete** (phase 3 with awareness of the code — the **Awareness
-(`impact`)** below — and phase 5 with the optional model mining —
-the **Model (optional)** and **Batch quality** below;
-phase 4 is next) — the store is SQLite with a transactional audit,
+(`impact`)** below — phase 4 with the autonomy ledger: the
+`ledger` and `undo` commands, the done-alone lines in `summary`
+and `brief`, and the ledger config keys in **Data home and
+configuration** — and phase 5 with the optional model mining — the
+**Model (optional)** and **Batch quality** below; phase 6 is next)
+— the store is SQLite with a transactional audit,
 the read-only history adapters report on agent sessions
 (docs/history-formats.md), records
 — notes, decisions, lessons and rules — are written from the CLI and
@@ -177,12 +180,14 @@ memorai pending [--mined]
 memorai show <id>
 memorai approve <id>
 memorai reject <id>
+memorai undo <id> --reason <text>
 memorai retract <kind> <key> --reason <text> [--repo <path>]
 memorai query <text> [--repo <path>]
 memorai brief [--repo <path>]
 memorai picture [--repo <path>] [<path>...]
 memorai picture update [--repo <path>]
 memorai summary [--days N] [--all]
+memorai ledger [--all]
 memorai unattended [until <HH:MM> | off]
 memorai session-start
 memorai mcp
@@ -264,6 +269,21 @@ memorai restore --check
   replace rendered the same way (or `replaces: nothing (new)`); the
   output is redacted. `approve` and `reject` are human-only at the
   CLI.
+- `undo <id> --reason <text>` reverses an approved change while it
+  is still current: a new fact or record is retracted, a changed
+  one is stored again at its previous row (value and evidence), an
+  approved retraction is stored back to the retracted row, and an
+  edge is retracted with the edge it superseded stored again. The
+  compensation, the `undos` row and a lesson queued for review
+  (proposer `memorai-undo`, floored — it never applies alone)
+  commit in one transaction, and every restored row's evidence is
+  printed with its resolved status. The reason is required, must
+  not match a secret pattern, and is stored with the undo and the
+  lesson; a refusal — not approved, already undone, changed
+  nothing, or no longer current — commits nothing. The undo costs
+  the item's ledger bucket its autonomy: the clean count resets
+  and a cooldown of `cooldown_days` runs before its approvals
+  count again (the **approval model** below).
 - `query` answers a question from the stored memory: an exact key
   match over facts and records first, then the full-text records
   search and the fact keys and values (case-insensitive), at most 10
@@ -276,27 +296,45 @@ memorai restore --check
 - `brief` prints the standing memory of the scope: the current rules,
   then the current decisions (newest first, at most 20) and lessons
   (at most 10), each as `- <key>: <text> [<evidence citation>]` — a
-  lesson's line is `- <key>: <tried> → <outcome> [<citation>]` — then
-  what the reviewer agent decided for you in the last 7 days (the
-  approval model, below; the mined ones reduced to a count line per
-  decider), plus the two pending counts, each printed only when
-  non-zero: `Pending review: <n>` for your queue and `Mined
-  candidates with the reviewer agent: <n>` for the mined queue. It is
-  bounded in bytes (8192 by default); a brief that does not fit ends
-  with `… more: run memorai query`.
-- `summary [--days N]` (default 7) reports the memory changes of the
-  window — one line per fact set and per record set or supersede,
-  from the audit table — then, under `Decided for you by the
-  reviewer agent:`, the items the reviewer agent approved or rejected
-  in the window (the decider, the decision time, the checked note,
-  and the way to reverse one), with the mined decisions reduced to a
-  count line per decider (`mined: <a> approved, <r> rejected by
-  <agent>`) and the section capped at 20 lines — `--all` lifts the
-  cap — and, under `Needs your eye:`, one line per flagged mine
-  batch (the hold from **Batch quality**, with the `mine clear`
-  command to lift it) and the open review items older than
-  `review_max_age_days`: a queue that has been waiting gets your
-  attention instead of piling up silently.
+  lesson's line is `- <key>: <tried> → <outcome> [<citation>]` — then,
+  under `Done alone (memorai summary):`, the changes the ledger
+  applied alone by policy in the last 7 days, each with its
+  old -> new values and the rule that allowed it (capped at 20
+  lines, the rest named by a more line), then what the reviewer
+  agent decided for you in the last 7 days (the approval model,
+  below; the mined ones reduced to a count line per decider), plus
+  the two pending counts, each printed only when non-zero:
+  `Pending review: <n>` for your queue and `Mined candidates with
+  the reviewer agent: <n>` for the mined queue. It is bounded in
+  bytes (8192 by default); a brief that does not fit ends with
+  `… more: run memorai query`.
+- `summary [--days N]` (default 7) reports the window, top to
+  bottom: under `Needs your eye:`, one line per flagged mine batch
+  (the hold from **Batch quality**, with the `mine clear` command
+  to lift it) and the open review items older than
+  `review_max_age_days` — a queue that has been waiting gets your
+  attention instead of piling up silently; under `Done alone:`, the
+  changes the ledger applied alone by policy in the window, each
+  with its old -> new values and the rule that allowed it (capped
+  at 20 lines, the rest named by a more line); then the memory that
+  changed in the window — one line per fact set and per record set
+  or supersede, from the audit table, newest first; then, under
+  `Decided for you by the reviewer agent:`, the items the reviewer
+  agent approved or rejected in the window (the decider, the
+  decision time, the checked note; the ledger's own changes are the
+  Done alone section, not the reviewer's), with the mined decisions
+  reduced to a count line per decider (`mined: <a> approved,
+  <r> rejected by <agent>`) and the way to reverse one
+  (`memorai undo <id> --reason "<why>"`). `--all` lifts the 20-line
+  caps on the Done alone and decided sections. The report ends with
+  the doctor's line (the store's last secret rescan).
+- `ledger [--all]` prints the autonomy ledger (the approval model,
+  below): one line per bucket with a decided item — the level
+  (`ask`, `trial` or `auto`) and the bucket's clean approvals over
+  what it still needs to graduate — plus, when set, the last reset,
+  the cooldown end and the floor that holds the bucket at ask.
+  `--all` lists every bucket with an item, the open ones included.
+  A store with no decided buckets prints nothing.
 - `unattended [until <HH:MM> | off]` switches unattended mode on or
   off: while it is on, the client named in `reviewer_agent` may
   decide review items (the approval model, below). `until 23:00`
@@ -653,13 +691,16 @@ inside one.
   (only current, scoped rules — never a superseded one), then the
   current decisions (newest first, at most 20) and lessons (at most
   10), each line carrying its first evidence summary in brackets as
-  the citation, then what the reviewer agent decided for you in the
-  last 7 days (the approval model, below; the mined ones reduced to
-  a count line per decider), then the two pending counts, each
-  printed only when non-zero: `Pending review: <n>` and `Mined
-  candidates with the reviewer agent: <n>`. It is capped in bytes;
-  what the cap cut stays reachable
-  through `memorai query`.
+  the citation, then, under `Done alone (memorai summary):`, the
+  changes the ledger applied alone by policy in the last 7 days in
+  the brief's own scopes (at most 20 lines, the rest named by a more
+  line; quiet when there are none), then what the reviewer agent
+  decided for you in the last 7 days (the approval model, below; the
+  mined ones reduced to a count line per decider), then the two
+  pending counts, each printed only when non-zero: `Pending review:
+  <n>` and `Mined candidates with the reviewer agent: <n>`. It is
+  capped in bytes; what the cap cut stays reachable through
+  `memorai query`.
 - **Rules in the MCP instructions.** The MCP server's initialize
   response carries a fixed preamble — call `memorai_brief` at the
   start of a session and `memorai_query` before answering from
@@ -667,11 +708,16 @@ inside one.
   plus the current in-scope rules with their citation, capped at
   4096 bytes. A rule that does not fit is left out, never truncated;
   `memorai_brief` carries the rest.
-- **Summary.** `memorai summary` (default: the last 7 days) reports
-  what changed in the window, one line per change from the audit
-  table, then the items the reviewer agent decided for you under
-  `Decided for you by the reviewer agent:`, then the open review
-  items older than `review_max_age_days` under `Needs your eye:`.
+- **Summary.** `memorai summary` (default: the last 7 days) reports,
+  top to bottom: the flagged mine batches and the open review items
+  older than `review_max_age_days` under `Needs your eye:`, the
+  changes the ledger applied alone by policy under `Done alone:`
+  (each with its old -> new values and the rule that allowed it),
+  what changed in the window one line per change from the audit
+  table, and the items the reviewer agent decided for you under
+  `Decided for you by the reviewer agent:` — with the way to
+  reverse one, `memorai undo <id> --reason "<why>"`. `--all` lifts
+  the 20-line caps on the Done alone and decided sections.
 
 Every line these surfaces print goes through the secret redaction:
 a hand-edited store cannot leak through them.
@@ -866,8 +912,8 @@ checked.
 What the reviewer agent decides is not hidden from you: `memorai
 summary` reports every item it approved or rejected in the window
 under `Decided for you by the reviewer agent:` — the decider, the
-decision time, the checked note, and the way to reverse one (record
-the previous version again; `memorai record history` shows it). The
+decision time, the checked note — and closes the section with the
+way to reverse one: `memorai undo <id> --reason "<why>"`. The
 session-start brief carries the same section, inside its byte cap.
 
 The no-self-approval guarantee is a property of the recorded
@@ -901,8 +947,11 @@ serialised as always. It is never pushed.
 |---|---|
 | `roots` | Folders `repos scan` and `find` walk. `~` allowed. |
 | `skip` | Folders `repos scan` must not enter (the folder and everything below it); whole path components, so `~/code/vendor` keeps `~/code/ventures` in scope. `~` allowed. Default: empty. |
-| `live_config_dirs` | Folders treated as live configuration (a hard floor for any future autonomy). `~` allowed. |
-| `graduation_threshold` | Approvals a class needs before it may act without asking (default 10). |
+| `live_config_dirs` | Folders treated as live configuration: a change about a file under one is protected, and its ledger bucket is floored at the ask level forever (the protected-path hard floor). `~` allowed. |
+| `graduation_threshold` | The N the autonomy ledger graduates on: a bucket is `ask` under N clean approvals, `trial` from N, `auto` from 2N (default 10; a value below 1 turns the ledger off). |
+| `clean_window_days` | The window after an approval in which an undo of it still makes the approval not clean for the ledger (default 7; 0 keeps the default 7 days; a negative value is a config error). |
+| `cooldown_days` | How long a ledger bucket stays at the ask level after one of its auto-approved changes is undone: the undo costs the bucket its autonomy for the cooldown, it does not erase its history (default 7; 0 keeps the default 7 days; a negative value is a config error). |
+| `autonomy_floors` | The ledger buckets that never reach auto: each entry is `field=value`, field one of the seven bucket fields (`op`, `kind`, `source`, `scope`, `repo_class`, `sensitivity`, `proposer`); a bucket matching any entry is held at ask. The built-in floors (deletions, model output, mined items, undo lessons, protected paths, unknown repo roles, unknown labels) need no entry. An entry without a `=value` or with a field outside the seven is a config error (default: `kind=rule` — a rule is never auto-approved; a list that is absent or `null` keeps the default). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `history` | The agent-history roots `history survey` and `backfill` read: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
 | `mining_markers` | The marker phrases per kind (`rule`, `decision`, `correction`, `note`) the backfill matches in your user turns — a map of kind to a list of phrases. A kind you list replaces that kind's built-in phrases (the defaults, above); a kind you don't list keeps its built-ins. An unknown kind or an empty phrase is refused at config read. |

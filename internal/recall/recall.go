@@ -46,9 +46,15 @@ const instructionsMaxBytes = 4096
 const moreLine = "… more: run memorai query"
 
 // decidedWindowDays is how far back the brief's "Decided for you by
-// the reviewer agent:" section reaches (phase 1, task 8): the same
-// 7 days as the summary's default window.
+// the reviewer agent:" section and its "Done alone" section reach
+// (phase 1, task 8; phase 4, task 5): the same 7 days as the
+// summary's default window.
 const decidedWindowDays = 7
+
+// briefDoneCap caps the brief's "Done alone (memorai summary):"
+// section: a session-start report must not flood the agent's
+// context, and memorai summary reaches the rest.
+const briefDoneCap = 20
 
 // PreambleV1 is the preamble before the impact call was named (phase
 // 5, task 4): instruction files that still hold the old startup
@@ -329,13 +335,19 @@ func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Statu
 
 // Brief is the session-start report (design §3): the rules first,
 // then the current decisions (newest first, at most 20) and
-// lessons (newest first, at most 10), then what the reviewer agent
-// decided for the user in the last 7 days (DecidedByOthers — the
-// session-start brief says what happened while the agent was away,
-// the mined ones reduced to count lines), then the two pending
-// counts: the user's queue ("Pending review") and the mined
-// candidates that wait for the reviewer agent. Each line is the
-// short form "- <key>: <text> [<first evidence summary>]" — the
+// lessons (newest first, at most 10), then, under "Done alone
+// (memorai summary):", the changes the ledger applied alone by
+// policy in the last 7 days, scoped to the brief's own scopes — a
+// record or fact in its scope, an edge when one of its ends' repos
+// is in the scopes (a global-only brief sees no edge), at most 20
+// lines with a pointer to memorai summary (phase 4, task 5) — then
+// what the reviewer agent decided for the user in the last 7 days
+// (DecidedByOthers — the session-start brief says what happened
+// while the agent was away, the policy's own changes are the Done
+// alone section, the mined ones reduced to count lines), then the
+// two pending counts: the user's queue ("Pending review") and the
+// mined candidates that wait for the reviewer agent. Each line is
+// the short form "- <key>: <text> [<first evidence summary>]" — the
 // citation on the same line (design §4: only current, scoped rules
 // go into the brief, with citations). The output — headers, lines
 // and the more line — never exceeds maxBytes: a line is added only while there is still
@@ -378,6 +390,36 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 	addSection("Rules", rules)
 	addSection("Decisions", decisions)
 	addSection("Lessons", lessons)
+	// The changes the ledger applied alone by policy in the last 7
+	// days, scoped to this brief's own scopes (phase 4, task 5): the
+	// session-start report says what was done without the user, in
+	// the repos the brief is for. Capped at 20 lines, the rest
+	// reached through memorai summary; quiet when there are none.
+	done, err := review.DoneAlone(d, now.Add(-decidedWindowDays*24*time.Hour), scopes)
+	if err != nil {
+		return "", err
+	}
+	if len(done) > 0 {
+		rs, err := repos.Load(d)
+		if err != nil {
+			return "", err
+		}
+		all = append(all, "Done alone (memorai summary):")
+		shown := done
+		if len(shown) > briefDoneCap {
+			shown = shown[:briefDoneCap]
+		}
+		for i := range shown {
+			line, err := review.DoneAloneLine(d.SQL(), shown[i], rs)
+			if err != nil {
+				return "", err
+			}
+			all = append(all, line)
+		}
+		if len(done) > briefDoneCap {
+			all = append(all, fmt.Sprintf("… %d more (memorai summary)", len(done)-briefDoneCap))
+		}
+	}
 	decided, err := review.DecidedByOthers(d, now.Add(-decidedWindowDays*24*time.Hour))
 	if err != nil {
 		return "", err
