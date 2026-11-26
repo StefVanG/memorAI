@@ -203,7 +203,7 @@ func TestSummaryDoneAlone(t *testing.T) {
 			t.Fatalf("reviewer section lists the policy item %s:\n%s", id, dec)
 		}
 	}
-	if !strings.Contains(dec, `To reverse one: memorai undo <id> --reason "<why>"`) {
+	if !strings.Contains(dec, `To reverse an approval: memorai undo <id> --reason "<why>"`) {
 		t.Fatalf("reviewer section lacks the undo closing line:\n%s", dec)
 	}
 
@@ -265,17 +265,25 @@ func ledgerTestEnv(t *testing.T) (home string, cfg store.Config, docsID, siteID,
 	cfg.GraduationThreshold = 2
 	cfg.ReviewerAgent = "codex"
 	cfg.ReviewFallbackMinutes = 0
+	// A one-day clean window (the 7-day cooldown keeps its default):
+	// step 4's cooldown approvals must mature before the cooldown
+	// ends, which the equal defaults would not allow (review round
+	// 2, D5).
+	cfg.CleanWindowDays = 1
 	writeConfigFile(t, home, cfg)
 	return home, cfg, docsID, siteID, hostID
 }
 
 // TestAcceptanceLedger (phase 4, task 5, acceptance test 7, spec
 // §8): the whole ledger path on a synthetic home with the injected
-// clock — N=2, window 7 days: trial at two clean user approvals, the
-// reviewer agent deciding at once on trial, auto at four, the trust
-// not leaking to other buckets, the policy applying alone, the
-// summary and brief reporting it, the undo reverting it with the
-// ledger back at ask and cooling down, and the floors holding.
+// clock — N=2, one-day clean window (step 4's cooldown approvals must
+// mature inside the 7-day cooldown; review round 2, D5): trial at two
+// clean user approvals, the reviewer agent deciding at once on trial,
+// trial 3/4 before the fourth approval, auto at four, the trust not
+// leaking to other buckets, the policy applying alone, the summary
+// and brief reporting it, the undo reverting it with the ledger back
+// at ask and cooling down, the cooldown approvals contributing
+// nothing, and the floors holding.
 func TestAcceptanceLedger(t *testing.T) {
 	home, cfg, docsID, siteID, hostID := ledgerTestEnv(t)
 	d := openDB(t, home)
@@ -325,9 +333,17 @@ func TestAcceptanceLedger(t *testing.T) {
 	if err := review.Approve(d, "codex", "read the source", it3.ID, now1); err != nil {
 		t.Fatalf("Approve (third): %v", err)
 	}
+	// The third approval matures on its own, before the fourth is
+	// decided: three clean approvals hold the bucket at trial 3/4 —
+	// a graduation at three would not be caught otherwise (review
+	// round 2, D4).
+	now1b := now1.AddDate(0, 0, 7).Add(time.Hour)
+	if s := cliRunOut(t, []string{"ledger"}, now1b); !strings.Contains(s, "add|note|S3|repo|docs|normal|agent  trial  3/4") {
+		t.Fatalf("ledger does not show the docs bucket at trial 3/4:\n%s", s)
+	}
 	// One more makes four: auto.
-	cleanApproveNote(t, d, cfg, "acc.docs.4", docs, now1)
-	now2 := now1.AddDate(0, 0, 7).Add(time.Hour)
+	cleanApproveNote(t, d, cfg, "acc.docs.4", docs, now1b)
+	now2 := now1b.AddDate(0, 0, 7).Add(time.Hour)
 	if s := cliRunOut(t, []string{"ledger"}, now2); !strings.Contains(s, "add|note|S3|repo|docs|normal|agent  auto  4/4") {
 		t.Fatalf("ledger does not show the docs bucket at auto:\n%s", s)
 	}
@@ -395,6 +411,39 @@ func TestAcceptanceLedger(t *testing.T) {
 	if !strings.Contains(undone, "lesson queued: lesson-") {
 		t.Fatalf("undo output lacks the queued lesson:\n%s", undone)
 	}
+	// The undone key has no current record...
+	cur, err := records.Current(d, "note", []string{docs})
+	if err != nil {
+		t.Fatalf("records.Current: %v", err)
+	}
+	for i := range cur {
+		if cur[i].Key == "acc.docs.5" {
+			t.Fatalf("the undone note is still current:\n%s", cur[i].Text)
+		}
+	}
+	// ...and the lesson the undo queued is open in the queue —
+	// floored, for the reviewer agent (review round 2, D5).
+	open, err := review.Open(d)
+	if err != nil {
+		t.Fatalf("review.Open: %v", err)
+	}
+	lessonKey := "undo.note-" + strconv.FormatInt(it5.ID, 10)
+	lessonOpen := false
+	for i := range open {
+		if open[i].FactKey != lessonKey {
+			continue
+		}
+		lessonOpen = true
+		if open[i].Target != "lesson" {
+			t.Fatalf("the undo lesson's target = %q, want lesson", open[i].Target)
+		}
+		if open[i].Proposer != review.UndoProposer {
+			t.Fatalf("the undo lesson's proposer = %q, want %q", open[i].Proposer, review.UndoProposer)
+		}
+	}
+	if !lessonOpen {
+		t.Fatalf("the queued lesson %s is not open in the review queue", lessonKey)
+	}
 	// ...and the ledger shows docs back at ask with the cooldown.
 	led := cliRunOut(t, []string{"ledger"}, now2)
 	if want := "add|note|S3|repo|docs|normal|agent  ask  0/2"; !strings.Contains(led, want) {
@@ -413,6 +462,18 @@ func TestAcceptanceLedger(t *testing.T) {
 	}
 	if it6.State != "open" {
 		t.Fatalf("fresh docs note state %q, want open (the cooldown holds)", it6.State)
+	}
+	// Two more approvals made during the cooldown mature before it
+	// ends (the clean window is one day): the cooldown holds — they
+	// contribute nothing to the bucket, which stays at 0/ (review
+	// round 2, D5: a broken cooldown would let them graduate it to
+	// trial at two clean approvals).
+	coolAt := now2.AddDate(0, 0, 1)
+	cleanApproveNote(t, d, cfg, "acc.docs.7", docs, coolAt)
+	cleanApproveNote(t, d, cfg, "acc.docs.8", docs, coolAt)
+	coolCheck := now2.AddDate(0, 0, 3)
+	if s := cliRunOut(t, []string{"ledger"}, coolCheck); !strings.Contains(s, "add|note|S3|repo|docs|normal|agent  ask  0/2") {
+		t.Fatalf("ledger counts the cooldown approvals:\n%s", s)
 	}
 
 	// 5. The floors hold: a kind=rule bucket with four clean

@@ -300,14 +300,17 @@ memorai restore --check
   under `Done alone (memorai summary):`, the changes the ledger
   applied alone by policy in the last 7 days, each with its
   old -> new values and the rule that allowed it (capped at 20
-  lines, the rest named by a more line), then what the reviewer
-  agent decided for you in the last 7 days (the approval model,
-  below; the mined ones reduced to a count line per decider), plus
-  the two pending counts, each printed only when non-zero:
+  lines, the rest named by a pointer to `memorai summary --all`,
+  which lifts summary's own cap), then what the reviewer agent
+  decided for you in the last 7 days (the approval model, below;
+  the mined ones reduced to a count line per decider), plus the
+  two pending counts, each printed only when non-zero:
   `Pending review: <n>` for your queue and `Mined candidates with
   the reviewer agent: <n>` for the mined queue. It is bounded in
   bytes (8192 by default); a brief that does not fit ends with
-  `… more: run memorai query`.
+  `… more: run memorai query` — or, when the cut dropped a
+  Done-alone line, with the pointer to `memorai summary --all`,
+  kept within the budget.
 - `summary [--days N]` (default 7) reports the window, top to
   bottom: under `Needs your eye:`, one line per flagged mine batch
   (the hold from **Batch quality**, with the `mine clear` command
@@ -324,8 +327,9 @@ memorai restore --check
   decision time, the checked note; the ledger's own changes are the
   Done alone section, not the reviewer's), with the mined decisions
   reduced to a count line per decider (`mined: <a> approved,
-  <r> rejected by <agent>`) and the way to reverse one
-  (`memorai undo <id> --reason "<why>"`). `--all` lifts the 20-line
+  <r> rejected by <agent>`); when the section lists an approval it
+  closes with the way to reverse one (`To reverse an approval:
+  memorai undo <id> --reason "<why>"`). `--all` lifts the 20-line
   caps on the Done alone and decided sections. The report ends with
   the doctor's line (the store's last secret rescan).
 - `ledger [--all]` prints the autonomy ledger (the approval model,
@@ -899,6 +903,19 @@ queue, `memorai summary` reports what it approved and rejected
 (one count line per decider), and every decision is reversible the
 same way.
 
+The autonomy ledger extends the at-once decision to any class of
+change that has earned it, one bucket at a time (`memorai ledger`
+shows every bucket and its level). A bucket at `ask` follows the
+routing above. At `trial` (from N clean approvals, see
+`graduation_threshold`), the reviewer agent may decide a new
+proposal in the bucket at once — as with the mined candidates, and
+never one of its own — and its approvals keep counting. At `auto`
+(from 2N), a new proposal in the bucket is applied at once by the
+decider `policy`, the rule that allowed it kept as the item's
+checked note. A policy change is no secret: it is the `Done alone:`
+section of `memorai summary` and of the session briefs, and
+`memorai undo <id> --reason "<why>"` reverses it.
+
 `reviewer_agent` is empty by default: with it empty, no MCP client
 may decide anything — only you, through the CLI. For Codex the value
 is `codex-mcp-client`, the MCP client name its `initialize` reports
@@ -912,9 +929,11 @@ checked.
 What the reviewer agent decides is not hidden from you: `memorai
 summary` reports every item it approved or rejected in the window
 under `Decided for you by the reviewer agent:` — the decider, the
-decision time, the checked note — and closes the section with the
-way to reverse one: `memorai undo <id> --reason "<why>"`. The
-session-start brief carries the same section, inside its byte cap.
+decision time, the checked note — and, when the section lists an
+approval, closes it with the way to reverse one: `To reverse an
+approval: memorai undo <id> --reason "<why>"` (a section of
+rejections alone has nothing to reverse). The session-start brief
+carries the same section, inside its byte cap.
 
 The no-self-approval guarantee is a property of the recorded
 identity, not of the machine: any process with a shell can run
@@ -947,10 +966,10 @@ serialised as always. It is never pushed.
 |---|---|
 | `roots` | Folders `repos scan` and `find` walk. `~` allowed. |
 | `skip` | Folders `repos scan` must not enter (the folder and everything below it); whole path components, so `~/code/vendor` keeps `~/code/ventures` in scope. `~` allowed. Default: empty. |
-| `live_config_dirs` | Folders treated as live configuration: a change about a file under one is protected, and its ledger bucket is floored at the ask level forever (the protected-path hard floor). `~` allowed. |
+| `live_config_dirs` | Folders treated as live configuration: a change whose file-locating evidence (`repo_file` or `home_file`) points into one is protected, and its ledger bucket is floored at the ask level forever (the protected-path hard floor); evidence of any other kind does not locate a file. `~` allowed. |
 | `graduation_threshold` | The N the autonomy ledger graduates on: a bucket is `ask` under N clean approvals, `trial` from N, `auto` from 2N (default 10; a value below 1 turns the ledger off). |
-| `clean_window_days` | The window after an approval in which an undo of it still makes the approval not clean for the ledger (default 7; 0 turns the window off — an approval counts as clean at once; a negative value is a config error). |
-| `cooldown_days` | How long a ledger bucket stays at the ask level after one of its auto-approved changes is undone: the undo costs the bucket its autonomy for the cooldown, it does not erase its history (default 7; 0 means no cooldown — the bucket's approvals count at once; a negative value is a config error). |
+| `clean_window_days` | The minimum age of an approval for the ledger, and the time the row it wrote must stay current: it counts as clean only once it is at least this old and the row left the current view (a correction, or the undo that resets the bucket) no earlier than the end of the window (default 7; 0 counts an approval as clean at once; a negative value is a config error). |
+| `cooldown_days` | How long a ledger bucket stays at the ask level after an undo of one of its approved changes — any undo, whatever the decider: it resets the bucket and starts the cooldown, approvals made during it never count, even once mature, and the undo does not erase the bucket's history (default 7; 0 means no cooldown — approvals count from the reset at once; a negative value is a config error). |
 | `autonomy_floors` | The ledger buckets that never reach auto: each entry is `field=value`, field one of the seven bucket fields (`op`, `kind`, `source`, `scope`, `repo_class`, `sensitivity`, `proposer`); a bucket matching any entry is held at ask. The built-in floors (deletions, model output, mined items, undo lessons, protected paths, unknown repo roles, unknown labels) need no entry. An entry without a `=value`, with an empty value or with a field outside the seven is a config error, named by index (default: `kind=rule` — a rule is never auto-approved; a list that is absent or `null` keeps the default). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `history` | The agent-history roots `history survey` and `backfill` read: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |

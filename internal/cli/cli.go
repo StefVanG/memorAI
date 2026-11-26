@@ -1898,6 +1898,16 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		}
 	}
 	minedLines := review.MinedDecisionLines(decided)
+	// The undo reverses an approval: the closing line is printed
+	// only when the section represents one — listed item or mined
+	// count line (phase 4, review round 2, D9).
+	hasApproval := false
+	for _, it := range decided {
+		if it.State == "approved" {
+			hasApproval = true
+			break
+		}
+	}
 	if len(listed) > 0 || len(minedLines) > 0 {
 		fmt.Fprintln(stdout, "Decided for you by the reviewer agent:")
 		shown := listed
@@ -1913,7 +1923,9 @@ func runSummary(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		for _, l := range minedLines {
 			fmt.Fprintln(stdout, l)
 		}
-		fmt.Fprintln(stdout, `To reverse one: memorai undo <id> --reason "<why>"`)
+		if hasApproval {
+			fmt.Fprintln(stdout, `To reverse an approval: memorai undo <id> --reason "<why>"`)
+		}
 	}
 	// The doctor's line: when the store was last rescanned with the
 	// current secret rules (phase 2, task 7, design §8).

@@ -1276,9 +1276,15 @@ func MinedDecisionLines(items []Item) []string {
 }
 
 // Get returns the review item with the given ID. An unknown ID is an
-// error naming it.
+// error naming it. The undos-table EXISTS sets the derived Undone
+// field the same way the decided-item lists do, so the detail views
+// (memorai show, memorai_review_show) carry the (undone) mark
+// (phase 4, review round 2, D2).
 func Get(d *db.DB, id int64) (Item, error) {
-	it, err := scanItem(d.SQL().QueryRow(`SELECT `+itemColumns+` FROM review_items WHERE id=?`, id))
+	it, err := scanItemUndone(d.SQL().QueryRow(
+		`SELECT `+itemColumns+`, `+
+			`EXISTS(SELECT 1 FROM undos WHERE undos.item_id = review_items.id) `+
+			`FROM review_items WHERE id=?`, id))
 	if err == sql.ErrNoRows {
 		return Item{}, fmt.Errorf("memorai: no review item %d", id)
 	}
@@ -1763,7 +1769,8 @@ func lineBody(it Item, rs map[string]repos.Repo) string {
 // Line is the one-line summary of a review item for the CLI and the
 // MCP pending report: lineBody, with the (undone) mark when the
 // item's approval was undone (the queries that set Item.Undone are
-// the decided-item lists; an open item is never undone).
+// the decided-item lists and the detail lookup; an open item is
+// never undone).
 func Line(it Item, rs map[string]repos.Repo) string {
 	line := lineBody(it, rs)
 	if it.Undone {
@@ -1911,7 +1918,7 @@ func DoneAloneLine(q facts.Querier, it Item, rs map[string]repos.Repo) (string, 
 		}
 	}
 	line := fmt.Sprintf("%s-%d %s (%s) [%s]",
-		it.Target, it.ID, mid, secrets.Redact(summary), secrets.Redact(it.Checked))
+		secrets.Redact(it.Target), it.ID, mid, secrets.Redact(summary), secrets.Redact(it.Checked))
 	if it.Undone {
 		line += " (undone)"
 	}

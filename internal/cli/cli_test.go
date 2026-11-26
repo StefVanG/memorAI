@@ -1706,11 +1706,47 @@ func TestSummaryDecidedForYou(t *testing.T) {
 	if strings.Contains(dec, "db.host") {
 		t.Fatalf("the user-decided item is listed under the decided section:\n%s", dec)
 	}
-	// The way to reverse: the undo (phase 4, task 4).
-	wantReverse := `To reverse one: memorai undo <id> --reason "<why>"`
+	// The way to reverse: the undo (phase 4, task 4). The section
+	// lists an approval (the codex one), so the closing line is
+	// there (phase 4, review round 2, D9).
+	wantReverse := `To reverse an approval: memorai undo <id> --reason "<why>"`
 	if !strings.Contains(s, wantReverse) {
 		t.Fatalf("summary lacks the reversal line:\n%s", s)
 	}
+
+	// A section of rejections alone has nothing to reverse: no
+	// closing line (phase 4, review round 2, D9).
+	t.Run("rejections only", func(t *testing.T) {
+		home2 := t.TempDir()
+		t.Setenv("MEMORAI_HOME", home2)
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("init exited %d: %s", rc, errOut.String())
+		}
+		d2 := openDB(t, home2)
+		it, err := review.Propose(d2, store.Config{}, "mcp", facts.Fact{
+			Key: "only.rejected", Kind: "service", Value: "1", SourceClass: "S3",
+			Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+		}, now.Add(-time.Hour))
+		if err != nil {
+			t.Fatalf("review.Propose: %v", err)
+		}
+		if err := review.Reject(d2, "codex", "no evidence for the value", it.ID, now.Add(-30*time.Minute)); err != nil {
+			t.Fatalf("review.Reject: %v", err)
+		}
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"summary"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("summary exited %d: %s", rc, errOut.String())
+		}
+		s := out.String()
+		if !strings.Contains(s, "Decided for you by the reviewer agent:") {
+			t.Fatalf("summary lacks the decided section:\n%s", s)
+		}
+		if strings.Contains(s, wantReverse) {
+			t.Fatalf("a section of rejections alone carries the approval closing line:\n%s", s)
+		}
+	})
 }
 
 // resolvedBinary is the absolute path of the running test binary,
@@ -3115,5 +3151,105 @@ func TestCLIUndo(t *testing.T) {
 	errOut.Reset()
 	if rc := cli.Run([]string{"undo", id}, &out, &errOut, now); rc != 2 {
 		t.Fatalf("undo without --reason exited %d, want 2", rc)
+	}
+}
+
+// TestShowMarksUndone (phase 4, review round 2, D2): show — the CLI
+// and the MCP tool, both through review.GetByID — loads the undo
+// flag the same way the decided-item lists do, so an undone
+// item's header line ends with the (undone) mark.
+func TestShowMarksUndone(t *testing.T) {
+	home, _, now := mainEnv(t)
+	d := openDB(t, home)
+	var out, errOut bytes.Buffer
+
+	if rc := cli.Run([]string{"note", "show.undone", "version one"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("note exited %d: %s", rc, errOut.String())
+	}
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
+		Kind: "note", Key: "show.undone", Scope: "global", Text: "version two",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	id := "note-" + strconv.FormatInt(it.ID, 10)
+	if rc := cli.Run([]string{"approve", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"undo", id, "--reason", "back to version one"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("undo exited %d: %s", rc, errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"show", id}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("show exited %d: %s", rc, errOut.String())
+	}
+	first := strings.SplitN(out.String(), "\n", 2)[0]
+	if !strings.HasSuffix(first, "(undone)") {
+		t.Fatalf("show's header line lacks the (undone) mark:\n%s", out.String())
+	}
+}
+
+// TestSummaryDoneAloneRedactsTarget (phase 4, review round 2, D1):
+// a hand edit can put a secret in a review item's target; the Done
+// alone line redacts it like every other field, so a credential
+// never reaches the summary.
+func TestSummaryDoneAloneRedactsTarget(t *testing.T) {
+	home, repoPath, _ := mainEnv(t)
+	d := openDB(t, home)
+	setLedgerSince(t, d, "2026-01-01T00:00:00Z")
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.GraduationThreshold = 2
+	cfg.CleanWindowDays = 0
+	cfg.ReviewerAgent = "codex"
+	writeConfigFile(t, home, cfg)
+
+	now := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
+	repoID, err := repos.Identity(repoPath, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity: %v", err)
+	}
+	scope := "repo:" + repoID
+	seed := now.AddDate(0, 0, -8)
+	autoNoteBucket(t, d, cfg, "sum.red.", scope, seed, false)
+	it, err := review.ProposeRecord(d, cfg, "mcp", records.Record{
+		Kind: "note", Key: "sum.red.alone", Scope: scope, Text: "the redacted target note",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (alone): %v", err)
+	}
+	if it.State != "approved" || it.DecidedBy != "policy" {
+		t.Fatalf("alone note = %s/%s, want approved by policy", it.State, it.DecidedBy)
+	}
+	// A hand edit past the write checks: the target carries a
+	// url credential.
+	secret := "https://" + "user" + ":" + "pass" + "@example.invalid/"
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		if _, err := tx.Exec(`UPDATE review_items SET target=? WHERE id=?`, secret, it.ID); err != nil {
+			return nil, err
+		}
+		return []db.Event{{Actor: "test", Op: "hand-edit", Table: "review_items", RecordID: strconv.FormatInt(it.ID, 10)}}, nil
+	})
+	if err != nil {
+		t.Fatalf("hand-edit the target: %v", err)
+	}
+
+	s := cliRunOut(t, []string{"summary"}, now)
+	if strings.Contains(s, secret) {
+		t.Fatalf("the summary carries the credential:\n%s", s)
+	}
+	if want := "[hidden]-" + strconv.FormatInt(it.ID, 10) + " (new) -> the redacted target note"; !strings.Contains(s, want) {
+		t.Fatalf("the Done alone line does not redact the target:\n%s", s)
 	}
 }

@@ -340,7 +340,7 @@ func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Statu
 // policy in the last 7 days, scoped to the brief's own scopes — a
 // record or fact in its scope, an edge when one of its ends' repos
 // is in the scopes (a global-only brief sees no edge), at most 20
-// lines with a pointer to memorai summary (phase 4, task 5) — then
+// lines (phase 4, task 5) — then
 // what the reviewer agent decided for the user in the last 7 days
 // (DecidedByOthers — the session-start brief says what happened
 // while the agent was away, the policy's own changes are the Done
@@ -353,9 +353,10 @@ func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Statu
 // the short form "- <key>: <text> [<first evidence summary>]" — the
 // citation on the same line (design §4: only current, scoped rules
 // go into the brief, with citations). The output — headers, lines
-// and the more line — never exceeds maxBytes: a line is added only while there is still
-// room for it and for the more line, and the more line is appended
-// when the cap cut anything.
+// and the overflow pointer — never exceeds maxBytes: the longest
+// prefix of lines that leaves room for the pointer is printed, and
+// the pointer is appended when the cap or the byte budget cut
+// anything.
 func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, error) {
 	if len(scopes) == 0 {
 		return "", nil
@@ -397,17 +398,22 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 	// days, scoped to this brief's own scopes (phase 4, task 5): the
 	// session-start report says what was done without the user, in
 	// the repos the brief is for. Capped at 20 lines, the rest
-	// reached through memorai summary; quiet when there are none.
+	// reached through memorai summary --all (its own pointer is the
+	// overflow pointer, computed at the cut); quiet when there are
+	// none. The content lines' position in all is remembered: the
+	// cut needs to know how many of them the final output kept.
 	done, err := review.DoneAlone(d, now.Add(-decidedWindowDays*24*time.Hour), scopes)
 	if err != nil {
 		return "", err
 	}
+	doneContentStart, doneContentEnd := -1, -1
 	if len(done) > 0 {
 		rs, err := repos.Load(d)
 		if err != nil {
 			return "", err
 		}
 		all = append(all, "Done alone (memorai summary):")
+		doneContentStart = len(all)
 		shown := done
 		if len(shown) > briefDoneCap {
 			shown = shown[:briefDoneCap]
@@ -419,9 +425,7 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 			}
 			all = append(all, line)
 		}
-		if len(done) > briefDoneCap {
-			all = append(all, fmt.Sprintf("… %d more (memorai summary)", len(done)-briefDoneCap))
-		}
+		doneContentEnd = len(all)
 	}
 	decided, err := review.DecidedByOthers(d, now.Add(-decidedWindowDays*24*time.Hour))
 	if err != nil {
@@ -481,19 +485,59 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 	if mined > 0 {
 		all = append(all, fmt.Sprintf("Mined candidates with the reviewer agent: %d", mined))
 	}
-	var b strings.Builder
-	cut := false
-	for _, l := range all {
-		// Room for this line and for the more line it may force.
-		if b.Len()+len(l)+1+len(moreLine)+1 > maxBytes {
-			cut = true
+	// How many leading lines fit the budget, before the pointer.
+	written, used := 0, 0
+	for written < len(all) && used+len(all[written])+1 <= maxBytes {
+		used += len(all[written]) + 1
+		written++
+	}
+	// The overflow pointer (phase 4, review round 2, D3): when the
+	// Done-alone cap or the byte budget dropped Done-alone entries,
+	// it names memorai summary --all with their count — plain
+	// memorai summary caps its Done alone section at 20 lines
+	// itself, and memorai query cannot reach the alone history or an
+	// edge; any other cut points at the query. Its space is
+	// reserved: lines are dropped from the end until it fits, so
+	// the output never exceeds maxBytes.
+	doneShown := func(written int) int {
+		if doneContentStart < 0 {
+			return 0
+		}
+		n := written - doneContentStart
+		if n < 0 {
+			n = 0
+		}
+		if max := doneContentEnd - doneContentStart; n > max {
+			n = max
+		}
+		return n
+	}
+	pointer := ""
+	for {
+		dropped := len(done) - doneShown(written)
+		pointer = ""
+		if written < len(all) || dropped > 0 {
+			pointer = moreLine
+			if dropped > 0 {
+				pointer = fmt.Sprintf("… %d more (memorai summary --all)", dropped)
+			}
+		}
+		if pointer == "" || used+len(pointer)+1 <= maxBytes {
 			break
 		}
-		b.WriteString(l)
+		if written == 0 {
+			break // even the pointer alone does not fit
+		}
+		written--
+		used -= len(all[written]) + 1
+	}
+	var b strings.Builder
+	for i := 0; i < written; i++ {
+		b.WriteString(all[i])
 		b.WriteString("\n")
 	}
-	if cut && b.Len()+len(moreLine)+1 <= maxBytes {
-		b.WriteString(moreLine)
+	if pointer != "" && used+len(pointer)+1 <= maxBytes {
+		b.WriteString(pointer)
 		b.WriteString("\n")
 	}
 	return b.String(), nil

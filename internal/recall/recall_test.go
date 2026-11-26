@@ -798,7 +798,11 @@ func TestBriefDoneAlone(t *testing.T) {
 	if len(sec) != 22 {
 		t.Fatalf("A brief Done alone section has %d lines, want the header, 20 lines and the more line:\n%s", len(sec), b)
 	}
-	if want := "… " + strconv.Itoa(23-20) + " more (memorai summary)"; sec[21] != want {
+	// The cap drops Done-alone entries: the pointer names
+	// memorai summary --all, which lifts summary's own 20-line cap
+	// (plain memorai summary could not reach the dropped ones;
+	// review round 2, D3).
+	if want := "… " + strconv.Itoa(23-20) + " more (memorai summary --all)"; sec[21] != want {
 		t.Fatalf("A brief more line = %q, want %q", sec[21], want)
 	}
 	if !strings.Contains(b[idx:], "an alone global note") {
@@ -841,6 +845,56 @@ func TestBriefDoneAlone(t *testing.T) {
 	if strings.Contains(b, edgeForm) {
 		t.Fatalf("global-only brief carries the A -> C edge:\n%s", b)
 	}
+
+	// The byte budget cuts the Done alone section: the overflow
+	// pointer names memorai summary --all with the dropped count,
+	// and its space is reserved — the output never exceeds the
+	// budget (review round 2, D3).
+	t.Run("byte budget cuts the done alone section", func(t *testing.T) {
+		full, err := Brief(d, []string{"global", scopeA}, 8192, now0)
+		if err != nil {
+			t.Fatalf("Brief (full): %v", err)
+		}
+		all := strings.Split(strings.TrimSuffix(full, "\n"), "\n")
+		hi := -1
+		for i, l := range all {
+			if l == "Done alone (memorai summary):" {
+				hi = i
+				break
+			}
+		}
+		if hi < 0 {
+			t.Fatalf("full brief lacks the Done alone section:\n%s", full)
+		}
+		// The header plus three content lines, then the cut; 23
+		// entries are visible, 3 are shown, 20 are dropped.
+		keep := all[hi : hi+4]
+		pointer := "… " + strconv.Itoa(23-3) + " more (memorai summary --all)"
+		maxBytes := 0
+		for _, l := range keep {
+			maxBytes += len(l) + 1
+		}
+		maxBytes += len(pointer) + 1
+		b, err := Brief(d, []string{"global", scopeA}, maxBytes, now0)
+		if err != nil {
+			t.Fatalf("Brief (cut): %v", err)
+		}
+		if len(b) > maxBytes {
+			t.Fatalf("cut brief is %d bytes, want at most %d:\n%s", len(b), maxBytes, b)
+		}
+		lines := strings.Split(strings.TrimSuffix(b, "\n"), "\n")
+		if len(lines) != len(keep)+1 {
+			t.Fatalf("cut brief has %d lines, want the kept lines plus the pointer:\n%s", len(lines), b)
+		}
+		for i := range keep {
+			if lines[i] != keep[i] {
+				t.Fatalf("cut brief line %d = %q, want %q:\n%s", i, lines[i], keep[i], b)
+			}
+		}
+		if lines[len(keep)] != pointer {
+			t.Fatalf("cut brief pointer = %q, want %q:\n%s", lines[len(keep)], pointer, b)
+		}
+	})
 }
 
 // TestBriefDecidedScoped (phase 4, review round 1, C3): the brief's
