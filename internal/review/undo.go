@@ -52,20 +52,26 @@ type UndoResult struct {
 // the user gives: the reason is stored in the undos row, in the
 // compensation's why_changed and in the queued lesson, so "why was
 // this undone" is answered from the store everywhere. The order of
-// the refusals — each commits nothing — is: an empty or secret
-// reason, an item that is not approved, an item that is already
-// undone, an approval that changed nothing (result "none"), an
-// approval whose change cannot be found (a pre-migration row the
-// audit does not read), and a change that is no longer current (the
-// store moved on since the approval; the right version is recorded
-// again with memorai record or memorai fact). On success the
-// compensation, the audit event on the item, the undos row and the
-// lesson proposal commit in one db.Write.
+// the refusals — each commits nothing — is: an empty reason or a
+// reason the entropy-aware secret gate drops (a known pattern, a PEM
+// block or a high-entropy token), an item that is not approved, an
+// item that is already undone, an approval that changed nothing
+// (result "none"), an approval whose change cannot be found (a
+// pre-migration row the audit does not read), and a change that is
+// no longer current (the store moved on since the approval; the
+// right version is recorded again with memorai record or memorai
+// fact). On success the compensation, the audit event on the item,
+// the undos row and the lesson proposal commit in one db.Write.
 func Undo(d *db.DB, cfg store.Config, id, reason string, now time.Time) (UndoResult, error) {
 	if reason == "" {
 		return UndoResult{}, errors.New("memorai: undo needs a reason")
 	}
-	if secrets.Contains(reason) {
+	// The reason is stored in the undos row, in the compensation's
+	// why_changed and in the queued lesson — every copy passes the
+	// entropy-aware gate before the write: a credential a known
+	// pattern does not flag is still dropped (and refused) when
+	// Clean would drop it, and a refusal commits nothing.
+	if _, dropped := secrets.Clean(reason); dropped.Certain+dropped.Uncertain > 0 {
 		return UndoResult{}, errors.New("memorai: the reason matches a secret pattern; not stored")
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
@@ -345,21 +351,27 @@ func undoFact(tx *sql.Tx, it Item, id string, row int64, reason string, now time
 }
 
 // undoRecord compensates the approved record change: the row the
-// approval wrote is read with its status and supersedes link. A
-// retraction is undone by storing the retracted row again — "no
-// longer current" is any row of the same kind, key and scope written
-// after it; a change is undone by storing the previous row (the
-// link's target) again — "no longer current" is the result row no
-// longer the current row; a new record (no previous row) is
-// retracted. A restored row carries the undo as its why_changed, so
-// History answers why the row is back.
+// approval wrote is read with its status and supersedes link. Which
+// branch runs is the item's own proposal, not the row's status: an
+// approved retraction is undone by storing the retracted row again —
+// "no longer current" is any row of the same kind, key and scope
+// written after it; an add or a change is undone by storing the
+// previous row (the link's target) again — "no longer current" is
+// the result row no longer the current row of (kind, key, scope) —
+// or, for a new record (no previous row), by retracting it. A row
+// the user retracted after the approval is a move on, not the
+// proposal's retraction: the branch is chosen from the proposal, and
+// the result row must still be current (the status is the user's
+// doing, and undoing would resurrect the row). A restored row
+// carries the undo as its why_changed, so History answers why the
+// row is back.
 func undoRecord(tx *sql.Tx, it Item, id string, row int64, reason string, now time.Time, res *UndoResult) ([]db.Event, error) {
 	r, err := recordRowFull(tx, row)
 	if err != nil {
 		return nil, err
 	}
 	why := "undo of " + id + ": " + reason
-	if r.Status == "retracted" {
+	if it.Record.Status == "retracted" {
 		var newer int
 		if err := tx.QueryRow(
 			`SELECT COUNT(*) FROM records WHERE kind=? AND key=? AND scope=? AND row > ?`,

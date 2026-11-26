@@ -137,14 +137,19 @@ type Config struct {
 	// approval in which an undo of it still counts against the
 	// bucket's clean-approval count (phase 4, task 1): a bucket
 	// graduates on clean approvals, and an undo inside the window
-	// makes the approval not clean. Zero keeps the default (7); a
-	// negative value is a config error.
+	// makes the approval not clean. Zero turns the window off — an
+	// approval counts as clean at once (phase 4, review round 1,
+	// F2); the default 7 days is applied by LoadConfig for an
+	// absent key. A negative value is a config error.
 	CleanWindowDays int `json:"clean_window_days"`
 	// CooldownDays is how long, in days, a bucket stays at ask level
 	// after one of its auto-approved changes is undone (phase 4,
 	// task 1): the undo costs the bucket its autonomy for the
-	// cooldown, it does not erase its history. Zero keeps the
-	// default (7); a negative value is a config error.
+	// cooldown, it does not erase its history. Zero means no
+	// cooldown — the bucket's approvals count at once (phase 4,
+	// review round 1, F2); the default 7 days is applied by
+	// LoadConfig for an absent key. A negative value is a config
+	// error.
 	CooldownDays int `json:"cooldown_days"`
 	// AutonomyFloors are the buckets the ledger never moves to auto:
 	// each entry is field=value, field one of the seven bucket
@@ -152,7 +157,8 @@ type Config struct {
 	// proposer), and a bucket matching any entry is floored at the
 	// level the entry names it (phase 4, task 1). Default:
 	// kind=rule — a rule is never auto-approved. An entry without a
-	// =value or with a field outside the seven is a config error.
+	// =value, with an empty value or with a field outside the seven
+	// is a config error (phase 4, review round 1, C8).
 	AutonomyFloors []string `json:"autonomy_floors"`
 	// Model is the optional local-model block the mining job reads
 	// (phase 3, task 1, design §7 pass 2). It is off by default
@@ -900,22 +906,27 @@ func parseConfig(data []byte) (Config, error) {
 		return cfg, fmt.Errorf("memorai: config.json: pass2_max_reject_rate must be in (0,1] (0 keeps the default)")
 	}
 	// The ledger day counts (phase 4, task 1): a negative value is a
-	// config error naming the key; zero keeps the default (applied
-	// by the ledger, not here).
+	// config error naming the key; zero is a value (window off, no
+	// cooldown) — the default 7 days is applied below, for an
+	// absent key only (phase 4, review round 1, F2).
 	if cfg.CleanWindowDays < 0 {
-		return cfg, fmt.Errorf("memorai: config.json: clean_window_days must not be negative (0 keeps the default)")
+		return cfg, fmt.Errorf("memorai: config.json: clean_window_days must not be negative (0 turns the window off: an approval counts as clean at once)")
 	}
 	if cfg.CooldownDays < 0 {
-		return cfg, fmt.Errorf("memorai: config.json: cooldown_days must not be negative (0 keeps the default)")
+		return cfg, fmt.Errorf("memorai: config.json: cooldown_days must not be negative (0 means no cooldown)")
 	}
 	// autonomy_floors (phase 4, task 1): each entry is field=value,
-	// field one of the seven bucket fields; a malformed entry (a
-	// field outside the seven, or no =value) is a config error, so
-	// the floor list can never be silently weakened.
+	// field one of the seven bucket fields, value non-empty; a
+	// malformed entry (a field outside the seven, or no =value, or
+	// an empty value) is a config error, so the floor list can
+	// never be silently weakened — an empty value used to drop the
+	// floor from the list while validating (phase 4, review round
+	// 1, C8). The error names the entry by index and never echoes
+	// its content: a value may carry anything.
 	for i, f := range cfg.AutonomyFloors {
 		eq := strings.IndexByte(f, '=')
-		if eq <= 0 || !autonomyFloorFields[f[:eq]] {
-			return cfg, fmt.Errorf("memorai: config.json: autonomy_floors: entry %d %q must be field=value with the field one of the seven bucket fields", i, f)
+		if eq <= 0 || !autonomyFloorFields[f[:eq]] || f[eq+1:] == "" {
+			return cfg, fmt.Errorf("memorai: config.json: autonomy_floors[%d] must be field=value with the field one of the seven bucket fields and a non-empty value", i)
 		}
 	}
 	// The model block (phase 3, task 1): validated and defaulted only

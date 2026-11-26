@@ -344,9 +344,12 @@ func evidenceLine(b *strings.Builder, e facts.Evidence, statuses []resolve.Statu
 // what the reviewer agent decided for the user in the last 7 days
 // (DecidedByOthers — the session-start brief says what happened
 // while the agent was away, the policy's own changes are the Done
-// alone section, the mined ones reduced to count lines), then the
-// two pending counts: the user's queue ("Pending review") and the
-// mined candidates that wait for the reviewer agent. Each line is
+// alone section, the mined ones reduced to count lines — scoped to
+// the brief's own scopes, the same rule as Done alone; the
+// store-wide list stays memorai summary's (phase 4, review round 1,
+// C3) — then the two pending counts: the user's queue ("Pending
+// review") and the mined candidates that wait for the reviewer
+// agent. Each line is
 // the short form "- <key>: <text> [<first evidence summary>]" — the
 // citation on the same line (design §4: only current, scoped rules
 // go into the brief, with citations). The output — headers, lines
@@ -423,6 +426,20 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 	decided, err := review.DecidedByOthers(d, now.Add(-decidedWindowDays*24*time.Hour))
 	if err != nil {
 		return "", err
+	}
+	// Only the decisions the brief's scopes can see (phase 4, review
+	// round 1, C3): a record or fact in its scope, an edge when one
+	// of its ends' repos is in the scopes — the same rule the Done
+	// alone section filters with. The store-wide list still feeds
+	// memorai summary.
+	{
+		in := decided[:0]
+		for _, it := range decided {
+			if review.VisibleInScopes(it, scopes) {
+				in = append(in, it)
+			}
+		}
+		decided = in
 	}
 	if len(decided) > 0 {
 		// The mined items do not list out here: the user's brief

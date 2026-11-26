@@ -1241,10 +1241,12 @@ func TestReviewerAgentDecidesWhileUserAway(t *testing.T) {
 
 // TestFactProposalRecordsClientName: the fact proposal path records
 // the real client name as proposer (it used to record a flat "mcp"
-// for everyone), so the self-approval refusal holds for fact items
+// for everyone), so the own-proposal hold applies to fact items
 // too: with the proposer made the reviewer agent and unattended mode
-// on, the routing rule lets the decision through to review.Approve,
-// where only the proposer rule can refuse it.
+// on, the decision rule refuses before any write — the reviewer's
+// own item waits for the user, whatever the window (phase 4, review
+// round 1, C6 moved the hold to MayDecide, ahead of the Approve
+// proposer rule).
 func TestFactProposalRecordsClientName(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
@@ -1278,8 +1280,12 @@ func TestFactProposalRecordsClientName(t *testing.T) {
 	if !isErr {
 		t.Fatalf("a approved its own fact proposal: %s", text)
 	}
-	if !strings.Contains(text, "the proposer of a change cannot approve it") {
-		t.Fatalf("refusal %q does not name the self-approval", text)
+	if !strings.Contains(text, "this item waits for the user") {
+		t.Fatalf("refusal %q does not name the own-proposal hold", text)
+	}
+	items, err = review.Open(d)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("review.Open after the refusal: items %d, err %v", len(items), err)
 	}
 }
 

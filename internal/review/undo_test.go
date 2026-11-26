@@ -21,6 +21,7 @@ import (
 	"github.com/StefVanG/memorai/internal/edges"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
+	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -465,6 +466,88 @@ func TestUndoRefusals(t *testing.T) {
 		refuseUndo(t, d, cfg, "note-"+strconv.FormatInt(it.ID, 10),
 			"AKIA"+strings.Repeat("B", 16), "reason matches a secret pattern")
 	})
+}
+
+// TestUndoRefusesUserRetracted (phase 4, review round 1, F1): a
+// record the user retracted after the approval is not resurrected by
+// the undo — the item's own proposal is an add or a change, so the
+// result row must still be the current row of (kind, key, scope),
+// and the user's retraction moved on: "changed since", nothing
+// committed.
+func TestUndoRefusesUserRetracted(t *testing.T) {
+	d := newDB(t)
+	cfg := store.Config{}
+	it, err := ProposeRecord(d, cfg, "mcp", undoNote("undo.user.retracted", "the note"), undoNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if err := Approve(d, "user", "checked", it.ID, undoNow); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	id := "note-" + strconv.FormatInt(it.ID, 10)
+	if _, err := records.Retract(d, "user", "note", "undo.user.retracted", "global", "the user retracted it", undoNow); err != nil {
+		t.Fatalf("records.Retract: %v", err)
+	}
+	refuseUndo(t, d, cfg, id, "why", "changed since; record the right version")
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM records WHERE kind='note' AND key=?`, "undo.user.retracted").Scan(&n); err != nil {
+		t.Fatalf("count records: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("records has %d rows, want 1 (the retracted row; the undo added none)", n)
+	}
+}
+
+// opaqueToken is a 40-char token the known-pattern rules (Find) do
+// not flag — no rule shape, not a 40-hex digest, no context word
+// within 40 chars of it in the reason — that the entropy-aware
+// Clean drops as a high-entropy out-of-context token.
+const opaqueToken = "FIXTURE"
+
+// TestUndoRefusesOpaqueSecretReason (phase 4, review round 1, C5):
+// an opaque credential in the reason is refused — the reason goes
+// through the entropy-aware gate, not only the known-pattern check —
+// and the refusal commits nothing and does not echo the token in the
+// error.
+func TestUndoRefusesOpaqueSecretReason(t *testing.T) {
+	reason := "the value was wrong, " + opaqueToken
+	if secrets.Contains(reason) {
+		t.Fatalf("the synthetic token matches a known pattern; the test needs one that does not")
+	}
+	if _, dropped := secrets.Clean(reason); dropped.Certain+dropped.Uncertain == 0 {
+		t.Fatalf("the synthetic token is not dropped by the entropy-aware gate; the test needs one that is")
+	}
+	d := newDB(t)
+	cfg := store.Config{}
+	it, err := ProposeRecord(d, cfg, "mcp", undoNote("undo.opaque.reason", "the note"), undoNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if err := Approve(d, "user", "checked", it.ID, undoNow); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	id := "note-" + strconv.FormatInt(it.ID, 10)
+	before := auditCount(t, d)
+	_, err = Undo(d, cfg, id, reason, undoNow)
+	if err == nil {
+		t.Fatal("Undo succeeded with an opaque credential in the reason")
+	}
+	if !strings.Contains(err.Error(), "reason matches a secret pattern") {
+		t.Fatalf("refusal = %q, want the secret refusal", err)
+	}
+	if strings.Contains(err.Error(), opaqueToken) {
+		t.Fatalf("the error echoes the token: %q", err)
+	}
+	if got := auditCount(t, d); got != before {
+		t.Fatalf("the refusal committed changes (audit rows %d -> %d), want nothing", before, got)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM review_items WHERE fact_key=? AND state='open'`, "undo."+id).Scan(&n); err != nil {
+		t.Fatalf("count the queued lesson: %v", err)
+	}
+	if n != 0 {
+		t.Fatal("the refusal queued the lesson, want nothing written")
+	}
 }
 
 // TestUndoNoop (phase 4, task 4): an approval that changed nothing

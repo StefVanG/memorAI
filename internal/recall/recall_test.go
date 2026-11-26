@@ -842,3 +842,72 @@ func TestBriefDoneAlone(t *testing.T) {
 		t.Fatalf("global-only brief carries the A -> C edge:\n%s", b)
 	}
 }
+
+// TestBriefDecidedScoped (phase 4, review round 1, C3): the brief's
+// "Decided for you by the reviewer agent:" section lists only the
+// decided items the brief's scopes can see — the same rule as Done
+// alone: an item decided for repo A shows in A's brief and not in
+// B's, and the mined count lines are reduced from the same filtered
+// set.
+func TestBriefDecidedScoped(t *testing.T) {
+	d := newDB(t)
+	cfg := store.Config{}
+	note := func(key, scope string, proposer string) review.Item {
+		t.Helper()
+		it, err := review.ProposeRecord(d, cfg, proposer, records.Record{
+			Kind: "note", Key: key, Scope: scope,
+			Text: "a decided note for " + key, SourceClass: "S3",
+			Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+		}, now0)
+		if err != nil {
+			t.Fatalf("ProposeRecord (%s): %v", key, err)
+		}
+		return it
+	}
+	// A line-per-item decided note in repo A (an agent proposal the
+	// reviewer agent approved) and one in repo B.
+	itA := note("brief.decided.a", repoA, "mcp")
+	if err := review.Approve(d, "codex", "checked A", itA.ID, now0); err != nil {
+		t.Fatalf("Approve (A): %v", err)
+	}
+	itB := note("brief.decided.b", repoB, "mcp")
+	if err := review.Approve(d, "codex", "checked B", itB.ID, now0); err != nil {
+		t.Fatalf("Approve (B): %v", err)
+	}
+	// Mined items, decided for each repo: the count lines.
+	itAMined := note("brief.decided.a.mined", repoA, "memorai-mining")
+	if err := review.Approve(d, "codex", "checked the mined A", itAMined.ID, now0); err != nil {
+		t.Fatalf("Approve (A mined): %v", err)
+	}
+	itBMined := note("brief.decided.b.mined", repoB, "memorai-mining")
+	if err := review.Reject(d, "codex", "not now", itBMined.ID, now0); err != nil {
+		t.Fatalf("Reject (B mined): %v", err)
+	}
+
+	b, err := Brief(d, []string{"global", repoA}, DefaultBriefBytes, now0)
+	if err != nil {
+		t.Fatalf("Brief (A): %v", err)
+	}
+	if !strings.Contains(b, "brief.decided.a:") {
+		t.Fatalf("the %s brief misses the item decided for it:\n%s", repoA, b)
+	}
+	if strings.Contains(b, "brief.decided.b") {
+		t.Fatalf("the %s brief lists the %s item:\n%s", repoA, repoB, b)
+	}
+	if !strings.Contains(b, "mined: 1 approved, 0 rejected by codex") {
+		t.Fatalf("the %s brief's mined count is not its own:\n%s", repoA, b)
+	}
+	b, err = Brief(d, []string{"global", repoB}, DefaultBriefBytes, now0)
+	if err != nil {
+		t.Fatalf("Brief (B): %v", err)
+	}
+	if strings.Contains(b, "brief.decided.a") {
+		t.Fatalf("the %s brief lists the %s item:\n%s", repoB, repoA, b)
+	}
+	if !strings.Contains(b, "brief.decided.b:") {
+		t.Fatalf("the %s brief misses the item decided for it:\n%s", repoB, b)
+	}
+	if !strings.Contains(b, "mined: 0 approved, 1 rejected by codex") {
+		t.Fatalf("the %s brief's mined count is not its own:\n%s", repoB, b)
+	}
+}

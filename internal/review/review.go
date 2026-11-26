@@ -785,10 +785,14 @@ func repoRole(tx *sql.Tx, repoID string) (string, error) {
 }
 
 // bucketRepoClass is the repo_class field: the scope repo's role,
-// the ends' roles up>down for an edge, "-" for global, unknown
-// when the registry has no role for a named repo (a scope repo the
+// the ends' roles up>down for an edge, "-" for global, unknown when
+// the registry has no repo under the identity (a scope repo the
 // registry does not know cannot be classed, so the decision stays
-// with a human later).
+// with a human later). The lookup is by the full stored identity —
+// the 40-hex root commit, with the -<name> suffix for a named
+// checkout (repos.Identity): a named checkout is its own repo with
+// its own role, and stripping the suffix would let it share the
+// plain checkout's bucket (phase 4, review round 1, C1).
 func bucketRepoClass(tx *sql.Tx, it Item) (string, error) {
 	if it.Target == "edge" {
 		if it.Edge == nil {
@@ -807,13 +811,7 @@ func bucketRepoClass(tx *sql.Tx, it Item) (string, error) {
 	if it.Scope == "" || it.Scope == "global" {
 		return "-", nil
 	}
-	// The scope is repo:<id>[-name]: the id is the 40-hex root
-	// commit, the name fragment after the first '-'.
-	id := it.Scope[len("repo:"):]
-	if i := strings.IndexByte(id, '-'); i > 0 {
-		id = id[:i]
-	}
-	return repoRole(tx, id)
+	return repoRole(tx, it.Scope[len("repo:"):])
 }
 
 // bucketSensitivity is the sensitivity field: protected, machine or
@@ -1064,15 +1062,23 @@ func waitsForUser(cfg store.Config) error {
 // user reviews the batch and clears the flag (memorai mine clear).
 // A bucket that has earned trial or auto (phase 4, task 3, spec §4)
 // lets the reviewer agent decide a new proposal in it at once, the
-// way it decides the mined ones — its own proposal excepted (a
-// rejection would reset the bucket, so the reviewer's own items keep
-// today's rules) and the items without a bucket (pre-migration),
-// which keep today's rules too. The scope of the item no longer
-// matters for deciding; the proposer rule stays in Approve, so the
-// reviewer agent's own proposals always wait for the user. The CLI
-// never calls this: the user is never refused.
+// way it decides the mined ones — the items without a bucket
+// (pre-migration) excepted, which keep today's rules too. The
+// reviewer agent's own item waits for the user on every permission
+// path (phase 4, review round 1, C6): a rejection would reset the
+// bucket, and an approval skips the proposer rule the user still has
+// — the own-proposal hold comes before the trial, unattended and age
+// routes. The scope of the item no longer matters for deciding; the
+// proposer rule stays in Approve, so the reviewer agent's own
+// proposals always wait for the user. The CLI never calls this: the
+// user is never refused.
 func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Time) error {
 	if cfg.ReviewerAgent == "" || decider != cfg.ReviewerAgent {
+		return waitsForUser(cfg)
+	}
+	// The reviewer's own item waits for the user, whatever the
+	// permission path below would give it (C6).
+	if it.Proposer == decider {
 		return waitsForUser(cfg)
 	}
 	// The flagged-batch hold comes before the machine-proposer
@@ -1443,6 +1449,14 @@ func approveTx(tx *sql.Tx, decidedBy, checked string, id int64, now time.Time) (
 			return Item{}, nil, err
 		}
 		if cur.Key != "" && cur.Value != it.BaseValue {
+			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+		}
+		if it.BaseValue != "" && cur.Key == "" {
+			// The base froze a current value and the key has no
+			// current row now — an undo of the add or a retraction
+			// moved on. Approving would store the change as a new
+			// add under the change bucket's authority (phase 4,
+			// review round 1, C2).
 			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
 		}
 		// The stored proposal is validated again, not trusted
@@ -1828,7 +1842,7 @@ func DoneAlone(d *db.DB, since time.Time, scopes []string) ([]Item, error) {
 		if decided.Before(since) {
 			continue
 		}
-		if scopes != nil && !doneAloneVisible(it, scopes) {
+		if scopes != nil && !VisibleInScopes(it, scopes) {
 			continue
 		}
 		out = append(out, it)
@@ -1836,12 +1850,15 @@ func DoneAlone(d *db.DB, since time.Time, scopes []string) ([]Item, error) {
 	return out, rows.Err()
 }
 
-// doneAloneVisible reports whether the alone-applied item it is in
-// the named scopes: a record or fact by its own scope, an edge by
-// one of its ends' repos — the ends store the bare repo identity,
-// the scopes carry it as repo:<identity> (the global-only brief sees
-// no edge).
-func doneAloneVisible(it Item, scopes []string) bool {
+// VisibleInScopes reports whether the decided item it is in the
+// named scopes: a record or fact by its own scope (a fact scoped
+// global is visible to every brief, which always names global), an
+// edge by one of its ends' repos — the ends store the bare repo
+// identity, the scopes carry it as repo:<identity> (a global-only
+// brief sees no edge). The brief's "decided for you" section and
+// the alone-applied listing filter with the same rule (phase 4,
+// review round 1, C3).
+func VisibleInScopes(it Item, scopes []string) bool {
 	if it.Target == "edge" {
 		if it.Edge == nil {
 			return false
@@ -2229,10 +2246,12 @@ func BucketDecisions(q facts.Querier, bucket string) ([]ledger.Decision, error) 
 
 // BucketState returns the state of a bucket at now under cfg
 // (phase 4, task 2): the ledger's parameters from the config — the
-// graduation threshold, the clean window and the cooldown (a zero
-// day count keeps the default of 7 days), the reviewer agent and the
-// configured floors — and ledger_since from the settings (the count
-// starts there: the spec's Q2), over the bucket's stored decisions.
+// graduation threshold, the clean window and the cooldown, used as
+// loaded (an explicit 0 is a value: no window, no cooldown — the
+// default 7 days is applied by LoadConfig only when the key is
+// absent), the reviewer agent and the configured floors — and
+// ledger_since from the settings (the count starts there: the
+// spec's Q2), over the bucket's stored decisions.
 func BucketState(q facts.Querier, cfg store.Config, bucket string, now time.Time) (ledger.State, error) {
 	b, err := ledger.ParseBucket(bucket)
 	if err != nil {
@@ -2250,14 +2269,12 @@ func BucketState(q facts.Querier, cfg store.Config, bucket string, now time.Time
 	if err != nil {
 		return ledger.State{}, fmt.Errorf("memorai: parse ledger_since %q: %w", sinceStr, err)
 	}
-	window := 7 * 24 * time.Hour
-	if cfg.CleanWindowDays > 0 {
-		window = time.Duration(cfg.CleanWindowDays) * 24 * time.Hour
-	}
-	cooldown := 7 * 24 * time.Hour
-	if cfg.CooldownDays > 0 {
-		cooldown = time.Duration(cfg.CooldownDays) * 24 * time.Hour
-	}
+	// The config values as loaded: LoadConfig applies the default 7
+	// days for an absent key, and an explicit 0 is a value — no
+	// window (an approval is clean at once), no cooldown (phase 4,
+	// review round 1, F2).
+	window := time.Duration(cfg.CleanWindowDays) * 24 * time.Hour
+	cooldown := time.Duration(cfg.CooldownDays) * 24 * time.Hour
 	ds, err := BucketDecisions(q, bucket)
 	if err != nil {
 		return ledger.State{}, err

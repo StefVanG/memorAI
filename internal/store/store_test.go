@@ -257,6 +257,22 @@ func TestLedgerConfigKeys(t *testing.T) {
 		t.Fatalf("error %q does not name the key", err)
 	}
 
+	// An empty value is refused (phase 4, review round 1, C8): the
+	// entry is named by index only, and the error does not echo its
+	// content — the content is config text the user can write, and
+	// the error reaches MCP output.
+	write("{\n  \"autonomy_floors\": [\"kind=\"]\n}\n")
+	_, err = LoadConfig(home)
+	if err == nil {
+		t.Fatal("LoadConfig accepted an empty floor value; want an error")
+	}
+	if !strings.Contains(err.Error(), "autonomy_floors[0]") {
+		t.Fatalf("error %q does not name the entry by index", err)
+	}
+	if strings.Contains(err.Error(), "kind=") {
+		t.Fatalf("error %q echoes the entry's content", err)
+	}
+
 	// A negative day count is refused, naming the key.
 	write("{\n  \"clean_window_days\": -1\n}\n")
 	_, err = LoadConfig(home)

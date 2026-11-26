@@ -121,35 +121,64 @@ func TestMayDecideRefusesWithFallbackZero(t *testing.T) {
 	}
 }
 
-// TestMayDecideOwnProposalRefusedByProposerRule: the reviewer agent's
-// own proposal, unattended on — MayDecide allows it, because it is
-// the reviewer agent and the user is away — and the proposer rule in
-// Approve refuses it: the reviewer agent's own proposals always wait
-// for the user (design §6).
-func TestMayDecideOwnProposalRefusedByProposerRule(t *testing.T) {
+// TestMayDecideRefusesOwnProposal (phase 4, review round 1, C6): the
+// reviewer agent's own item waits for the user on every permission
+// path — unattended mode on, or the age fallback past — before the
+// trial, unattended and age routes run, so the reviewer can neither
+// approve nor reject it while it is its own: a rejection would reset
+// the bucket, and an approval skips the proposer rule the user still
+// has.
+func TestMayDecideRefusesOwnProposal(t *testing.T) {
 	d := newDB(t)
 	cfg := reviewerConfig(15)
-	it := mustPropose(t, d, store.Config{}, "reviewer", proposedFact("app.port", "9090", "guessed"), mayDecideNow.Add(-time.Minute))
-	if err := SetUnattended(d, mayDecideNow.Add(time.Hour), mayDecideNow); err != nil {
-		t.Fatalf("SetUnattended: %v", err)
-	}
-	if err := MayDecide(d, cfg, it, "reviewer", mayDecideNow); err != nil {
-		t.Fatalf("MayDecide refused the reviewer agent's own proposal: %v (only the proposer rule may refuse it)", err)
-	}
-	err := Approve(d, "reviewer", "checked the notes", it.ID, mayDecideNow)
-	if err == nil {
-		t.Fatal("Approve accepted the reviewer agent's own proposal")
-	}
-	if want := "memorai: the proposer of a change cannot approve it"; err.Error() != want {
-		t.Fatalf("error = %q, want the proposer refusal %q", err, want)
-	}
-	got, gerr := Get(d, it.ID)
-	if gerr != nil {
-		t.Fatalf("Get: %v", gerr)
-	}
-	if got.State != "open" {
-		t.Fatalf("item state = %q, want open (the refusal changes nothing)", got.State)
-	}
+	want := waitsForUser(cfg).Error()
+
+	t.Run("unattended on", func(t *testing.T) {
+		it := mustPropose(t, d, store.Config{}, "reviewer", proposedFact("own.app.port", "9090", "guessed"), mayDecideNow.Add(-time.Minute))
+		if err := SetUnattended(d, mayDecideNow.Add(time.Hour), mayDecideNow); err != nil {
+			t.Fatalf("SetUnattended: %v", err)
+		}
+		// The approve route: MayDecide, the gate the review_approve
+		// tool runs before its write.
+		if err := MayDecide(d, cfg, it, "reviewer", mayDecideNow); err == nil {
+			t.Fatal("MayDecide let the reviewer approve its own item while unattended is on")
+		} else if err.Error() != want {
+			t.Fatalf("error = %q, want the waits-for-user refusal %q", err, want)
+		}
+		// The reject route: the same gate, the review_reject tool.
+		if err := MayDecide(d, cfg, it, "reviewer", mayDecideNow); err == nil {
+			t.Fatal("MayDecide let the reviewer reject its own item while unattended is on")
+		} else if err.Error() != want {
+			t.Fatalf("error = %q, want the waits-for-user refusal %q", err, want)
+		}
+		// The proposer rule still refuses the approval itself.
+		if err := Approve(d, "reviewer", "checked the notes", it.ID, mayDecideNow); err == nil {
+			t.Fatal("Approve accepted the reviewer agent's own proposal")
+		} else if want := "memorai: the proposer of a change cannot approve it"; err.Error() != want {
+			t.Fatalf("Approve error = %q, want the proposer refusal %q", err, want)
+		}
+		got, gerr := Get(d, it.ID)
+		if gerr != nil {
+			t.Fatalf("Get: %v", gerr)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open (the refusal changes nothing)", got.State)
+		}
+	})
+
+	t.Run("age fallback past", func(t *testing.T) {
+		if err := ClearUnattended(d, mayDecideNow); err != nil {
+			t.Fatalf("ClearUnattended: %v", err)
+		}
+		// One hour old, past the 15-minute fallback: the age route
+		// would open the door — the own-proposal hold comes first.
+		it := mustPropose(t, d, store.Config{}, "reviewer", proposedFact("own.app.timeout", "30s", "guessed"), mayDecideNow.Add(-time.Hour))
+		if err := MayDecide(d, cfg, it, "reviewer", mayDecideNow); err == nil {
+			t.Fatal("MayDecide let the reviewer decide its own item by age")
+		} else if err.Error() != want {
+			t.Fatalf("error = %q, want the waits-for-user refusal %q", err, want)
+		}
+	})
 }
 
 // TestWaitsForUserWording: the refusal says the waiting route in

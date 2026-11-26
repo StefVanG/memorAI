@@ -424,21 +424,34 @@ func TestPolicyFloors(t *testing.T) {
 // focus 3): a policy approval that fails after it wrote leaves only
 // the open proposal and its audit event committed — the change and
 // the approval's events roll back with the savepoint, and the
-// proposal succeeds: the approval's error is dropped.
+// proposal succeeds: the approval's error is dropped. The hook-ran
+// assertion pins the failure to the point after the change write, so
+// the rollback assertions hold for that point and not for an early
+// return before it (phase 4, review round 1, C9).
 func TestPolicyApplyFailsOpen(t *testing.T) {
 	d := newDB(t)
 	cfg := policyCfg()
 	moveLedgerSince(t, d)
 	cleanApprovals(t, d, cfg, "mcp", "fails.one", "global", 4)
 
+	hookRan := false
 	afterPolicyWrite = func() error {
+		hookRan = true
 		return errors.New("the write failed after it touched the store")
 	}
 	t.Cleanup(func() { afterPolicyWrite = nil })
 
+	var evBefore int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM evidence`).Scan(&evBefore); err != nil {
+		t.Fatalf("count evidence: %v", err)
+	}
+
 	it, err := ProposeRecord(d, cfg, "mcp", policyNote("fails.five", "global"), policyNow)
 	if err != nil {
 		t.Fatalf("ProposeRecord returned an error, want the proposal to succeed: %v", err)
+	}
+	if !hookRan {
+		t.Fatal("afterPolicyWrite never ran: the rollback assertions would hold for an early return, not a failed write")
 	}
 	if it.State != "open" {
 		t.Fatalf("item state = %q, want open (the failed approval rolls back)", it.State)
@@ -449,6 +462,13 @@ func TestPolicyApplyFailsOpen(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("records has %d rows for the key, want none (the change is rolled back)", n)
+	}
+	var evAfter int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM evidence`).Scan(&evAfter); err != nil {
+		t.Fatalf("count evidence (after): %v", err)
+	}
+	if evAfter != evBefore {
+		t.Fatalf("evidence rows %d -> %d, want none added (the change's evidence rolls back)", evBefore, evAfter)
 	}
 	rows, err := d.Audit(context.Background(), 100)
 	if err != nil {
@@ -462,6 +482,56 @@ func TestPolicyApplyFailsOpen(t *testing.T) {
 		}
 	}
 	if len(ops) != 1 || ops[0] != "propose" {
-		t.Fatalf("audit ops for the item = %v, want [propose] only", ops)
+		t.Fatalf("audit ops for the item = %v, want [propose] only (no approve event)", ops)
+	}
+}
+
+// TestBucketStateZeroCleanWindow (phase 4, review round 1, F2): the
+// config values are used as loaded — an explicit clean_window_days 0
+// makes an approval clean at once, while the key absent from the
+// config keeps the default 7-day window, so the same approval does
+// not count. The default is applied by LoadConfig for an absent key,
+// never by the ledger for a zero.
+func TestBucketStateZeroCleanWindow(t *testing.T) {
+	d := newDB(t)
+	moveLedgerSince(t, d)
+	home := t.TempDir()
+	if err := store.Init(home); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	// A config without the key: LoadConfig restores the default 7.
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.CleanWindowDays != 7 {
+		t.Fatalf("CleanWindowDays = %d, want the default 7 for an absent key", cfg.CleanWindowDays)
+	}
+	cfg.GraduationThreshold = 2
+	it, err := ProposeRecord(d, cfg, "mcp", policyNote("bw.zero", "global"), policyNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if err := Approve(d, "user", "checked", it.ID, policyNow); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	st, err := BucketState(d.SQL(), cfg, it.Bucket, policyNow)
+	if err != nil {
+		t.Fatalf("BucketState (default window): %v", err)
+	}
+	if st.Clean != 0 {
+		t.Fatalf("clean = %d with the 7-day window, want 0 (the approval made now is not 7 days old)", st.Clean)
+	}
+	zero := cfg
+	zero.CleanWindowDays = 0
+	st, err = BucketState(d.SQL(), zero, it.Bucket, policyNow)
+	if err != nil {
+		t.Fatalf("BucketState (zero window): %v", err)
+	}
+	if st.Clean != 1 {
+		t.Fatalf("clean = %d with clean_window_days 0, want 1 (an approval made now is clean at once)", st.Clean)
 	}
 }

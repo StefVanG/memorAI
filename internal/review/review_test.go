@@ -1871,3 +1871,109 @@ func TestLevelBucketsIsolated(t *testing.T) {
 	check("add|note|S3|repo|host-config|normal|agent", "ask", 0, 2)
 	check("add|note|S3|global|-|normal|agent", "ask", 0, 2)
 }
+
+// TestProposeStoresBucketNamedRepo (phase 4, review round 1, C1): a
+// named checkout is its own repo in the registry — the full identity
+// <root>-<name> as repos.Identity stores it — and a note in it
+// carries its own role's bucket, not the plain checkout of the same
+// root commit's.
+func TestProposeStoresBucketNamedRepo(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	root := t.TempDir()
+	plainID := roleFixtureRepo(t, d, root, "plain", "plain", "docs", map[string]string{
+		"readme.md": "the docs\n",
+	})
+	// The second checkout: a clone of the same root commit, whose
+	// top folder is named in repo_names, so its identity carries the
+	// -named suffix and the registry knows it under that identity.
+	namedDir := filepath.Join(root, "named")
+	git(t, root, "clone", filepath.Join(root, "plain"), namedDir)
+	namedID, err := repos.Identity(namedDir, map[string]string{namedDir: "named"})
+	if err != nil {
+		t.Fatalf("repos.Identity(named): %v", err)
+	}
+	if !strings.HasSuffix(namedID, "-named") {
+		t.Fatalf("the named identity %q does not carry the -named suffix", namedID)
+	}
+	if err := repos.Save(d, "test", []repos.Repo{{ID: namedID, Name: "named", Path: namedDir, Role: "unknown"}}); err != nil {
+		t.Fatalf("repos.Save(named): %v", err)
+	}
+	if err := repos.SetRole(d, "test", namedDir, "site"); err != nil {
+		t.Fatalf("repos.SetRole(named): %v", err)
+	}
+	note := func(key, scope string) records.Record {
+		return records.Record{
+			Kind: "note", Key: key, Scope: scope, Text: "a note for the named-repo test",
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+		}
+	}
+	it, err := ProposeRecord(d, store.Config{}, "mcp", note("named.note", "repo:"+namedID), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (named): %v", err)
+	}
+	if it.Bucket != "add|note|S3|repo|site|normal|agent" {
+		t.Fatalf("named bucket = %q, want the site bucket", it.Bucket)
+	}
+	it2, err := ProposeRecord(d, store.Config{}, "mcp", note("plain.note", "repo:"+plainID), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord (plain): %v", err)
+	}
+	if it2.Bucket != "add|note|S3|repo|docs|normal|agent" {
+		t.Fatalf("plain bucket = %q, want the docs bucket", it2.Bucket)
+	}
+}
+
+// TestApproveFactChangeRefusedAfterUndo (phase 4, review round 1,
+// C2): a fact change proposed while the fact exists is refused when
+// the fact is gone by the time it is approved — the base froze a
+// value, and a key with no current row is a move on (the undo of the
+// add retracted it), not a new add: approving would store the change
+// under the change bucket's authority.
+func TestApproveFactChangeRefusedAfterUndo(t *testing.T) {
+	d := newDB(t)
+	cfg := store.Config{}
+	t0 := time.Now()
+	add := mustPropose(t, d, cfg, "mcp", proposedFact("c2.app.port", "8080", "guessed in session"), t0)
+	if err := Approve(d, "user", "checked", add.ID, t0); err != nil {
+		t.Fatalf("Approve (add): %v", err)
+	}
+	change := mustPropose(t, d, cfg, "mcp", proposedFact("c2.app.port", "9091", "guessed later"), t0.Add(time.Minute))
+	if change.BaseValue != "8080" {
+		t.Fatalf("BaseValue = %q, want the frozen current value", change.BaseValue)
+	}
+	// The undo of the add retracts the fact through
+	// facts.RetractTx: the key has no current row any more.
+	if _, err := Undo(d, cfg, "fact-"+strconv.FormatInt(add.ID, 10), "the add was wrong", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("Undo (the add): %v", err)
+	}
+	cur, err := facts.CurrentRow(d.SQL(), "c2.app.port")
+	if err != nil {
+		t.Fatalf("facts.CurrentRow: %v", err)
+	}
+	if cur.Key != "" {
+		t.Fatalf("current row %q, want none (the undo retracted the add)", cur.Value)
+	}
+	err = Approve(d, "user", "checked", change.ID, t0.Add(3*time.Minute))
+	if err == nil {
+		t.Fatal("Approve accepted a fact change whose base is gone")
+	}
+	if want := "memorai: the fact changed since this proposal; reject it and propose again"; err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	got, gerr := Get(d, change.ID)
+	if gerr != nil {
+		t.Fatalf("Get: %v", gerr)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open (the refusal commits nothing)", got.State)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM facts WHERE key=?`, "c2.app.port").Scan(&n); err != nil {
+		t.Fatalf("count facts: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("facts has %d rows, want 1 (the retracted add; the change added none)", n)
+	}
+}
