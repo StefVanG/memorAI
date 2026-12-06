@@ -2206,8 +2206,8 @@ func TestMineExitStatus(t *testing.T) {
 	// Two synthetic interactive sessions in the fixture's claude
 	// root, one user turn each, distinct markers; when refuseMarker
 	// is set, the server answers 503 the requests carrying it.
-	// Returns the server's request count.
-	setup := func(t *testing.T, refuseMarker string) *int32 {
+	// Returns the data home and the server's request count.
+	setup := func(t *testing.T, refuseMarker string) (string, *int32) {
 		t.Helper()
 		home, now := historySurveyHome(t)
 		root := filepath.Join(os.Getenv("HOME"), "claude")
@@ -2266,7 +2266,7 @@ func TestMineExitStatus(t *testing.T) {
 		if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
 			t.Fatalf("backfill exited %d: %s", rc, errOut.String())
 		}
-		return &requests
+		return home, &requests
 	}
 	counter := func(t *testing.T, out *bytes.Buffer, name string) int {
 		t.Helper()
@@ -2284,7 +2284,7 @@ func TestMineExitStatus(t *testing.T) {
 	}
 
 	t.Run("a failed session exits 1", func(t *testing.T) {
-		requests := setup(t, "marker-two")
+		_, requests := setup(t, "marker-two")
 		var out, errOut bytes.Buffer
 		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 1 {
 			t.Fatalf("mine exited %d, want 1 (one session failed):\n%s%s", rc, out.String(), errOut.String())
@@ -2306,7 +2306,7 @@ func TestMineExitStatus(t *testing.T) {
 	})
 
 	t.Run("all answered exits 0", func(t *testing.T) {
-		_ = setup(t, "")
+		_, _ = setup(t, "")
 		var out, errOut bytes.Buffer
 		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
 			t.Fatalf("mine exited %d, want 0:\n%s%s", rc, out.String(), errOut.String())
@@ -2323,7 +2323,7 @@ func TestMineExitStatus(t *testing.T) {
 	})
 
 	t.Run("the max cap is a planned stop, exit 0", func(t *testing.T) {
-		_ = setup(t, "")
+		_, _ = setup(t, "")
 		var out, errOut bytes.Buffer
 		if rc := cli.Run([]string{"mine", "--max", "1"}, &out, &errOut, time.Now()); rc != 0 {
 			t.Fatalf("mine exited %d, want 0 (the --max stop is planned):\n%s%s", rc, out.String(), errOut.String())
@@ -2340,7 +2340,7 @@ func TestMineExitStatus(t *testing.T) {
 	})
 
 	t.Run("paused is a planned stop, exit 0", func(t *testing.T) {
-		requests := setup(t, "")
+		_, requests := setup(t, "")
 		var out, errOut bytes.Buffer
 		if rc := cli.Run([]string{"mine", "pause"}, &out, &errOut, time.Now()); rc != 0 {
 			t.Fatalf("mine pause exited %d: %s", rc, errOut.String())
@@ -2361,6 +2361,45 @@ func TestMineExitStatus(t *testing.T) {
 		}
 		if errOut.String() != "" {
 			t.Errorf("mine printed to stderr: %s", errOut.String())
+		}
+	})
+
+	t.Run("an unreadable pause flag exits 1", func(t *testing.T) {
+		home, requests := setup(t, "")
+		// Make the settings read fail the way the existing
+		// pause-unreadable test makes it fail: the store cannot be
+		// read for the pause flag. A dropped settings table fails
+		// every read, across handles.
+		d := openDB(t, home)
+		if err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+			if _, err := tx.Exec(`DROP TABLE settings`); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("drop the settings table: %v", err)
+		}
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 1 {
+			t.Fatalf("mine exited %d, want 1 (the pause flag could not be read):\n%s%s",
+				rc, out.String(), errOut.String())
+		}
+		// The counters still print: the report describes the run as
+		// it was, and nothing was sent.
+		if s := counter(t, &out, "sessions"); s != 0 {
+			t.Errorf("sessions = %d, want 0:\n%s", s, out.String())
+		}
+		if r := counter(t, &out, "requests"); r != 0 {
+			t.Errorf("requests = %d, want 0 (stopped before the first request):\n%s", r, out.String())
+		}
+		if got := atomic.LoadInt32(requests); got != 0 {
+			t.Errorf("server saw %d requests, want 0", got)
+		}
+		if !strings.Contains(out.String(), "stopped: pause unreadable") {
+			t.Errorf("the stop reason is not printed:\n%s", out.String())
+		}
+		if errOut.String() != "mine: the pause flag could not be read\n" {
+			t.Errorf("stderr = %q, want the fixed pause-unreadable line", errOut.String())
 		}
 	})
 }

@@ -3043,12 +3043,19 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 	if err := store.RequireInitialized(home); err != nil {
 		return fail(err, stderr)
 	}
+	// The current config: the pass-2 not-done count judges skipped
+	// rows with the same terminal rule mine uses, against the
+	// config's window limit (Codex #3).
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
 	d, err := openDB(home)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	s, err := mining.Coverage(d)
+	s, err := mining.Coverage(d, cfg)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -3104,10 +3111,12 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 // — then the stop reason when the run stopped early. It never prints
 // chat text: counters and reasons only. The exit status is 0 for a
 // finished run and a planned stop (the cap, the deadline, the pause,
-// the queue full, a flagged batch), and 1 when a session failed or
-// the model stopped the run — one line on stderr after the counters:
-// `mine: <n> sessions failed`, or `mine: stopped by a model
-// failure`; the other sessions' summaries are stored either way.
+// the queue full, a flagged batch), and 1 when a session failed, the
+// model stopped the run, or the pause flag could not be read (the
+// run failed closed) — one line on stderr after the counters:
+// `mine: <n> sessions failed`, `mine: stopped by a model failure`,
+// or `mine: the pause flag could not be read`; the other sessions'
+// summaries are stored either way.
 // Off by default: a disabled or
 // incomplete model block prints the exact hint and exits 1, without
 // sending anything; an agent block whose CLI is not on PATH prints
@@ -3207,15 +3216,23 @@ func runMine(rest []string, stdout, stderr io.Writer) int {
 	if rep.Stopped != "" {
 		fmt.Fprintf(stdout, "stopped: %s\n", rep.Stopped)
 	}
-	// A failed session or a model stop makes the run unclean:
-	// everything printed, one line on stderr, exit 1. The stored
-	// work (the other sessions' summaries) is kept.
+	// A failed session, a model stop or an unreadable pause flag
+	// makes the run unclean: everything printed, one line on stderr,
+	// exit 1. The stored work (the other sessions' summaries) is
+	// kept.
 	if rep.Failed > 0 {
 		fmt.Fprintf(stderr, "mine: %d sessions failed\n", rep.Failed)
 		return 1
 	}
 	if rep.ModelFailed {
 		fmt.Fprintln(stderr, "mine: stopped by a model failure")
+		return 1
+	}
+	if rep.PauseUnreadable {
+		// The run failed closed on a store read (Codex #4): a
+		// scheduler that polls the exit status must not record
+		// success.
+		fmt.Fprintln(stderr, "mine: the pause flag could not be read")
 		return 1
 	}
 	return 0

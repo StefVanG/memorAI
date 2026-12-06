@@ -655,7 +655,7 @@ func TestStoreLessonScanQueueFullIsPending(t *testing.T) {
 	if got := setting(t, d, "backfill_store_pending"); got != "superseded-decisions,rejected-items" {
 		t.Errorf("backfill_store_pending = %q, want both scans named (the first stopped at the cap, the second never ran)", got)
 	}
-	s, err := Coverage(d)
+	s, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatalf("Coverage: %v", err)
 	}
@@ -689,7 +689,7 @@ func TestStoreLessonScanQueueFullIsPending(t *testing.T) {
 	if got := setting(t, d, "backfill_store_pending"); got != "" {
 		t.Errorf("backfill_store_pending = %q, want empty (both scans finished)", got)
 	}
-	s2, err := Coverage(d)
+	s2, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatalf("Coverage (run 2): %v", err)
 	}

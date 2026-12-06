@@ -241,7 +241,49 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 		Name:        "memorai_impact",
 		Description: "Call before planning a change: what it affects downstream, what it inherits upstream, unknown boundaries, lessons.",
 	}, impactHandler(d, home, workdir, names))
+	// The SDK's schema validation runs before the handlers and
+	// copies the rejected value into the tool response (Codex #6):
+	// a secret a client sends in a bad field would be echoed back
+	// in the error and retained again in the transcript. A
+	// receiving middleware passes the error text of every failed
+	// tools/call through the secret gate — span by span, so the
+	// rest of the message (what was wrong, what is allowed) stays
+	// readable. The handlers' own errors are already redacted; this
+	// is the second pass over the same text, and redaction is
+	// idempotent on it.
+	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if method != "tools/call" {
+				return res, err
+			}
+			if err != nil {
+				return res, errors.New(redactErrorText(err.Error()))
+			}
+			if r, ok := res.(*mcp.CallToolResult); ok && r.IsError {
+				for _, c := range r.Content {
+					if t, ok := c.(*mcp.TextContent); ok {
+						t.Text = redactErrorText(t.Text)
+					}
+				}
+			}
+			return res, err
+		}
+	})
 	return s
+}
+
+// redactErrorText passes an agent-facing error text through the
+// secret gate span by span, with the same [hidden] marker
+// secrets.Redact uses: secrets.Redact is all-or-nothing (the whole
+// message becomes [hidden]), which would also hide what was wrong
+// and what is allowed — the SDK's enum error names both, and the
+// client still needs them. A value is hidden wherever it occurs;
+// the rest of the message stays readable. The dropped count is not
+// reported here: an error line is not a cleaned source span.
+func redactErrorText(text string) string {
+	out, _ := secrets.CleanWith(text, "[hidden]")
+	return out
 }
 
 // sessionStartHandler reports exactly what the CLI's session-start

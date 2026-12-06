@@ -491,11 +491,13 @@ memorai restore --check
   text; `memorai coverage`'s `pass 2:` block shows the standing
   state. Exit 0 when the run finished or stopped on a planned
   reason (`--max`, `--until`, the pause, the queue full, a flagged
-  batch); exit 1 when a session failed or the model stopped the
+  batch); exit 1 when a session failed, the model stopped the
   run (a failed canary, a timeout, an agent failure, three
-  failures in a row) — one line on stderr, `mine: <n> sessions
-  failed` or `mine: stopped by a model failure`, with the other
-  sessions' summaries stored either way. A flagged batch stops a new run with the stop message
+  failures in a row), or the pause flag could not be read (the run
+  fails closed) — one line on stderr, `mine: <n> sessions
+  failed`, `mine: stopped by a model failure`, or `mine: the
+  pause flag could not be read`, with the other sessions'
+  summaries stored either way. A flagged batch stops a new run with the stop message
   (**Batch quality**, below); `memorai mine report` reads the batch
   lines and `memorai mine clear <id>` lifts a flagged batch's hold.
   Schedule it when no executor uses the model: at night, the way
@@ -1143,10 +1145,12 @@ so each batch's output can be traced in the pass-2 table.
 items: `memorai mine report` prints one line per batch — proposed,
 approved, rejected, open and the confirmed rate (`-` while the batch
 has no decided item, so a fresh batch does not read as 0% confirmed),
-`, model <name>` when the run's rows recorded the model that produced
-the batch (the configured model name, or `<agent>:<model>` /
+`, model <name>` when the run that opened the batch recorded its
+model (the configured model name, or `<agent>:<model>` /
 `<agent>:default` for an agent transport — so a batch is never
-attributed to its source history alone), `FLAGGED` when the batch is
+attributed to its source history alone; the model is stored against
+the batch number, so a re-mine of the session with another model
+keeps the old batch's attribution), `FLAGGED` when the batch is
 flagged — and `, cleared` after
 `memorai mine clear <id>`: the flag is a fact about the batch, so the
 mark stays on the report while the hold on its open items and on new

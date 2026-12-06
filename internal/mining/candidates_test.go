@@ -504,7 +504,7 @@ func TestQueueCapLeavesPending(t *testing.T) {
 	if n := minedCount(t, d, "open"); n != 2 {
 		t.Errorf("open mined after run 2 = %d, want 2 (back at the cap)", n)
 	}
-	s, err := Coverage(d)
+	s, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatalf("Coverage: %v", err)
 	}

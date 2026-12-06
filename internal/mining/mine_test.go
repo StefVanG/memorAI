@@ -1240,3 +1240,115 @@ func TestMineRecordsModel(t *testing.T) {
 		}
 	})
 }
+
+// TestBatchModelSurvivesRemine (Codex #2): the run's model is stored
+// against the batch the run takes — a re-mine with a different model
+// moves the pass2 row to the new batch, and the old batch's model
+// would be lost with it: BatchQuality must report each batch's own
+// model, whatever the pass2 rows carry now.
+func TestBatchModelSurvivesRemine(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	// The answer carries a note item: only the model's items carry
+	// the batch on the review items, so without one the batch would
+	// not appear in the quality report at all. The note text differs
+	// between the two runs: a repeated item is a known hash and is
+	// not proposed again, so the second batch needs its own item.
+	var sent int32
+	itemResult := func() string {
+		text := "The user prefers sqlite"
+		if atomic.AddInt32(&sent, 1) > 1 {
+			text = "The user prefers a single store"
+		}
+		return `{"summary":"They wanted a parser fix and chose sqlite","summary_lines":[1],"items":[{"kind":"note","text":"` + text + `","lines":[1]}]}`
+	}
+	m := newFakeModel(t, func(string, string) string { return itemResult() })
+	seedSessions(t, cfg.History[0].Path, "a")
+	backfillSeed(t, d, cfg)
+	cfg.Model.Model = "a"
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep1, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep1.Summarized != 1 || rep1.Batch != 1 {
+		t.Fatalf("run 1 = %+v, want 1 summarized, batch 1", rep1)
+	}
+	// Decide the summary, let the session grow, mine it with a
+	// different model: the pass2 row moves to batch 2.
+	for _, it := range openReviewItems(t, d) {
+		if err := review.Approve(d, "user", "checked the quotes", it.ID, mineNow); err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+	}
+	appendSessionLine(t, root, "a.jsonl", strings.Repeat("a", 32),
+		"11111111-0000-4000-8000-0000000000bb", "2026-01-02T09:06:00.000Z",
+		"marker-a a turn added after the first mine")
+	cfg.Model.Model = "b"
+	rep2, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Summarized != 1 || rep2.Batch != 2 {
+		t.Fatalf("run 2 = %+v, want 1 summarized, batch 2", rep2)
+	}
+	if r := pass2Rows(t, d)["claude-code:"+strings.Repeat("a", 32)]; r.Batch != 2 || r.Model != "b" {
+		t.Fatalf("row = %+v, want the single pass2 row in batch 2 with model b", r)
+	}
+	batches, err := BatchQuality(d, cfg)
+	if err != nil {
+		t.Fatalf("BatchQuality: %v", err)
+	}
+	models := map[int]string{}
+	for _, b := range batches {
+		models[b.ID] = b.Model
+	}
+	if models[1] != "a" {
+		t.Errorf("batch 1 model = %q, want %q (the model of the run that opened it)", models[1], "a")
+	}
+	if models[2] != "b" {
+		t.Errorf("batch 2 model = %q, want %q", models[2], "b")
+	}
+}
+
+// TestMineRefusesSecretModelName (Codex #5): a configured model name
+// matching a secret pattern is not used at all — the run refuses
+// before any request or row write, with the fixed field-only
+// message (no value), and neither pass2 nor the audit carries the
+// value.
+func TestMineRefusesSecretModelName(t *testing.T) {
+	_, _, cfg, d := mineEnv(t)
+	// The canary is built at runtime so no source line itself
+	// matches a rule: this repo will be public.
+	modelName := "sk-" + strings.Repeat("a", 20)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	seedSessions(t, cfg.History[0].Path, "a")
+	backfillSeed(t, d, cfg)
+	cfg.Model.Model = modelName
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	_, err = Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err == nil || err.Error() != "memorai: model.model matches a secret pattern; not used" {
+		t.Fatalf("Mine err = %v, want the fixed secret-model message", err)
+	}
+	if got := atomic.LoadInt32(&m.requests); got != 0 {
+		t.Errorf("requests = %d, want 0 (the run refuses before any request)", got)
+	}
+	if rows := pass2Rows(t, d); len(rows) != 0 {
+		t.Errorf("pass2 rows = %d, want 0 (no row write)", len(rows))
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM audit WHERE before LIKE ? OR after LIKE ?`,
+		"%"+modelName+"%", "%"+modelName+"%").Scan(&n); err != nil {
+		t.Fatalf("query the audit: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("audit events carrying the model value = %d, want 0", n)
+	}
+}

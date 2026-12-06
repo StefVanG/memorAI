@@ -796,8 +796,11 @@ func writeRunSettings(d *db.DB, discovered, duplicates int, rootErrors, storePen
 // dropped secret spans — and the completeness verdict. Complete is
 // false when: no backfill has ever run; any root failed to read in
 // the last run; any source is failed; or any source is pending
-// (a --max run that stopped early, with its count).
-func Coverage(d *db.DB) (Summary, error) {
+// (a --max run that stopped early, with its count). cfg is the
+// current config: the pass-2 not-done count judges a skipped row
+// with the same terminal rule mine uses, against the config's
+// window limit (Codex #3).
+func Coverage(d *db.DB, cfg store.Config) (Summary, error) {
 	s := Summary{
 		ByKind:    map[string]int{},
 		ByAdapter: map[string]int{},
@@ -876,14 +879,43 @@ func Coverage(d *db.DB) (Summary, error) {
 		} else {
 			p2.Models = models
 		}
-		// Not done: a parsed session with no pass2 row yet, or a
-		// failed one that is due a retry. A summarized or skipped
-		// row is a terminal state for its digest.
-		if err := q.QueryRow(`SELECT COUNT(*) FROM coverage c
-			LEFT JOIN pass2 p ON p.source = c.source
-			WHERE c.kind = 'session' AND c.state = 'parsed'
-			  AND (p.source IS NULL OR p.state = 'failed')`).Scan(&p2.NotDone); err != nil {
-			return s, fmt.Errorf("memorai: pass2 not done: %w", err)
+		// Not done: a parsed session the job has not reached a
+		// terminal state for — judged with the same terminal rule
+		// mine uses, against the current config's window limit
+		// (Codex #3): no row yet, a failed row due a retry, a
+		// source-gone skip (the file may be back), and a too-long
+		// skip while a raised limit now fits the session — mine
+		// would re-send it.
+		{
+			rows, err := q.Query(`SELECT p.source, p.state, p.reason, p.windows
+				FROM coverage c LEFT JOIN pass2 p ON p.source = c.source
+				WHERE c.kind = 'session' AND c.state = 'parsed'`)
+			if err != nil {
+				return s, fmt.Errorf("memorai: pass2 not done: %w", err)
+			}
+			for rows.Next() {
+				var (
+					src, state, reason sql.NullString
+					windows            sql.NullInt64
+				)
+				if err := rows.Scan(&src, &state, &reason, &windows); err != nil {
+					rows.Close()
+					return s, fmt.Errorf("memorai: pass2 not done: %w", err)
+				}
+				if !src.Valid {
+					p2.NotDone++
+					continue
+				}
+				r := pass2Row{State: state.String, Reason: reason.String, Windows: int(windows.Int64)}
+				if !terminalRow(r, cfg.Model.MaxWindows) {
+					p2.NotDone++
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return s, fmt.Errorf("memorai: pass2 not done: %w", err)
+			}
+			rows.Close()
 		}
 		if v, err := settingOf(q, pausedKey); err != nil {
 			return s, err

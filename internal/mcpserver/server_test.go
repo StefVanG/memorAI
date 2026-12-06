@@ -1956,3 +1956,31 @@ func TestMCPAppliedAloneReply(t *testing.T) {
 		t.Fatalf("open items = %d, want none (the proposal applied alone)", len(open))
 	}
 }
+
+// TestSaidByValidationRedacted (Codex #6): the SDK's schema
+// validation runs before the handler and copies the rejected value
+// into the tool response — a secret in said_by must not leak there:
+// the error is redacted (no value) and still says said_by must be
+// one of user, agent.
+func TestSaidByValidationRedacted(t *testing.T) {
+	// The canary is built at runtime so no source line itself
+	// matches a rule: this repo will be public.
+	secret := "sk-" + strings.Repeat("b", 24)
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+	text, isError := callTool(t, ctx, cs, "memorai_note", map[string]any{
+		"evidence": "the user asked at the start of the session",
+		"said_by":  secret,
+	})
+	if !isError {
+		t.Fatalf("note (a secret in said_by) succeeded: %s", text)
+	}
+	if strings.Contains(text, secret) {
+		t.Errorf("the error text carries the secret: %s", text)
+	}
+	for _, part := range []string{"user", "agent"} {
+		if !strings.Contains(text, part) {
+			t.Errorf("the error text lost the constraint, lacks %q: %s", part, text)
+		}
+	}
+}

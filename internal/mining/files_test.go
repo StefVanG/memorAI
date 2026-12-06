@@ -370,7 +370,7 @@ func TestPatternWithoutMatchIsCovered(t *testing.T) {
 	if !ok || row.State != "skipped" || row.Reason != "no match" {
 		t.Fatalf("rows = %v, want the no-match row skipped with reason no match", rows)
 	}
-	s, err := Coverage(d)
+	s, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatalf("Coverage: %v", err)
 	}

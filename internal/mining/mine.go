@@ -61,6 +61,18 @@ var ErrMiningOff = errors.New("mining is off: run memorai setup model, or set mo
 // lock: it exits at once and sends nothing.
 var ErrMineBusy = errors.New("memorai: another mine run is active")
 
+// ErrSecretModelName is what Mine reports when the configured model
+// name matches a secret pattern (Codex #5): a credential pasted into
+// model.model would be stored in every pass2 row the run writes and
+// printed by coverage. Fixed text — the field is named, the value is
+// not.
+var ErrSecretModelName = errors.New("memorai: model.model matches a secret pattern; not used")
+
+// ErrSecretAgentName is the model.agent counterpart of
+// ErrSecretModelName: the agent name lands in the recorded model
+// identity the same way.
+var ErrSecretAgentName = errors.New("memorai: model.agent matches a secret pattern; not used")
+
 // MineOptions bounds one Mine run.
 type MineOptions struct {
 	// MaxSessions is the most sessions the run processes; 0 keeps the
@@ -110,10 +122,15 @@ type MineReport struct {
 	// or its transport: a failed canary, a timeout, three failed
 	// sessions in a row (model keeps failing), or an agent
 	// transport's fixed reason. A run that stopped on a planned
-	// reason — max sessions, until, pause, pause unreadable, queue
-	// full, a flagged batch — or went on after isolated failures
-	// leaves it false (those failures are Failed's to report).
+	// reason — max sessions, until, pause, queue full, a flagged
+	// batch — or went on after isolated failures leaves it false
+	// (those failures are Failed's to report).
 	ModelFailed bool
+	// PauseUnreadable is true when the run stopped because the
+	// pause flag could not be read (pause unreadable): a store read
+	// failure, not a planned stop — the run failed closed and the
+	// CLI exits 1 (Codex #4).
+	PauseUnreadable bool
 }
 
 // pass2Row is one row of the pass-2 table (migration 7): the
@@ -222,8 +239,13 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 	// The model every row the run writes records (finding 8): the
 	// client is built from this same block, so the identity is the
 	// transport's. Provenance only — the unchanged-digest shortcut
-	// never reads it (no re-mining on a model switch).
-	modelID := modelIdentity(cfg.Model)
+	// never reads it (no re-mining on a model switch). A secret-
+	// matching name refuses the run before any request or row write
+	// (Codex #5).
+	modelID, err := modelIdentity(cfg.Model)
+	if err != nil {
+		return MineReport{}, err
+	}
 	lock, err := lockMine()
 	if err != nil {
 		return MineReport{}, err
@@ -268,14 +290,27 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 	// The batch this run's rows belong to: 1 + the highest batch
 	// stored, fixed at the first request the run sends. A run that
 	// sends none stores batch 0 on its rows (the batch quality,
-	// task 5, measures runs that sent work to the model).
+	// task 5, measures runs that sent work to the model). Fixing the
+	// batch also stores the run's model against it (Codex #2): a
+	// re-mine moves the pass2 row to the new batch, so the row
+	// alone cannot answer which model opened the old batch.
 	batch := 0
 	batchFixed := false
-	fixBatch := func() {
+	fixBatch := func() error {
 		if !batchFixed {
 			batch = maxBatch + 1
 			batchFixed = true
+			return storeBatchModel(ctx, d, batch, modelID)
 		}
+		return nil
+	}
+	// noteStop records the early stop's reason, and with it the
+	// store's failure: pause unreadable means the pause flag could
+	// not be read — a failure, not a planned stop — and it is the
+	// flag the CLI checks for exit 1 (Codex #4).
+	noteStop := func(reason string) {
+		rep.Stopped = reason
+		rep.PauseUnreadable = reason == "pause unreadable"
 	}
 	// The mined queue's cap, resolved like the backfill resolves it:
 	// the pre-request stop (a session whose first request would
@@ -306,7 +341,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			break
 		}
 		if stop, reason := stopped(ctx, opt.Until, d, now); stop {
-			rep.Stopped = reason
+			noteStop(reason)
 			break
 		}
 
@@ -464,7 +499,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			// The canary may have waited: the stop checks run
 			// again before the first window.
 			if stop, reason := stopped(ctx, opt.Until, d, now); stop {
-				rep.Stopped = reason
+				noteStop(reason)
 				return rep, nil
 			}
 		}
@@ -503,7 +538,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 		windowFailed := false
 		for _, w := range ws {
 			if stop, reason := stopped(ctx, opt.Until, d, now); stop {
-				rep.Stopped = reason
+				noteStop(reason)
 				return rep, nil
 			}
 			// Only a request that actually went out grows the
@@ -518,7 +553,9 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 				row.Requests = sessReqs
 				// The request was sent: the run belongs to a
 				// batch from here on, whatever the answer.
-				fixBatch()
+				if err := fixBatch(); err != nil {
+					return rep, err
+				}
 			}
 			if err != nil {
 				if model.StopsRun(err) {
@@ -592,7 +629,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			// the merged summary's lines can be checked against the
 			// windows' lines (ParseMerge gets the union).
 			if stop, reason := stopped(ctx, opt.Until, d, now); stop {
-				rep.Stopped = reason
+				noteStop(reason)
 				return rep, nil
 			}
 			before := c.Requests()
@@ -600,7 +637,9 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			if c.Requests() > before {
 				sessReqs++
 				row.Requests = sessReqs
-				fixBatch()
+				if err := fixBatch(); err != nil {
+					return rep, err
+				}
 			}
 			if err != nil {
 				if model.StopsRun(err) {
@@ -819,12 +858,20 @@ func BatchQuality(d *db.DB, cfg store.Config) ([]Batch, error) {
 		} else {
 			b.Cleared = v != ""
 		}
-		// The model of the run that opened the batch (finding 8):
-		// one client sent every request of the run, so any of the
-		// batch's pass2 rows with a recorded model answers. '' is
-		// not a value: pre-migration-13 rows carry it, and the
-		// report shows the model only when it is set.
-		if err := d.SQL().QueryRow(
+		// The model of the run that opened the batch (finding 8,
+		// Codex #2): the run stores it against the batch number,
+		// because a re-mine moves the batch's only pass2 row to the
+		// new batch and the old attribution would be lost with it.
+		// The pass2 lookup stays as the fallback for batches opened
+		// before this key existed — one client sent every request
+		// of a run, so any of its rows with a recorded model
+		// answers; '' is not a value (pre-migration-13 rows carry
+		// it), and the report shows the model only when it is set.
+		if v, err := settingOf(d.SQL(), batchModelKey(b.ID)); err != nil {
+			return nil, err
+		} else if v != "" {
+			b.Model = v
+		} else if err := d.SQL().QueryRow(
 			`SELECT model FROM pass2 WHERE batch=? AND model != '' ORDER BY source LIMIT 1`,
 			b.ID).Scan(&b.Model); err != nil {
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -843,6 +890,45 @@ func BatchQuality(d *db.DB, cfg store.Config) ([]Batch, error) {
 // batch: while it is set, the batch's flag holds nothing.
 func clearedKey(id int) string {
 	return fmt.Sprintf("pass2_cleared_%d", id)
+}
+
+// batchModelKey is the settings key the run's model is stored under,
+// for the batch the run opened: mine_batch_model.<n> (Codex #2). A
+// re-mine with another model moves the pass2 row to the new batch,
+// so the row alone can no longer answer which model opened the old
+// batch; the setting stays with the batch.
+func batchModelKey(n int) string {
+	return fmt.Sprintf("mine_batch_model.%d", n)
+}
+
+// storeBatchModel stores the run's model against the batch the run
+// took, in one audited write, once — the call site (fixBatch) runs
+// it only when the batch number is fixed. A batch that never gets a
+// review item never appears in the batch quality, so a key without
+// items under it is simply unread, not an orphan to clean. Storing
+// the value the key already holds is a no-op, like SetCleared.
+func storeBatchModel(ctx context.Context, d *db.DB, batch int, modelID string) error {
+	key := batchModelKey(batch)
+	return d.Write(ctx, func(tx *sql.Tx) ([]db.Event, error) {
+		var old string
+		if err := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&old); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("memorai: read setting %s: %w", key, err)
+			}
+		}
+		if old == modelID {
+			return nil, nil
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			key, modelID); err != nil {
+			return nil, err
+		}
+		return []db.Event{{
+			Actor: auditActor, Op: "mine", Table: "settings",
+			RecordID: key, Before: old, After: modelID,
+		}}, nil
+	})
 }
 
 // SetCleared stores the cleared flag of one batch (memorai mine
@@ -1087,15 +1173,24 @@ func openMined(d *db.DB) (int, error) {
 // names no model — the CLI's own default is not a model identity,
 // so it is marked unknown. The client is built from this same
 // config block (model.Open / model.New), so the block says which
-// transport carried the windows.
-func modelIdentity(m store.ModelConfig) string {
+// transport carried the windows. An input that matches a secret
+// pattern is not an identity at all (Codex #5): the error names the
+// field, never the value, and the run refuses before any request or
+// row write.
+func modelIdentity(m store.ModelConfig) (string, error) {
+	if secrets.Contains(m.Model) {
+		return "", ErrSecretModelName
+	}
+	if secrets.Contains(m.Agent) {
+		return "", ErrSecretAgentName
+	}
 	if m.Agent != "" {
 		if m.Model != "" {
-			return m.Agent + ":" + m.Model
+			return m.Agent + ":" + m.Model, nil
 		}
-		return m.Agent + ":default"
+		return m.Agent + ":default", nil
 	}
-	return m.Model
+	return m.Model, nil
 }
 
 // writePass2 writes r in its own db.Write, with one audit event

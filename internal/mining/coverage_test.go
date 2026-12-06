@@ -18,6 +18,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/history"
+	"github.com/StefVanG/memorai/internal/model"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -360,7 +361,7 @@ func TestSymlinkHistoryRootIsIncomplete(t *testing.T) {
 	if got := setting(t, d, "backfill_root_errors"); got != `["`+want+`"]` {
 		t.Errorf("backfill_root_errors = %s, want %q", got, `["`+want+`"]`)
 	}
-	sum, err := Coverage(d)
+	sum, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +389,7 @@ func TestSymlinkHistoryRootIsIncomplete(t *testing.T) {
 	if _, err := Backfill(d, cfg, "", Options{}, now.Add(time.Hour)); err != nil {
 		t.Fatalf("Backfill run 2: %v", err)
 	}
-	sum, err = Coverage(d)
+	sum, err = Coverage(d, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,8 +476,8 @@ func TestBackfillResumesAndSkipsUnchanged(t *testing.T) {
 // with the reason.
 func TestCoverageCannotProveComplete(t *testing.T) {
 	t.Run("never run", func(t *testing.T) {
-		_, _, _, d := env(t)
-		s, err := Coverage(d)
+		_, _, cfg, d := env(t)
+		s, err := Coverage(d, cfg)
 		if err != nil {
 			t.Fatalf("Coverage: %v", err)
 		}
@@ -505,7 +506,7 @@ func TestCoverageCannotProveComplete(t *testing.T) {
 		if len(rep.RootErrors) != 1 {
 			t.Fatalf("RootErrors = %v, want one", rep.RootErrors)
 		}
-		s, err := Coverage(d)
+		s, err := Coverage(d, cfg)
 		if err != nil {
 			t.Fatalf("Coverage: %v", err)
 		}
@@ -522,7 +523,7 @@ func TestCoverageCannotProveComplete(t *testing.T) {
 		if _, err := Backfill(d, cfg, "", Options{}, testNow()); err != nil {
 			t.Fatalf("Backfill: %v", err)
 		}
-		s, err := Coverage(d)
+		s, err := Coverage(d, cfg)
 		if err != nil {
 			t.Fatalf("Coverage: %v", err)
 		}
@@ -559,7 +560,7 @@ func TestCoverageCannotProveComplete(t *testing.T) {
 		if rep.Sources != 3 || rep.Parsed != 1 || rep.Pending != 2 {
 			t.Errorf("report = %+v, want 3 sources: 1 parsed, 2 pending", rep)
 		}
-		s, err := Coverage(d)
+		s, err := Coverage(d, cfg)
 		if err != nil {
 			t.Fatalf("Coverage: %v", err)
 		}
@@ -651,7 +652,7 @@ func TestBackfillMaxStopsAndResumes(t *testing.T) {
 		}
 	}
 
-	s, err := Coverage(d)
+	s, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatalf("Coverage: %v", err)
 	}
@@ -755,7 +756,7 @@ func TestBackfillDuplicateSessionIDStable(t *testing.T) {
 
 	// The duplicates do not make the coverage incomplete: the content
 	// is in the winner, and nothing failed or stopped early.
-	s, err := Coverage(d)
+	s, err := Coverage(d, cfg)
 	if err != nil {
 		t.Fatalf("Coverage: %v", err)
 	}
@@ -857,5 +858,57 @@ func TestBackfillSkipsAgentRuns(t *testing.T) {
 	}
 	if sib.State != "parsed" || sib.Reason != "" {
 		t.Errorf("sibling row = %s/%s, want parsed with no reason (the name prefix must not match)", sib.State, sib.Reason)
+	}
+}
+
+// TestCoverageCountsRetryableTooLong (Codex #3): the
+// eligible-not-yet-done count uses the same terminal rule mine uses,
+// with the current config: a too-long skip is counted not-yet-done
+// once a raised window limit fits the session (mine would re-send
+// it), and done while the limit still does not.
+func TestCoverageCountsRetryableTooLong(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	cfg.Model.WindowChars = 400
+	cfg.Model.MaxWindows = 1
+	turn := "marker-a " + strings.Repeat("word ", 50)
+	writeSession(t, root, "a.jsonl", strings.Repeat("a", 32),
+		[]string{turn, turn, turn})
+	backfillSeed(t, d, cfg)
+	m := newFakeModel(t, func(string, string) string { return validResult })
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+	rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if rep.Skipped != 1 || rep.Requests != 0 {
+		t.Fatalf("report = %+v, want 1 skipped, 0 requests", rep)
+	}
+	want := "claude-code:" + strings.Repeat("a", 32)
+	if r := pass2Rows(t, d)[want]; r.State != "skipped" || r.Reason != "too long (3 windows)" || r.Windows != 3 {
+		t.Fatalf("row = %+v, want skipped, too long (3 windows), 3 windows", r)
+	}
+
+	// The limit still 1: the skip is terminal, the session is done.
+	s, err := Coverage(d, cfg)
+	if err != nil {
+		t.Fatalf("Coverage: %v", err)
+	}
+	if s.Pass2 == nil || s.Pass2.NotDone != 0 {
+		t.Fatalf("limit 1: Pass2 = %+v, want not-yet-done 0 (the skip is terminal)", s.Pass2)
+	}
+
+	// The limit raised to 5: the same rule mine uses re-sends the
+	// session — coverage counts it under eligible, not yet done.
+	cfg.Model.MaxWindows = 5
+	s, err = Coverage(d, cfg)
+	if err != nil {
+		t.Fatalf("Coverage: %v", err)
+	}
+	if s.Pass2 == nil || s.Pass2.NotDone != 1 {
+		t.Fatalf("limit 5: Pass2 = %+v, want not-yet-done 1 (mine would re-send it)", s.Pass2)
 	}
 }
