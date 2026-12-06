@@ -940,12 +940,14 @@ func sumInvalid(inv Invalid) int {
 
 // terminalRow reports whether an unchanged pass2 row ends the
 // session's mining: summarized, or skipped for a reason that will
-// not change while the digest stays. The two exceptions: a
-// source-gone skip is not terminal (the file may be back: the
-// session is eligible again), and a too-long skip is terminal only
-// while the stored window count still exceeds the current
-// max_windows — a raised limit re-sends the session with its
-// unchanged digest.
+// not change while the digest stays. A FAILED row is not terminal:
+// the failure (a bad model answer, a 503) says nothing about the
+// session's content, and the unchanged digest is re-sent on the next
+// run. The two skip exceptions: a source-gone skip is not terminal
+// (the file may be back: the session is eligible again), and a
+// too-long skip is terminal only while the stored window count still
+// exceeds the current max_windows — a raised limit re-sends the
+// session with its unchanged digest.
 func terminalRow(r pass2Row, maxWindows int) bool {
 	switch {
 	case r.State == "summarized":
@@ -954,8 +956,11 @@ func terminalRow(r pass2Row, maxWindows int) bool {
 		return false
 	case r.State == "skipped" && strings.HasPrefix(r.Reason, "too long"):
 		return maxWindows > 0 && r.Windows > maxWindows
-	default:
+	case r.State == "skipped":
 		return true
+	default:
+		// failed (and any other state): retryable.
+		return false
 	}
 }
 

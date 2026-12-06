@@ -428,6 +428,57 @@ func TestMineFailureIsolated(t *testing.T) {
 	})
 }
 
+// TestMineFailedSessionRetried (regression, task rf 2 review): a
+// FAILED pass2 row is not terminal — the unchanged digest is re-sent
+// on the next run, because the failure (a bad model answer, a 503)
+// says nothing about the session's content. Only summarized rows and
+// unchanged skipped rows (source-gone and the too-long exception
+// aside) are terminal.
+func TestMineFailedSessionRetried(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	failing := true
+	m := newFakeModel(t, func(string, string) string {
+		if failing {
+			return "no json here at all"
+		}
+		return validResult
+	})
+	writeSession(t, root, "a.jsonl", strings.Repeat("a", 32),
+		[]string{"marker-a fix the parser please"})
+	backfillSeed(t, d, cfg)
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+
+	rep1, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep1.Failed != 1 || rep1.Requests != 1 {
+		t.Fatalf("run 1 = %+v, want 1 failed, 1 request", rep1)
+	}
+	want := "claude-code:" + strings.Repeat("a", 32)
+	if r := pass2Rows(t, d)[want]; r.State != "failed" || r.Reason != "unparseable model output" {
+		t.Fatalf("row after run 1 = %+v, want failed with the parser's reason", r)
+	}
+
+	// The endpoint is fixed: same digest, the failed row must be
+	// re-sent and become summarized.
+	failing = false
+	rep2, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Summarized != 1 || rep2.Requests != 1 {
+		t.Fatalf("run 2 = %+v, want 1 summarized, 1 request (a failed row is retryable)", rep2)
+	}
+	if r := pass2Rows(t, d)[want]; r.State != "summarized" {
+		t.Errorf("row after run 2 = %+v, want summarized", r)
+	}
+}
+
 // TestMineMultiWindowMerges: a session that needs four windows sends
 // four window requests and one merge request, and the merge's summary
 // is what the session is summarized with.
