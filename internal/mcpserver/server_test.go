@@ -337,6 +337,69 @@ func TestNoUnattendedMCPTool(t *testing.T) {
 	}
 }
 
+// TestToolSchemasSaidByEnum (phase rf, task 1, finding 13): the
+// five attribution tools publish said_by in their input schemas —
+// required, an enum of the two values, with a field description —
+// so the client's model sees the constraint in tools/list; the
+// server's own check stays behind it.
+func TestToolSchemasSaidByEnum(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, name := range []string{"memorai_note", "memorai_decision", "memorai_lesson", "memorai_rule", "memorai_edge"} {
+		var tool *mcp.Tool
+		for _, tl := range res.Tools {
+			if tl.Name == name {
+				tool = tl
+				break
+			}
+		}
+		if tool == nil {
+			t.Fatalf("ListTools has no %s", name)
+		}
+		schema, ok := tool.InputSchema.(map[string]any)
+		if !ok {
+			t.Fatalf("%s input schema is %T, want a JSON object", name, tool.InputSchema)
+		}
+		required, ok := schema["required"].([]any)
+		if !ok {
+			t.Fatalf("%s schema has no required list: %v", name, schema["required"])
+		}
+		hasSaidBy := false
+		for _, r := range required {
+			if r == "said_by" {
+				hasSaidBy = true
+			}
+		}
+		if !hasSaidBy {
+			t.Fatalf("%s does not require said_by: required = %v", name, required)
+		}
+		props, ok := schema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s schema has no properties: %v", name, schema["properties"])
+		}
+		saidBy, ok := props["said_by"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s schema has no said_by property", name)
+		}
+		enum, ok := saidBy["enum"].([]any)
+		if !ok {
+			t.Fatalf("%s said_by has no enum: %v", name, saidBy)
+		}
+		if len(enum) != 2 || enum[0] != "user" || enum[1] != "agent" {
+			t.Fatalf("%s said_by enum = %v, want [user agent]", name, enum)
+		}
+		desc, _ := saidBy["description"].(string)
+		if desc == "" {
+			t.Fatalf("%s said_by has no field description", name)
+		}
+	}
+}
+
 // TestProposeStatedReportsStaleCopies: an origin stated proposal
 // stores the fact immediately and reports the registered copy: the
 // stored value is stated-unverified (phase 0 cannot verify), so the
@@ -882,32 +945,98 @@ func TestSearchSkipsSecretFacts(t *testing.T) {
 	}
 }
 
-// TestNoteSaidByUserStoredDirectly: a note the agent records as
-// said_by user is stored directly: source class S1, statement
-// evidence flagged as the agent's account (design §4).
+// TestNoteSaidByUserStoredDirectly: a record the agent records as
+// said_by user — a note, a decision or a lesson — is stored
+// directly: source class S1, statement evidence flagged as the
+// agent's account (design §4). A rule is the exception (phase rf,
+// task 1, finding 1): it is queued for the user's own confirmation.
 func TestNoteSaidByUserStoredDirectly(t *testing.T) {
 	home, _, d := newEnv(t)
 	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
 
-	text, isErr := callTool(t, ctx, cs, "memorai_note", map[string]any{
+	tool := func(name string, args map[string]any) string {
+		text, isErr := callTool(t, ctx, cs, name, args)
+		if isErr {
+			t.Fatalf("%s (said_by user) failed: %s", name, text)
+		}
+		return text
+	}
+	stored := func(kind, key string) records.Record {
+		r, err := records.Get(d, kind, key, "global")
+		if err != nil {
+			t.Fatalf("records.Get %s %s: %v", kind, key, err)
+		}
+		if r.SourceClass != "S1" {
+			t.Fatalf("%s source class = %q, want S1 (stated by the user)", kind, r.SourceClass)
+		}
+		if len(r.Evidence) != 1 || r.Evidence[0].Kind != "statement" || !r.Evidence[0].AgentsAccount {
+			t.Fatalf("%s evidence = %+v, want one statement evidence flagged as the agent's account", kind, r.Evidence)
+		}
+		return r
+	}
+
+	text := tool("memorai_note", map[string]any{
 		"key": "style.greeting", "text": "say hi first", "scope": "global",
 		"said_by": "user", "evidence": "the user asked at the start of the session",
 	})
-	if isErr {
-		t.Fatalf("note (said_by user) failed: %s", text)
-	}
 	if !strings.Contains(text, "stored: note style.greeting") {
 		t.Fatalf("note reply %q does not confirm the store", text)
 	}
-	r, err := records.Get(d, "note", "style.greeting", "global")
+	stored("note", "style.greeting")
+
+	text = tool("memorai_decision", map[string]any{
+		"key": "db.driver", "question": "which sqlite driver?", "choice": "modernc",
+		"scope": "global", "said_by": "user", "evidence": "the user chose it in the session",
+	})
+	if !strings.Contains(text, "stored: decision db.driver") {
+		t.Fatalf("decision reply %q does not confirm the store", text)
+	}
+	stored("decision", "db.driver")
+
+	text = tool("memorai_lesson", map[string]any{
+		"key": "port-pitfall", "tried": "changed the port", "outcome": "the site broke",
+		"scope": "global", "said_by": "user", "evidence": "the user says so",
+	})
+	if !strings.Contains(text, "stored: lesson port-pitfall") {
+		t.Fatalf("lesson reply %q does not confirm the store", text)
+	}
+	stored("lesson", "port-pitfall")
+}
+
+// TestRuleSaidByUserQueuesForUser (phase rf, task 1, finding 1): a
+// rule the agent records as said_by user is never stored over MCP —
+// only the user may decide it — so it is queued with the S1 source
+// class the user's statement earns, and the reply says it waits for
+// the user's confirmation.
+func TestRuleSaidByUserQueuesForUser(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connectAs(t, home, t.TempDir(), "a", d)
+
+	text, isErr := callTool(t, ctx, cs, "memorai_rule", map[string]any{
+		"key": "style.tabs", "text": "always use tabs", "scope": "global",
+		"said_by": "user", "evidence": "the user stated it in the session",
+	})
+	if isErr {
+		t.Fatalf("rule (said_by user) failed: %s", text)
+	}
+	if !strings.Contains(text, "waits for your confirmation") {
+		t.Fatalf("rule reply %q does not say it waits for the user's confirmation", text)
+	}
+	if _, err := records.Get(d, "rule", "style.tabs", "global"); err == nil {
+		t.Fatal("the rule was stored over MCP, want it only queued for the user")
+	}
+	items, err := review.Open(d)
 	if err != nil {
-		t.Fatalf("records.Get: %v", err)
+		t.Fatalf("review.Open: %v", err)
 	}
-	if r.SourceClass != "S1" {
-		t.Fatalf("source class = %q, want S1 (stated by the user)", r.SourceClass)
+	if len(items) != 1 {
+		t.Fatalf("open review items = %d, want 1", len(items))
 	}
-	if len(r.Evidence) != 1 || r.Evidence[0].Kind != "statement" || !r.Evidence[0].AgentsAccount {
-		t.Fatalf("evidence = %+v, want one statement evidence flagged as the agent's account", r.Evidence)
+	if items[0].Target != "rule" {
+		t.Fatalf("item target = %q, want rule", items[0].Target)
+	}
+	if items[0].Record.SourceClass != "S1" {
+		t.Fatalf("proposed source class = %q, want S1 (the user's statement)", items[0].Record.SourceClass)
 	}
 }
 

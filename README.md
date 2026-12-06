@@ -662,7 +662,12 @@ An agent stores them through the MCP record tools —
 - `said_by "user"` — you said it in the session — is stored
   directly (S1), with the evidence flagged as the agent's account:
   the record says you said it, the flag says the agent wrote it
-  down.
+  down. One exception: a **rule** you stated is never stored over
+  MCP. It is queued as `queued: rule-<n> waits for your
+  confirmation` and only you decide it, at the CLI (`memorai
+  approve|reject rule-<n>`) — the reviewer agent never does, not
+  even unattended, because a rule is a standing instruction and its
+  attribution is yours.
 - `said_by "agent"` — the agent's own idea — is **never stored**: it
   is queued for review (S3) as `queued for review: <kind>-<n>`.
 
@@ -670,7 +675,11 @@ The queue is decided the way fact proposals are: by you at the CLI
 (`memorai approve|reject <id>`), at any time — or, while you are
 away, by the client named in `reviewer_agent` through
 `memorai_review_approve` / `memorai_review_reject` — never by the
-proposer (see the approval model).
+proposer (see the approval model). A rule stated by the user is the
+one item the reviewer agent never decides (above). The reviewer's
+identity is the name the MCP client declares on initialize
+(`clientInfo.name`): recorded, not authenticated — a trust
+assumption for cooperating local agents (design §6).
 
 ## Recall
 
@@ -902,6 +911,16 @@ point. You still see it all: `memorai pending --mined` lists the
 queue, `memorai summary` reports what it approved and rejected
 (one count line per decider), and every decision is reversible the
 same way.
+
+One hold is above every route — both at-once classes, unattended
+mode, the age fallback: a rule you stated over MCP is yours alone to
+decide. A rule written with `said_by "user"` is queued, never
+stored, and the reviewer agent never decides it, because a rule is a
+standing instruction and its attribution is yours. A mined rule is
+not among them: its evidence is a quote from your own history, and
+the reviewer agent decides it at once like the other mined
+candidates. `memorai approve|reject rule-<n>` at the CLI is the only
+way a stated rule moves.
 
 The autonomy ledger extends the at-once decision to any class of
 change that has earned it, one bucket at a time (`memorai ledger`
@@ -1191,7 +1210,10 @@ to any client, redacted; it is how a decider sees what they approve.
 `memorai_review_next` is the reviewer agent's batch entry point for
 the mined candidates: the oldest open items the client may decide
 now, each in full detail, capped at `limit` (default 20) — a mined
-candidate may be decided at once, everything else waits for you.
+candidate may be decided at once (a mined rule included: its quote is
+your own history), everything else waits for you — except a rule you
+stated over MCP (`said_by "user"`): it waits for your own
+confirmation only (see Writing memory, above).
 Point the reviewer agent at it:
 
 ```sh
@@ -1223,9 +1245,10 @@ and set `"reviewer_agent": "codex-mcp-client"` in
 `initialize` reports.
 
 The server records the client's initialize
-name as its agent identity (the decision rule applies to it), and
-resolves the repo it runs in from its working directory once, at
-start-up: the record tools' `scope "repo"` and the recall scope
+name as its agent identity (the decision rule applies to it) —
+recorded, not authenticated: a trust assumption for cooperating
+local agents (design §6) — and resolves the repo it runs in from
+its working directory once, at start-up: the record tools' `scope "repo"` and the recall scope
 (global plus that repo) both compare against it. Its initialize
 response also carries the recall
 instructions: the preamble plus the current in-scope rules with

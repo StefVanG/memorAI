@@ -1027,6 +1027,38 @@ func Unattended(d *db.DB, now time.Time) (until time.Time, on bool, err error) {
 	return until, now.Before(until), nil
 }
 
+// UserOnly reports whether only the user may decide it (phase rf,
+// task 1, finding 1): a rule stated by the user over MCP — a record
+// proposal of kind rule whose proposed record carries the S1 source
+// class of the user's statement and at least one evidence entry
+// flagged as the agent's account: the MCP write path marks it, the
+// agent wrote down the user's words. A mined rule is not user-only:
+// its S1 evidence is the quote memorAI took from the user's own
+// history (no agent's-account flag), and the machine-proposer route
+// decides it at once, as before. A rule is a standing instruction to
+// every later session, and its attribution is the user's, so a
+// stated one waits for the user's own confirmation at the CLI: the
+// reviewer agent, the trial and auto routes, the unattended mode and
+// the age fallback never decide it.
+func UserOnly(it Item) bool {
+	if it.Kind != "rule" || it.Record.SourceClass != "S1" {
+		return false
+	}
+	for _, ev := range it.Record.Evidence {
+		if ev.AgentsAccount {
+			return true
+		}
+	}
+	return false
+}
+
+// userOnlyRefusal is the refusal for a UserOnly item: it says the
+// rule waits for the user's own confirmation and names the CLI route
+// — without mentioning the reviewer agent, which has no route here.
+func userOnlyRefusal(id int64) error {
+	return fmt.Errorf("memorai: this rule waits for the user's own confirmation; the user decides it with memorai approve rule-%d or memorai reject rule-%d", id, id)
+}
+
 // waitsForUser is the refusal an MCP client receives for an item that
 // is not yet its to decide (design §6): with reviewer_agent
 // configured, the reviewer agent may take it over after
@@ -1070,9 +1102,22 @@ func waitsForUser(cfg store.Config) error {
 // — the own-proposal hold comes before the trial, unattended and age
 // routes. The scope of the item no longer matters for deciding; the
 // proposer rule stays in Approve, so the reviewer agent's own
-// proposals always wait for the user. The CLI never calls this: the
-// user is never refused.
+// proposals always wait for the user. A rule stated by the user over
+// MCP (UserOnly) waits for the user's own confirmation above every
+// route (phase rf, task 1, finding 1): the user-only hold comes
+// before the reviewer identity, the trial shortcut, the
+// machine-proposer route, the unattended mode and the age fallback,
+// so the reviewer agent never decides it — a mined rule is not
+// user-only (its quote is the user's own history), and the
+// machine-proposer route decides it at once, as before. The CLI
+// never calls this: the user is never refused.
 func MayDecide(d *db.DB, cfg store.Config, it Item, decider string, now time.Time) error {
+	// A rule stated by the user is the user's to decide alone:
+	// refused with the user-only error before any permission route
+	// (phase rf, task 1, finding 1).
+	if UserOnly(it) {
+		return userOnlyRefusal(it.ID)
+	}
 	if cfg.ReviewerAgent == "" || decider != cfg.ReviewerAgent {
 		return waitsForUser(cfg)
 	}
@@ -1322,17 +1367,19 @@ var afterPolicyWrite func() error
 // when the ledger has earned it (phase 4, task 3, spec §4): the
 // bucket is auto (2N clean approvals), the item is not the reviewer
 // agent's own (policy would let the reviewer decide its own
-// proposal) and the ledger is on (a graduation threshold below 1
-// turns it off). The approval is the existing approval — every
-// check included — run with the decider policy and the checked note
-// naming the rule that allowed it, inside a savepoint: a failure of
-// the approval rolls the savepoint back, the item stays open, and
-// the proposal succeeds (the approval's error is dropped); only a
-// failure of the rollback itself aborts the proposal. On success it
-// returns the item as approved and the approval's events, which
-// join the proposal's.
+// proposal), the item is not a rule stated by the user (UserOnly —
+// the user's standing instruction, the user's to decide alone,
+// phase rf, task 1) and the ledger is on (a graduation threshold
+// below 1 turns it off). The approval is the existing approval —
+// every check included — run with the decider policy and the checked
+// note naming the rule that allowed it, inside a savepoint: a
+// failure of the approval rolls the savepoint back, the item stays
+// open, and the proposal succeeds (the approval's error is dropped);
+// only a failure of the rollback itself aborts the proposal. On
+// success it returns the item as approved and the approval's events,
+// which join the proposal's.
 func applyAlone(tx *sql.Tx, cfg store.Config, it *Item, now time.Time) ([]db.Event, error) {
-	if it.Bucket == "" || it.Proposer == cfg.ReviewerAgent || cfg.GraduationThreshold < 1 {
+	if it.Bucket == "" || it.Proposer == cfg.ReviewerAgent || UserOnly(*it) || cfg.GraduationThreshold < 1 {
 		return nil, nil
 	}
 	st, err := BucketState(tx, cfg, it.Bucket, now)

@@ -500,6 +500,218 @@ func TestProposeRecordThenApprove(t *testing.T) {
 	}
 }
 
+// userRule is the rule the user stated through an agent (phase rf,
+// task 1): source class S1 — the user's own words — with the
+// statement evidence flagged as the agent's account: the user spoke,
+// the agent wrote it down.
+func userRule(key string) records.Record {
+	return records.Record{
+		Kind: "rule", Key: key, Scope: "global", Text: "keep the replies short",
+		SourceClass: "S1",
+		Evidence: []facts.Evidence{{SourceClass: "S1", Kind: "statement",
+			Summary: "the user stated it in the session", AgentsAccount: true}},
+	}
+}
+
+// TestUserOnlyRuleReviewerRefused (phase rf, task 1, review focus 1):
+// a rule stated by the user waits for the user's own confirmation on
+// every permission path — unattended mode on, the age fallback past,
+// the bucket at trial, and the machine-proposer route — the reviewer
+// agent never decides it, the refusal says so without naming the
+// reviewer agent, and the item stays open.
+func TestUserOnlyRuleReviewerRefused(t *testing.T) {
+	assertRefused := func(t *testing.T, d *db.DB, cfg store.Config, it Item, reviewer string, at time.Time, why string) {
+		t.Helper()
+		// The configured reviewer agent first — it is the one the
+		// permission paths would let decide — then another client.
+		for _, decider := range []string{reviewer, "other"} {
+			err := MayDecide(d, cfg, it, decider, at)
+			if err == nil {
+				t.Fatalf("MayDecide let %q decide the user's own rule (%s)", decider, why)
+			}
+			if !strings.Contains(err.Error(), "waits for the user's own confirmation") {
+				t.Fatalf("MayDecide error %q does not say the rule waits for the user's own confirmation (%s)", err, why)
+			}
+			if strings.Contains(err.Error(), "reviewer") {
+				t.Fatalf("MayDecide error %q mentions the reviewer agent (%s)", err, why)
+			}
+		}
+		got, err := Get(d, it.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open (the refusal changes nothing)", got.State)
+		}
+	}
+
+	t.Run("unattended on", func(t *testing.T) {
+		d := newDB(t)
+		cfg := reviewerConfig(15)
+		it, err := ProposeRecord(d, cfg, "mcp", userRule("uonly.unattended"), mayDecideNow.Add(-time.Minute))
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		if err := SetUnattended(d, mayDecideNow.Add(time.Hour), mayDecideNow); err != nil {
+			t.Fatalf("SetUnattended: %v", err)
+		}
+		assertRefused(t, d, cfg, it, "reviewer", mayDecideNow, "unattended is on")
+	})
+
+	t.Run("age fallback past", func(t *testing.T) {
+		d := newDB(t)
+		cfg := reviewerConfig(15)
+		it, err := ProposeRecord(d, cfg, "mcp", userRule("uonly.age"), mayDecideNow.Add(-time.Hour))
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		assertRefused(t, d, cfg, it, "reviewer", mayDecideNow, "the item is past the age fallback")
+	})
+
+	t.Run("bucket at trial", func(t *testing.T) {
+		d := newDB(t)
+		cfg := policyCfg() // the configured reviewer agent is codex
+		moveLedgerSince(t, d)
+		// Two clean user approvals take the user-rule bucket to
+		// trial: the trial shortcut is the one that would let the
+		// reviewer decide at once.
+		t0 := policyNow.AddDate(0, 0, -2)
+		for _, key := range []string{"uonly.trial1", "uonly.trial2"} {
+			it, err := ProposeRecord(d, cfg, "mcp", userRule(key), t0)
+			if err != nil {
+				t.Fatalf("ProposeRecord (%s): %v", key, err)
+			}
+			if err := Approve(d, "user", "checked", it.ID, t0); err != nil {
+				t.Fatalf("Approve (%s): %v", key, err)
+			}
+		}
+		it, err := ProposeRecord(d, cfg, "mcp", userRule("uonly.trial3"), policyNow)
+		if err != nil {
+			t.Fatalf("ProposeRecord (third): %v", err)
+		}
+		st, err := BucketState(d.SQL(), cfg, it.Bucket, policyNow)
+		if err != nil {
+			t.Fatalf("BucketState: %v", err)
+		}
+		if st.Level != "trial" {
+			t.Fatalf("bucket level = %q, want trial (the setup would not exercise the shortcut)", st.Level)
+		}
+		assertRefused(t, d, cfg, it, "codex", policyNow, "the bucket is at trial")
+	})
+
+	t.Run("machine proposer", func(t *testing.T) {
+		d := newDB(t)
+		cfg := store.Config{ReviewerAgent: "codex", ReviewFallbackMinutes: 0}
+		it, err := ProposeRecord(d, cfg, MinerProposer, userRule("uonly.mined"), mayDecideNow)
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		assertRefused(t, d, cfg, it, "codex", mayDecideNow, "the machine-proposer route")
+	})
+}
+
+// TestUserOnlyRuleNotAppliedAlone (phase rf, task 1, review focus 2):
+// a bucket at auto applies its new proposals alone with the decider
+// policy — except a rule stated by the user (source class S1): the
+// ledger never applies it, the item stays open for the user's own
+// confirmation. The config carries no autonomy floors, so kind=rule
+// is not floored: only the user-only hold keeps the item open.
+func TestUserOnlyRuleNotAppliedAlone(t *testing.T) {
+	d := newDB(t)
+	cfg := policyCfg()
+	moveLedgerSince(t, d)
+	t0 := policyNow.AddDate(0, 0, -2)
+	// Four clean user approvals take the user-rule bucket to auto.
+	var bucket string
+	for i := 1; i <= 4; i++ {
+		key := "uonly.auto" + strconv.Itoa(i)
+		it, err := ProposeRecord(d, cfg, "mcp", userRule(key), t0)
+		if err != nil {
+			t.Fatalf("ProposeRecord (%s): %v", key, err)
+		}
+		bucket = it.Bucket
+		if err := Approve(d, "user", "checked", it.ID, t0); err != nil {
+			t.Fatalf("Approve (%s): %v", key, err)
+		}
+	}
+	st, err := BucketState(d.SQL(), cfg, bucket, policyNow)
+	if err != nil {
+		t.Fatalf("BucketState: %v", err)
+	}
+	if st.Level != "auto" {
+		t.Fatalf("bucket level = %q, want auto (the setup would not exercise applyAlone)", st.Level)
+	}
+	it, err := ProposeRecord(d, cfg, "mcp", userRule("uonly.auto5"), policyNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord (fifth): %v", err)
+	}
+	if it.State != "open" {
+		t.Fatalf("item %d state %q, want open (the ledger never applies a rule the user stated)", it.ID, it.State)
+	}
+}
+
+// TestUserOnlyRuleApprovedByUser (phase rf, task 1): the user decides
+// the queued rule at the CLI: it is stored with the S1 source class
+// the user's statement earns, decided by user, and the evidence keeps
+// the flag that the agent wrote it down.
+func TestUserOnlyRuleApprovedByUser(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	it, err := ProposeRecord(d, store.Config{}, "mcp", userRule("uonly.approved"), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	if err := Approve(d, "user", "read the rule in the session", it.ID, now); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	r, err := records.Get(d, "rule", "uonly.approved", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.SourceClass != "S1" {
+		t.Fatalf("stored source class = %q, want S1 (the user's statement)", r.SourceClass)
+	}
+	if r.DecidedBy != "user" {
+		t.Fatalf("stored decided_by = %q, want user", r.DecidedBy)
+	}
+	if len(r.Evidence) != 1 || !r.Evidence[0].AgentsAccount {
+		t.Fatalf("evidence = %+v, want the statement flagged as the agent's account", r.Evidence)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "approved" || got.DecidedBy != "user" {
+		t.Fatalf("item state %q decided_by %q, want approved / user", got.State, got.DecidedBy)
+	}
+}
+
+// TestMinedRuleStillReviewerDecidable (phase rf, task 1 correction):
+// a mined rule is not user-only — its S1 evidence carries the quote
+// memorAI took from the user's own history, no agent's-account flag
+// — so the machine-proposer route still lets the reviewer agent
+// decide it at once: fresh, fallback off, unattended off.
+func TestMinedRuleStillReviewerDecidable(t *testing.T) {
+	d := newDB(t)
+	cfg := store.Config{ReviewerAgent: "codex", ReviewFallbackMinutes: 0}
+	mined := records.Record{
+		Kind: "rule", Key: "uonly.minedquote", Scope: "global",
+		Text: "always run the tests", SourceClass: "S1",
+		Evidence: []facts.Evidence{{SourceClass: "S1", Kind: "session",
+			Summary: "the user said", Quote: "always run the tests"}},
+	}
+	it, err := ProposeRecord(d, cfg, MinerProposer, mined, mayDecideNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord (mined): %v", err)
+	}
+	if UserOnly(it) {
+		t.Fatalf("UserOnly = true for a mined rule (its quote is the user's own history, not the agent's account)")
+	}
+	if err := MayDecide(d, cfg, it, "codex", mayDecideNow); err != nil {
+		t.Fatalf("MayDecide refused a fresh mined rule: %v (machine proposers decide at once)", err)
+	}
+}
+
 // TestProposeRecordSecondOpenRefused: an open record proposal for the
 // same (target, key, scope) refuses a second proposal with the exact
 // error text, and the first proposal stays unchanged.

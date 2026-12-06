@@ -13,11 +13,14 @@
 // client may decide only when it is the configured reviewer agent and
 // the user is away (unattended mode on, or the item open at least
 // review_fallback_minutes), and the proposer of a change can never
-// approve it. An item proposed by a machine proposer (the mining
-// backfill's candidates, the probe) is decided by the reviewer agent
-// at once, no age or unattended mode: memorai_review_next is that
-// batch entry point, the oldest open items the client may decide now,
-// each in full. memorai_review_show is read-only and open to every
+// approve it. A rule the user stated (said_by user) is also queued —
+// never stored over MCP — and waits for the user's own confirmation:
+// the reviewer agent never decides it (design §6). An item proposed
+// by a machine proposer (the mining backfill's candidates, the probe)
+// is decided by the reviewer agent at once, no age or unattended
+// mode — a mined rule included, its quote being the user's own
+// history: memorai_review_next is that batch entry point, the oldest
+// open items the client may decide now, each in full. memorai_review_show is read-only and open to every
 // client: it returns the item's full detail, so a decider sees
 // everything they approve (design §6). The server never writes a
 // target repo: a stated fact stores the value and reports its stale
@@ -36,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/StefVanG/memorai/internal/cli"
@@ -179,18 +183,22 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_note",
 		Description: "Store a note. said_by user stores it directly (S1, your account flagged on the evidence); said_by agent queues it for review (S3) — an agent's own idea never becomes memory without a decision.",
+		InputSchema: saidBySchema[recordInput](),
 	}, recordToolHandler(d, home, serverRepo, "note"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_decision",
 		Description: "Store a decision (question, choice, optional reason). said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
+		InputSchema: saidBySchema[recordInput](),
 	}, recordToolHandler(d, home, serverRepo, "decision"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_lesson",
 		Description: "Store a lesson (what was tried, the outcome, optional reason and conditions). subjects names the files and settings the lesson is about, <repo>:<path>[:<line>][#SETTING] or <repo>: (the whole repo); each is stored canonical — the repo by its full identity, the line dropped — and an unknown repo or an untracked file is refused. said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
+		InputSchema: saidBySchema[recordInput](),
 	}, recordToolHandler(d, home, serverRepo, "lesson"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_rule",
-		Description: "Store a rule. said_by user stores it directly (S1); said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
+		Description: "Store a rule. said_by user queues it for the user's own confirmation — only the user decides it, never the reviewer agent; said_by agent queues it for review (S3), which the user decides — or the reviewer agent while the user is away.",
+		InputSchema: saidBySchema[recordInput](),
 	}, recordToolHandler(d, home, serverRepo, "rule"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_approve",
@@ -227,6 +235,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_edge",
 		Description: "State an edge between two repo files: up and down are <repo>:<path>[:<line>][#SETTING] (a whole-repo end <repo>: is a template edge only, needs a note, and is stated by the user only), relation is image, template or setting. said_by user stores the edge verified now (S1); said_by agent queues it for review (S3), approved only while the lines memorAI quoted at proposal time still hold — and never by the proposer.",
+		InputSchema: saidBySchema[edgeIn](),
 	}, edgeHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_impact",
@@ -549,6 +558,25 @@ func appliedAloneReply(it review.Item) (string, bool) {
 		it.Checked, it.Target, it.ID), true
 }
 
+// saidBySchema is the input schema of the attribution tools (the
+// four record tools and the edge tool) with the said_by constraint
+// the server enforces, published in tools/list (phase rf, task 1,
+// finding 13): required, an enum of the two values, and a field
+// description, so the client's model sees the constraint before it
+// calls; the server's own check stays behind it.
+func saidBySchema[T any]() *jsonschema.Schema {
+	sch, err := jsonschema.For[T](nil)
+	if err != nil {
+		// The schemas derive from fixed structs: a failure here is
+		// a build-time defect, not a caller input.
+		panic(fmt.Sprintf("memorai: %T input schema: %v", (*T)(nil), err))
+	}
+	p := sch.Properties["said_by"]
+	p.Enum = []any{"user", "agent"}
+	p.Description = "user: the user stated it in this conversation; agent: your own observation or idea"
+	return sch
+}
+
 // recordInput is the input of the four record tools; fields the
 // tool's kind does not use are ignored. scope is global or repo —
 // repo resolves to the repo the server runs in (once, at start-up);
@@ -600,8 +628,12 @@ func resolveScope(serverRepo, scope string) (string, error) {
 // own idea — is never stored (Review Focus 2): it is queued as an
 // open review item with source class S3, proposed by the client's
 // name, and a second party decides it (memorai_review_approve or the
-// CLI). The statement evidence is always flagged as the agent's
-// account: the agent wrote it down, whichever party spoke.
+// CLI). A rule stated by the user is the exception (phase rf, task
+// 1, finding 1): it is never stored over MCP either — the user's
+// standing instruction waits for the user's own confirmation at the
+// CLI, and the reviewer agent never decides it. The statement
+// evidence is always flagged as the agent's account: the agent wrote
+// it down, whichever party spoke.
 func recordToolHandler(d *db.DB, home, serverRepo, kind string) mcp.ToolHandlerFor[recordInput, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in recordInput) (*mcp.CallToolResult, any, error) {
 		if in.SaidBy != "user" && in.SaidBy != "agent" {
@@ -650,7 +682,10 @@ func recordToolHandler(d *db.DB, home, serverRepo, kind string) mcp.ToolHandlerF
 			Subjects: subjects,
 			Evidence: []facts.Evidence{{SourceClass: sc, Kind: "statement", Summary: in.Evidence, AgentsAccount: true}},
 		}
-		if in.SaidBy == "agent" {
+		// A rule the user stated over MCP is queued, not stored
+		// (phase rf, task 1, finding 1): only the user decides it.
+		userRule := kind == "rule" && in.SaidBy == "user"
+		if in.SaidBy == "agent" || userRule {
 			// The proposal classifies its bucket from the config
 			// (phase 4, task 1): a config that cannot be read
 			// fails the proposal, it does not guess the bucket.
@@ -661,6 +696,12 @@ func recordToolHandler(d *db.DB, home, serverRepo, kind string) mcp.ToolHandlerF
 			it, err := review.ProposeRecord(d, cfg, clientName(req), r, time.Now())
 			if err != nil {
 				return nil, nil, err
+			}
+			if userRule {
+				// Queued with the S1 source class the user's
+				// statement earns; the reply says it waits for
+				// the user's own confirmation.
+				return textResult(fmt.Sprintf("queued: rule-%d waits for your confirmation (memorai pending)", it.ID)), nil, nil
 			}
 			if text, ok := appliedAloneReply(it); ok {
 				return textResult(text), nil, nil
