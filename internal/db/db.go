@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"syscall"
 	"time"
 
 	sqlite "modernc.org/sqlite"
@@ -51,16 +53,69 @@ func dsnFor(path, extra string) string {
 	return u.String()
 }
 
+// StoreLockName is the lock file that sits next to the database.
+// Every open handle holds it shared (flock LOCK_SH) from Open until
+// Close, and a force restore holds it exclusively while it swaps the
+// store's files (finding 6). The file is never moved or deleted: it
+// is not one of the files a restore moves, and the OS releases the
+// lock when a process dies, so no stale lock outlives its holder.
+const StoreLockName = "store.lock"
+
+// ErrRestoring is returned by Open when the store lock is held
+// exclusively by a force restore that is moving the store's files:
+// the open would land in the way of the swap, so it is refused
+// rather than open a half-moved store.
+var ErrRestoring = errors.New("memorai: the store is being restored; try again in a moment")
+
+// openLockWait is how long Open waits for the store lock before
+// failing with ErrRestoring. A package variable so a test can shrink
+// the wait.
+var openLockWait = 10 * time.Second
+
 // DB wraps an open SQLite database.
 type DB struct {
 	path string
-	sql  *sql.DB // writable handle; only Write may use it
-	ro   *sql.DB // query-only handle, exposed through SQL()
+	sql  *sql.DB  // writable handle; only Write may use it
+	ro   *sql.DB  // query-only handle, exposed through SQL()
+	lock *os.File // the shared store lock, held until Close
 }
 
 // Open opens the SQLite file at path, creating it with mode 0600 when
 // missing, and applies any pending migrations. Errors name the file.
 func Open(path string) (*DB, error) {
+	// The shared store lock, taken before the database file is
+	// touched: a force restore holds StoreLockName exclusively while
+	// it swaps the store's files out of the folder, and an open in
+	// the middle of the swap would create or read a file the swap no
+	// longer sees. Handles coexist (shared locks); a busy lock is a
+	// restore in flight, and after the budget the open fails with
+	// ErrRestoring rather than sit out an unbounded swap.
+	lockPath := filepath.Join(filepath.Dir(path), StoreLockName)
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: %s: %w", lockPath, err)
+	}
+	// The lock file is claimed by the returned DB on success; every
+	// failure path closes it (and with it drops the lock).
+	claimed := false
+	defer func() {
+		if !claimed {
+			lf.Close()
+		}
+	}()
+	const lockRetryPause = 50 * time.Millisecond
+	lockDeadline := time.Now().Add(openLockWait)
+	for {
+		err := syscall.Flock(int(lf.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if time.Now().Add(lockRetryPause).After(lockDeadline) {
+			return nil, fmt.Errorf("memorai: %s: %w", path, ErrRestoring)
+		}
+		time.Sleep(lockRetryPause)
+	}
+
 	// O_CREATE|O_EXCL makes the creation atomic: exactly one process wins
 	// the race to create a fresh database, and the losers get ErrExist and
 	// just open the file. A plain "stat, then write" could let a second
@@ -113,7 +168,7 @@ func Open(path string) (*DB, error) {
 		if err != nil {
 			return nil, fmt.Errorf("memorai: %s: %w", path, err)
 		}
-		d := &DB{path: path, sql: sqlDB}
+		d := &DB{path: path, sql: sqlDB, lock: lf}
 		if err := d.migrate(); err != nil {
 			sqlDB.Close()
 			var busy *sqlite.Error
@@ -138,6 +193,7 @@ func Open(path string) (*DB, error) {
 			return nil, fmt.Errorf("memorai: %s: %w", path, err)
 		}
 		d.ro = roDB
+		claimed = true // the returned DB owns the store lock now
 		return d, nil
 	}
 }
@@ -306,10 +362,15 @@ func (d *DB) Audit(ctx context.Context, limit int) ([]AuditRow, error) {
 // Writes must go through Write.
 func (d *DB) SQL() *sql.DB { return d.ro }
 
-// Close closes both the writable and the read-only handle.
+// Close closes both the writable and the read-only handle, then drops
+// the shared store lock: closing the file releases the flock, so the
+// database is unreachable to a restore's swap only while it was open.
 func (d *DB) Close() error {
 	if err := d.sql.Close(); err != nil {
 		return err
 	}
-	return d.ro.Close()
+	if err := d.ro.Close(); err != nil {
+		return err
+	}
+	return d.lock.Close()
 }

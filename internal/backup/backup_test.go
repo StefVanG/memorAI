@@ -118,7 +118,9 @@ func populate(t *testing.T, home string, now time.Time) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	t.Cleanup(func() { d.Close() })
+	// The handle is closed here, not at test end: a test that force-
+	// restores this home must find no open handle (finding 6).
+	defer d.Close()
 	mk := func(kind, key, text string) records.Record {
 		return records.Record{
 			Kind: kind, Key: key, Scope: "global", Text: text,
@@ -564,8 +566,10 @@ func TestForceRestoreOverWALStore(t *testing.T) {
 		t.Fatalf("backup.Write: %v", err)
 	}
 	// The store being replaced: populated, and left with an
-	// un-checkpointed WAL (its handle stays open across the restore,
-	// as a killed process would leave it).
+	// un-checkpointed WAL. Finding 6: an open handle is now the
+	// refused case, so the handle is checkpointed and closed before
+	// the restore; the checks below still prove the WAL's rows
+	// reached the moved store.
 	homeA := newHome(t, filepath.Join(tmp, "a"))
 	dbPath := filepath.Join(homeA, "memorai.db")
 	populate(t, homeA, now)
@@ -573,7 +577,6 @@ func TestForceRestoreOverWALStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open A: %v", err)
 	}
-	defer old.Close()
 	oldNote := records.Record{
 		Kind: "note", Key: "old.store", Scope: "global", Text: "old store data",
 		SourceClass: "S1",
@@ -584,6 +587,13 @@ func TestForceRestoreOverWALStore(t *testing.T) {
 	}
 	if _, err := os.Stat(dbPath + "-wal"); err != nil {
 		t.Fatalf("the test needs an un-checkpointed WAL: %v", err)
+	}
+	// Checkpoint the WAL into the main file (a raw connection, as
+	// restore's own checkpointStore uses) and close the handle, so
+	// no process holds the store when the restore swaps it.
+	rawExec(t, homeA, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	if err := old.Close(); err != nil {
+		t.Fatalf("close A: %v", err)
 	}
 	_, err = backup.Restore(out, homeA, testPass, true)
 	if err != nil {
@@ -629,6 +639,136 @@ func TestForceRestoreOverWALStore(t *testing.T) {
 		if fi.Size() != 0 {
 			t.Fatalf("the moved WAL is not truncated: %d bytes", fi.Size())
 		}
+	}
+}
+
+// TestForceRestoreRefusedWhileOpen: a force restore while another
+// process holds the store open (an agent's MCP server, a running
+// memorai command) is refused before anything is moved (finding 6):
+// the store is unchanged, no replaced- directory appears, and the
+// open handle still reads its data.
+func TestForceRestoreRefusedWhileOpen(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	// The backup's source store.
+	homeC := newHome(t, filepath.Join(tmp, "c"))
+	populate(t, homeC, now)
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(homeC, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	// The store being replaced: populated, with a handle left open,
+	// as an agent's MCP server would leave it.
+	homeA := newHome(t, filepath.Join(tmp, "a"))
+	dbPath := filepath.Join(homeA, "memorai.db")
+	populate(t, homeA, now)
+	old, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open A: %v", err)
+	}
+	defer old.Close()
+	oldNote := records.Record{
+		Kind: "note", Key: "old.store", Scope: "global", Text: "old store data",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user"}},
+	}
+	if _, _, err := records.Add(old, "test", oldNote, now); err != nil {
+		t.Fatalf("add old note: %v", err)
+	}
+
+	before := snapshot(t, homeA)
+	_, err = backup.Restore(out, homeA, testPass, true)
+	if err == nil {
+		t.Fatal("force restore with an open handle: want a refusal, got nil")
+	}
+	if !strings.Contains(err.Error(), "the store is open in another process") {
+		t.Fatalf("refusal error = %v, want the open-process text", err)
+	}
+	same(t, "open store refusal", before, snapshot(t, homeA))
+	// The open handle still reads the old store's data.
+	if r, err := records.Get(old, "note", "old.store", "global"); err != nil || r.Text != "old store data" {
+		t.Fatalf("open handle lost the old data: %+v (%v)", r, err)
+	}
+	// No replaced- directory was created.
+	entries, err := os.ReadDir(homeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "replaced-") {
+			t.Fatalf("a replaced- directory appeared: %s", e.Name())
+		}
+	}
+}
+
+// TestForceRestoreAfterClose: the same setup with the handle closed
+// before the restore: no process holds the store, and the force
+// restore succeeds as before (finding 6).
+func TestForceRestoreAfterClose(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	// The backup's source store.
+	homeC := newHome(t, filepath.Join(tmp, "c"))
+	populate(t, homeC, now)
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(homeC, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	homeA := newHome(t, filepath.Join(tmp, "a"))
+	dbPath := filepath.Join(homeA, "memorai.db")
+	populate(t, homeA, now)
+	old, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open A: %v", err)
+	}
+	oldNote := records.Record{
+		Kind: "note", Key: "old.store", Scope: "global", Text: "old store data",
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user"}},
+	}
+	if _, _, err := records.Add(old, "test", oldNote, now); err != nil {
+		t.Fatalf("add old note: %v", err)
+	}
+	// The handle is closed before the restore: with no other process
+	// holding the store, the force restore succeeds.
+	if err := old.Close(); err != nil {
+		t.Fatalf("close A: %v", err)
+	}
+	if _, err := backup.Restore(out, homeA, testPass, true); err != nil {
+		t.Fatalf("force restore: %v", err)
+	}
+	// The new store is installed.
+	inst, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open installed store: %v", err)
+	}
+	defer inst.Close()
+	if r, err := records.Get(inst, "note", "marker", "global"); err != nil || r.Text != marker {
+		t.Fatalf("installed store is not the backup's: %+v (%v)", r, err)
+	}
+	if _, err := records.Get(inst, "note", "old.store", "global"); err == nil {
+		t.Fatal("the installed store still holds the old store's data")
+	}
+	// The old store is kept, complete, in replaced-<utc timestamp>/.
+	entries, err := os.ReadDir(homeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replaced string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "replaced-") {
+			if replaced != "" {
+				t.Fatalf("several replaced- directories: %s and %s", replaced, e.Name())
+			}
+			replaced = e.Name()
+		}
+	}
+	if replaced == "" {
+		t.Fatal("no replaced-<timestamp> directory in home A")
+	}
+	got := rawQuery(t, filepath.Join(homeA, replaced), `SELECT count(*) FROM records`)
+	if n, ok := got.(int64); !ok || n != 5 {
+		t.Fatalf("replaced store records = %v, want 5 rows", got)
 	}
 }
 

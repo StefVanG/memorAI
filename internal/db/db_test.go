@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -708,5 +709,46 @@ func TestMigration13PassModel(t *testing.T) {
 	}
 	if model != "test" {
 		t.Errorf("model after write = %q, want test", model)
+	}
+}
+
+func TestOpenWhileRestoreHoldsLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Hold the store lock exclusively, as a force restore does while
+	// it swaps the store's files (finding 6).
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(path), "store.lock"),
+		os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open store.lock: %v", err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("hold the exclusive store lock: %v", err)
+	}
+
+	// The wait is a package variable: shrink it so the test does not
+	// sit out the full budget.
+	oldWait := openLockWait
+	openLockWait = 500 * time.Millisecond
+	defer func() { openLockWait = oldWait }()
+
+	begin := time.Now()
+	_, err = Open(path)
+	if !errors.Is(err, ErrRestoring) {
+		t.Fatalf("Open with the restore lock held: %v, want ErrRestoring", err)
+	}
+	// A prompt refusal: the short budget was honoured, not the 10 s
+	// default.
+	if elapsed := time.Since(begin); elapsed > 3*time.Second {
+		t.Errorf("Open waited %v for the store lock, want to give up near the %v budget",
+			elapsed, openLockWait)
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"filippo.io/age"
@@ -251,17 +252,31 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 	dbPath := filepath.Join(home, "memorai.db")
 	var replaced string
 	var moved []string
+	// Finding 6: the exclusive store lock, held across the whole
+	// swap (checkpoint, move, install) so the store's files are not
+	// moved under a live handle, and released before the db.Open
+	// below opens the restored store in this process.
+	var storeLock *os.File
 	if _, err := os.Stat(dbPath); err == nil {
 		if !force {
 			return rep, fmt.Errorf("memorai: %s already has a store; use --force to replace it", home)
 		}
+		// Take the exclusive store lock before the store's files are
+		// touched: a busy lock is a process that has the store open,
+		// and the restore is refused with nothing moved (finding 6).
+		storeLock, err = takeStoreExLock(home)
+		if err != nil {
+			return rep, err
+		}
 		// Checkpoint the store's WAL into its main file first: the
 		// moved files must be a complete, openable store.
 		if err := checkpointStore(dbPath); err != nil {
+			storeLock.Close()
 			return rep, err
 		}
 		replaced = replacedDir(home)
 		if err := os.Mkdir(replaced, 0o700); err != nil {
+			storeLock.Close()
 			return rep, fmt.Errorf("memorai: %s: %w", replaced, err)
 		}
 		for _, name := range []string{"memorai.db", "memorai.db-wal", "memorai.db-shm"} {
@@ -271,8 +286,10 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 			}
 			if err := rename(src, filepath.Join(replaced, name)); err != nil {
 				if back := moveBack(replaced, home, moved); back != nil {
+					storeLock.Close()
 					return rep, rollbackKeptError(replaced, home)
 				}
+				storeLock.Close()
 				os.Remove(replaced)
 				return rep, fmt.Errorf("memorai: keep %s: %w", name, err)
 			}
@@ -286,11 +303,20 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 		// and a rollback that fails is reported, never swallowed.
 		if replaced != "" {
 			if back := moveBack(replaced, home, moved); back != nil {
+				storeLock.Close()
 				return rep, rollbackKeptError(replaced, home)
 			}
+			storeLock.Close()
 			os.Remove(replaced)
 		}
 		return rep, fmt.Errorf("memorai: install %s: %w", dbPath, err)
+	}
+	// The swap is done: release the exclusive store lock before the
+	// db.Open below — the open takes the same lock (shared) through a
+	// second descriptor, and two descriptors of one process conflict,
+	// so the restore's own open would meet its own lock.
+	if storeLock != nil {
+		storeLock.Close()
 	}
 	// config.json: installed only when the home has none; otherwise
 	// the home's config is kept and the differing keys are listed.
@@ -706,6 +732,29 @@ func openStore(home string) (*sql.DB, error) {
 		return nil, fmt.Errorf("memorai: open %s: %w", path, err)
 	}
 	return sqlDB, nil
+}
+
+// takeStoreExLock opens home/store.lock (the file db.Open holds
+// shared for the life of every open handle) and takes the exclusive,
+// non-blocking flock on it: the force restore's swap of the store's
+// files must not run under a live handle (finding 6). A busy lock is
+// a process that has the store open — an agent's MCP server or a
+// running memorai command — and the restore is refused with nothing
+// moved. The caller closes the returned file to release the lock, and
+// must do so before db.Open on the restored store: a flock of two
+// descriptors of the same process conflicts, even with the same
+// owner, so the restore's own open would meet its own lock.
+func takeStoreExLock(home string) (*os.File, error) {
+	lockPath := filepath.Join(home, db.StoreLockName)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("memorai: the store is open in another process (an agent's MCP server or a running memorai command); close those sessions and retry")
+	}
+	return f, nil
 }
 
 // checkpointStore forces the store's un-checkpointed WAL frames into
