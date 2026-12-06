@@ -471,7 +471,9 @@ memorai restore --check
   parsed back against the window's own lines), and hands the
   result to the candidate proposal. A session whose content has
   not changed since its last summarized or skipped row is not
-  re-sent; a session that grew is re-mined even without a new
+  re-sent — except a session skipped as too long, which a raised
+  `max_windows` re-sends; a session that grew is re-mined even
+  without a new
   backfill (the coverage row stays the backfill's) — unless its
   summary is still open for review: a grown session with an open
   summary spends no request, waits for the decision, and is counted
@@ -486,7 +488,13 @@ memorai restore --check
   recorded); three failed sessions in a row stop the run. The
   output is one line per counter and the stop reason — never chat
   text; `memorai coverage`'s `pass 2:` block shows the standing
-  state. A flagged batch stops a new run with the stop message
+  state. Exit 0 when the run finished or stopped on a planned
+  reason (`--max`, `--until`, the pause, the queue full, a flagged
+  batch); exit 1 when a session failed or the model stopped the
+  run (a failed canary, a timeout, an agent failure, three
+  failures in a row) — one line on stderr, `mine: <n> sessions
+  failed` or `mine: stopped by a model failure`, with the other
+  sessions' summaries stored either way. A flagged batch stops a new run with the stop message
   (**Batch quality**, below); `memorai mine report` reads the batch
   lines and `memorai mine clear <id>` lifts a flagged batch's hold.
   Schedule it when no executor uses the model: at night, the way

@@ -3099,7 +3099,13 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 // — batch, sessions, summarized, failed, skipped, requests,
 // candidates, the items the parser dropped, the dropped secret spans
 // — then the stop reason when the run stopped early. It never prints
-// chat text: counters and reasons only. Off by default: a disabled or
+// chat text: counters and reasons only. The exit status is 0 for a
+// finished run and a planned stop (the cap, the deadline, the pause,
+// the queue full, a flagged batch), and 1 when a session failed or
+// the model stopped the run — one line on stderr after the counters:
+// `mine: <n> sessions failed`, or `mine: stopped by a model
+// failure`; the other sessions' summaries are stored either way.
+// Off by default: a disabled or
 // incomplete model block prints the exact hint and exits 1, without
 // sending anything; an agent block whose CLI is not on PATH prints
 // the fixed hint and exits 1, and an agent whose API key variable is
@@ -3197,6 +3203,17 @@ func runMine(rest []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "mine: dropped uncertain %d\n", rep.DroppedUncertain)
 	if rep.Stopped != "" {
 		fmt.Fprintf(stdout, "stopped: %s\n", rep.Stopped)
+	}
+	// A failed session or a model stop makes the run unclean:
+	// everything printed, one line on stderr, exit 1. The stored
+	// work (the other sessions' summaries) is kept.
+	if rep.Failed > 0 {
+		fmt.Fprintf(stderr, "mine: %d sessions failed\n", rep.Failed)
+		return 1
+	}
+	if rep.ModelFailed {
+		fmt.Fprintln(stderr, "mine: stopped by a model failure")
+		return 1
 	}
 	return 0
 }

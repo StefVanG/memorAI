@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -2193,6 +2194,175 @@ func TestMineCLIRun(t *testing.T) {
 	if errOut.String() != "" {
 		t.Errorf("mine printed to stderr: %s", errOut.String())
 	}
+}
+
+// TestMineExitStatus (finding 7): mine's exit status. A run exits 1
+// when a session failed — the other sessions' summaries are stored,
+// the counters print, one line `mine: <n> sessions failed` goes to
+// stderr — and a model stop exits 1 the same way. A run that
+// finished, or stopped on a planned reason (the --max cap, the
+// pause), exits 0 with stderr clean.
+func TestMineExitStatus(t *testing.T) {
+	// Two synthetic interactive sessions in the fixture's claude
+	// root, one user turn each, distinct markers; when refuseMarker
+	// is set, the server answers 503 the requests carrying it.
+	// Returns the server's request count.
+	setup := func(t *testing.T, refuseMarker string) *int32 {
+		t.Helper()
+		home, now := historySurveyHome(t)
+		root := filepath.Join(os.Getenv("HOME"), "claude")
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatalf("read the claude root: %v", err)
+		}
+		for _, e := range entries {
+			if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+				t.Fatalf("clear the claude root: %v", err)
+			}
+		}
+		line := func(sid, uuid, ts, text string) string {
+			return fmt.Sprintf(
+				`{"type":"user","sessionId":%q,"uuid":%q,"parentUuid":"","timestamp":%q,`+
+					`"cwd":"/tmp/proj","gitBranch":"main","version":"2.1.325",`+
+					`"message":{"role":"user","content":%q}}`, sid, uuid, ts, text)
+		}
+		for name, body := range map[string]string{
+			"m1.jsonl": line(strings.Repeat("a", 32), "11111111-0000-4000-8000-000000000001",
+				"2026-01-02T09:00:00.000Z", "marker-one fix the parser please"),
+			"m2.jsonl": line(strings.Repeat("b", 32), "11111111-0000-4000-8000-000000000002",
+				"2026-01-02T09:00:00.000Z", "marker-two fix the parser please"),
+		} {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(body+"\n"), 0o644); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+		cfg, err := store.LoadConfig(home)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		var requests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&requests, 1)
+			if refuseMarker != "" {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read the model request: %v", err)
+				} else if strings.Contains(string(data), refuseMarker) {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"summary\":\"They wanted a parser fix and chose sqlite\",\"summary_lines\":[1],\"items\":[]}"}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+		cfg.History = []store.HistoryRoot{{Adapter: "claude-code", Root: "~/claude"}}
+		cfg.Model = store.ModelConfig{
+			Enabled: true, BaseURL: srv.URL, Model: "test",
+			TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+		}
+		writeConfigFile(t, home, cfg)
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"backfill"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("backfill exited %d: %s", rc, errOut.String())
+		}
+		return &requests
+	}
+	counter := func(t *testing.T, out *bytes.Buffer, name string) int {
+		t.Helper()
+		for _, l := range strings.Split(out.String(), "\n") {
+			if v, ok := strings.CutPrefix(l, "mine: "+name+" "); ok {
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					t.Fatalf("mine %q line does not carry a number: %q", name, l)
+				}
+				return n
+			}
+		}
+		t.Fatalf("mine output lacks the %q counter:\n%s", name, out.String())
+		return 0
+	}
+
+	t.Run("a failed session exits 1", func(t *testing.T) {
+		requests := setup(t, "marker-two")
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 1 {
+			t.Fatalf("mine exited %d, want 1 (one session failed):\n%s%s", rc, out.String(), errOut.String())
+		}
+		// The good session's summary is stored and the counters
+		// print as today: failed 1, summarized 1.
+		if f := counter(t, &out, "failed"); f != 1 {
+			t.Errorf("failed = %d, want 1:\n%s", f, out.String())
+		}
+		if s := counter(t, &out, "summarized"); s != 1 {
+			t.Errorf("summarized = %d, want 1 (the good session is still stored):\n%s", s, out.String())
+		}
+		if got := atomic.LoadInt32(requests); got != 2 {
+			t.Errorf("server saw %d requests, want 2 (both sessions were sent)", got)
+		}
+		if errOut.String() != "mine: 1 sessions failed\n" {
+			t.Errorf("stderr = %q, want mine: 1 sessions failed", errOut.String())
+		}
+	})
+
+	t.Run("all answered exits 0", func(t *testing.T) {
+		_ = setup(t, "")
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine exited %d, want 0:\n%s%s", rc, out.String(), errOut.String())
+		}
+		if s := counter(t, &out, "summarized"); s != 2 {
+			t.Errorf("summarized = %d, want 2:\n%s", s, out.String())
+		}
+		if f := counter(t, &out, "failed"); f != 0 {
+			t.Errorf("failed = %d, want 0:\n%s", f, out.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("mine printed to stderr: %s", errOut.String())
+		}
+	})
+
+	t.Run("the max cap is a planned stop, exit 0", func(t *testing.T) {
+		_ = setup(t, "")
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine", "--max", "1"}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine exited %d, want 0 (the --max stop is planned):\n%s%s", rc, out.String(), errOut.String())
+		}
+		if s := counter(t, &out, "sessions"); s != 1 {
+			t.Errorf("sessions = %d, want 1:\n%s", s, out.String())
+		}
+		if !strings.Contains(out.String(), "stopped: max sessions reached") {
+			t.Errorf("the planned stop is not printed:\n%s", out.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("mine printed to stderr: %s", errOut.String())
+		}
+	})
+
+	t.Run("paused is a planned stop, exit 0", func(t *testing.T) {
+		requests := setup(t, "")
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"mine", "pause"}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine pause exited %d: %s", rc, errOut.String())
+		}
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"mine"}, &out, &errOut, time.Now()); rc != 0 {
+			t.Fatalf("mine exited %d, want 0 (the pause is a planned stop):\n%s%s", rc, out.String(), errOut.String())
+		}
+		if r := counter(t, &out, "requests"); r != 0 {
+			t.Errorf("requests = %d, want 0 (paused before the first request):\n%s", r, out.String())
+		}
+		if got := atomic.LoadInt32(requests); got != 0 {
+			t.Errorf("server saw %d requests, want 0", got)
+		}
+		if !strings.Contains(out.String(), "stopped: paused") {
+			t.Errorf("the pause stop is not printed:\n%s", out.String())
+		}
+		if errOut.String() != "" {
+			t.Errorf("mine printed to stderr: %s", errOut.String())
+		}
+	})
 }
 
 // TestMineQualityCLI (phase 3, task 5, design §7): over the two

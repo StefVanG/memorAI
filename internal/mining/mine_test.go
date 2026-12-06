@@ -389,6 +389,9 @@ func TestMineFailureIsolated(t *testing.T) {
 		if rep.Stopped != "" {
 			t.Errorf("Stopped = %q, want empty (one failure is isolated)", rep.Stopped)
 		}
+		if rep.ModelFailed {
+			t.Errorf("ModelFailed = true, want false (an isolated failure does not stop the run)")
+		}
 		rows := pass2Rows(t, d)
 		if r := rows["claude-code:"+strings.Repeat("b", 32)]; r.State != "failed" ||
 			r.Reason != "unparseable model output" {
@@ -411,6 +414,9 @@ func TestMineFailureIsolated(t *testing.T) {
 		want := "model keeps failing: unparseable model output"
 		if rep.Stopped != want {
 			t.Errorf("Stopped = %q, want %q", rep.Stopped, want)
+		}
+		if !rep.ModelFailed {
+			t.Errorf("ModelFailed = false, want true (model keeps failing is a model stop)")
 		}
 		rows := pass2Rows(t, d)
 		if len(rows) != 3 {
@@ -595,6 +601,72 @@ func TestMineTooLongSkipped(t *testing.T) {
 	}
 	if r := rows["claude-code:"+strings.Repeat("b", 32)]; r.State != "summarized" {
 		t.Errorf("short row = %+v, want summarized", r)
+	}
+}
+
+// TestMineTooLongReconsideredAfterLimitRaised (finding 11): a
+// session skipped as too long under max_windows is terminal while
+// the limit holds — the next run with the same digest sends nothing
+// — but a raised limit re-sends it: the same digest, the windows go
+// out, the row becomes summarized.
+func TestMineTooLongReconsideredAfterLimitRaised(t *testing.T) {
+	_, root, cfg, d := mineEnv(t)
+	cfg.Model.WindowChars = 400
+	cfg.Model.MaxWindows = 1
+	turn := "marker-a " + strings.Repeat("word ", 50)
+	writeSession(t, root, "a.jsonl", strings.Repeat("a", 32),
+		[]string{turn, turn, turn})
+	backfillSeed(t, d, cfg)
+	m := newFakeModel(t, func(system, string string) string {
+		if system == MergePrompt {
+			return validMerge
+		}
+		return validResult
+	})
+	cfg.Model.BaseURL = m.srv.URL
+	c, err := model.New(cfg.Model, nil)
+	if err != nil {
+		t.Fatalf("model.New: %v", err)
+	}
+
+	rep1, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+	if rep1.Skipped != 1 || rep1.Requests != 0 {
+		t.Fatalf("run 1 = %+v, want 1 skipped, 0 requests", rep1)
+	}
+	want := "claude-code:" + strings.Repeat("a", 32)
+	rows1 := pass2Rows(t, d)
+	if r := rows1[want]; r.State != "skipped" || r.Reason != "too long (3 windows)" || r.Windows != 3 {
+		t.Fatalf("row after run 1 = %+v, want skipped, too long (3 windows), 3 windows", r)
+	}
+
+	// The limit unchanged: the shortcut still holds — nothing sent,
+	// no row touched.
+	rep2, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if rep2.Sessions != 0 || rep2.Requests != 0 {
+		t.Fatalf("run 2 = %+v, want nothing sent (the limit still holds)", rep2)
+	}
+	if rows2 := pass2Rows(t, d); !rowsEqual(rows1, rows2) {
+		t.Errorf("run 2 changed the pass2 rows (the shortcut must leave them alone)")
+	}
+
+	// The limit raised to 5: the same digest is re-sent — three
+	// windows plus the merge — and the row becomes summarized.
+	cfg.Model.MaxWindows = 5
+	rep3, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+	if err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	if rep3.Summarized != 1 || rep3.Requests != 4 {
+		t.Fatalf("run 3 = %+v, want 1 summarized, 4 requests (3 windows + 1 merge)", rep3)
+	}
+	if r := pass2Rows(t, d)[want]; r.State != "summarized" || r.Requests != 4 {
+		t.Errorf("row after run 3 = %+v, want summarized with 4 requests", r)
 	}
 }
 
@@ -795,6 +867,9 @@ func TestMineStopsOnAgentErrors(t *testing.T) {
 		if rep.Stopped != "not logged in" {
 			t.Errorf("Stopped = %q, want not logged in", rep.Stopped)
 		}
+		if !rep.ModelFailed {
+			t.Errorf("ModelFailed = false, want true (a failed canary stops the run through the model)")
+		}
 		if rep.Sessions != 0 || rep.Requests != 1 {
 			t.Errorf("report = %+v, want 0 sessions and 1 request (the canary)", rep)
 		}
@@ -843,6 +918,9 @@ func TestMineStopsAfterCanary(t *testing.T) {
 		rep, binDir := seedAndMineAgent(t, home, root, cfg, d, "claude", body, "a", "b")
 		if rep.Stopped != "agent failed" {
 			t.Errorf("Stopped = %q, want agent failed", rep.Stopped)
+		}
+		if !rep.ModelFailed {
+			t.Errorf("ModelFailed = false, want true (an agent failure stops the run through the model)")
 		}
 		if rep.Failed != 1 || rep.Sessions != 1 || rep.Requests != 2 {
 			t.Errorf("report = %+v, want 1 failed, 1 session, 2 requests (the canary and 1 window)", rep)

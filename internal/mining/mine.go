@@ -106,6 +106,14 @@ type MineReport struct {
 	DroppedCertain   int
 	DroppedUncertain int
 	Stopped          string
+	// ModelFailed is true when the run stopped because of the model
+	// or its transport: a failed canary, a timeout, three failed
+	// sessions in a row (model keeps failing), or an agent
+	// transport's fixed reason. A run that stopped on a planned
+	// reason — max sessions, until, pause, pause unreadable, queue
+	// full, a flagged batch — or went on after isolated failures
+	// leaves it false (those failures are Failed's to report).
+	ModelFailed bool
 }
 
 // pass2Row is one row of the pass-2 table (migration 7): the
@@ -336,11 +344,9 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			continue
 		}
 		if old, ok := stored[cov.Source]; ok && old.Digest == meta.digest &&
-			(old.State == "summarized" || (old.State == "skipped" && old.Reason != "source-gone")) {
+			terminalRow(old, cfg.Model.MaxWindows) {
 			// Unchanged and already in a terminal state: no
-			// request, no write, nothing counted. A skipped row
-			// whose reason is source-gone is not terminal here:
-			// the file is back and the session is eligible again.
+			// request, no write, nothing counted.
 			continue
 		}
 		s, err := meta.adapter.Parse(meta.path)
@@ -442,6 +448,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			canaryDone = true
 			if err := c.Check(ctx); err != nil {
 				rep.Stopped = model.Reason(err)
+				rep.ModelFailed = true
 				return rep, nil
 			}
 			// The canary may have waited: the stop checks run
@@ -477,6 +484,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			failedInARow++
 			if failedInARow >= consecutiveFailureStop {
 				rep.Stopped = "model keeps failing: " + reason
+				rep.ModelFailed = true
 				return true, nil
 			}
 			return false, nil
@@ -517,6 +525,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 					if _, werr := fail(model.Reason(err)); werr != nil {
 						return rep, werr
 					}
+					rep.ModelFailed = true
 					if errors.Is(err, model.ErrTimeout) {
 						rep.Stopped = "model timeout"
 					} else {
@@ -589,6 +598,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 					if _, werr := fail(model.Reason(err)); werr != nil {
 						return rep, werr
 					}
+					rep.ModelFailed = true
 					if errors.Is(err, model.ErrTimeout) {
 						rep.Stopped = "model timeout"
 					} else {
@@ -926,6 +936,27 @@ func sumInvalid(inv Invalid) int {
 		n += c
 	}
 	return n
+}
+
+// terminalRow reports whether an unchanged pass2 row ends the
+// session's mining: summarized, or skipped for a reason that will
+// not change while the digest stays. The two exceptions: a
+// source-gone skip is not terminal (the file may be back: the
+// session is eligible again), and a too-long skip is terminal only
+// while the stored window count still exceeds the current
+// max_windows — a raised limit re-sends the session with its
+// unchanged digest.
+func terminalRow(r pass2Row, maxWindows int) bool {
+	switch {
+	case r.State == "summarized":
+		return true
+	case r.State == "skipped" && r.Reason == "source-gone":
+		return false
+	case r.State == "skipped" && strings.HasPrefix(r.Reason, "too long"):
+		return maxWindows > 0 && r.Windows > maxWindows
+	default:
+		return true
+	}
 }
 
 // eligibleSessions returns the pass-2-eligible sessions: the coverage
