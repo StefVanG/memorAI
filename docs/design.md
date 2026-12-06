@@ -139,7 +139,7 @@ sources (read-only): repos · instruction files · agent histories
 | 3 | Stale-copy reports and awareness (edge list, parsers, impact), lessons in `brief` and `impact` | Tests 2, 3 and 8 |
 | 4 | Autonomy ledger, undo, summary | Test 7 |
 | 5 | Optional model mining (pass 2); vectors only after measured misses | Test 6 |
-| 6 | Public release: docs, example config, guard in CI, SBOM | Clean clone works with the example config; no private string in tree or history |
+| 6 | Public release: docs, example config, guard in CI, SBOM; a README section answering "why memorAI when there are plenty of free, open-source LLM memory projects?" (the owner's decision of 2026-12-06), every memorAI claim checked against the code and every other project's facts re-verified at publication | Clean clone works with the example config; no private string in tree or history |
 | 7 | Optional official-docs snapshots: explicit list, version-pinned, served offline, tracked apart from memory facts | Works online; offline behaviour unchanged |
 
 Rough size, from the independent estimates: 12–19 weeks for phases 0–5 for one developer with agents. The existing code (§10) shortens phases 0–1.
