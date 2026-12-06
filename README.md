@@ -457,8 +457,9 @@ memorai restore --check
   guess. While there is anything to show about pass 2 — a `mine`
   row, an eligible session it has not reached, or the pause — the
   summary also carries a `pass 2:` block: the rows by state
-  (summarized, failed, skipped), their reasons, how many eligible
-  sessions are not yet done, and `paused` while the pause is set.
+  (summarized, failed, skipped), their reasons, the models that
+  produced the rows (when recorded), how many eligible sessions are
+  not yet done, and `paused` while the pause is set.
 - `mine` runs one pass of the chat-summary mining (pass 2) over the
   sessions `backfill` parsed (the **Model (optional)** section is
   the endpoint's rules): it is **off by default** — a disabled or
@@ -1142,7 +1143,11 @@ so each batch's output can be traced in the pass-2 table.
 items: `memorai mine report` prints one line per batch — proposed,
 approved, rejected, open and the confirmed rate (`-` while the batch
 has no decided item, so a fresh batch does not read as 0% confirmed),
-`FLAGGED` when the batch is flagged — and `, cleared` after
+`, model <name>` when the run's rows recorded the model that produced
+the batch (the configured model name, or `<agent>:<model>` /
+`<agent>:default` for an agent transport — so a batch is never
+attributed to its source history alone), `FLAGGED` when the batch is
+flagged — and `, cleared` after
 `memorai mine clear <id>`: the flag is a fact about the batch, so the
 mark stays on the report while the hold on its open items and on new
 runs is lifted. A batch is **flagged** when it carries at least

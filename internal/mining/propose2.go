@@ -109,7 +109,7 @@ func ProposeTx(tx *sql.Tx, cfg store.Config, s history.Session, scope string, re
 		hash string
 		oc   candOutcome
 	}
-	sumRec := summaryRecord(s, scope, res.Summary, res.SummaryLines, turns)
+	sumRec := summaryRecord(s, scope, res.Summary, res.SummaryLines, turns, res.Cited)
 	sumHash := summaryHash(s, res.Summary)
 	oc, err := summaryCheckIn(tx, &sumRec, sumHash)
 	if err != nil {
@@ -276,8 +276,10 @@ func summaryHash(s history.Session, summary string) string {
 // session's adapter and start date, source class S3 — a candidate,
 // never a fact — and one evidence per cited line (at most 5) with
 // the quote the session's own turn text at that line, never the
-// model's words.
-func summaryRecord(s history.Session, scope, summary string, lines []int, turns map[int]history.Turn) records.Record {
+// model's words. cited names what the lines are: the model's own
+// citation, or the parser's fallback line — an uncited summary must
+// not read as a cited one (finding 12).
+func summaryRecord(s history.Session, scope, summary string, lines []int, turns map[int]history.Turn, cited bool) records.Record {
 	date := sessionDateOf(s.Started)
 	text := "Session summary (" + s.Adapter
 	if date != "" {
@@ -288,13 +290,17 @@ func summaryRecord(s history.Session, scope, summary string, lines []int, turns 
 		Kind: "note", Key: summaryKey(s), Scope: scope,
 		Text: text, SourceClass: "S3",
 	}
+	label := "model summary, no citation (first line)"
+	if cited {
+		label = "model summary, cited line"
+	}
 	if len(lines) > maxSummaryEvidence {
 		lines = lines[:maxSummaryEvidence]
 	}
 	evs := make([]facts.Evidence, 0, len(lines))
 	for _, n := range lines {
 		if t, ok := turns[n]; ok {
-			evs = append(evs, citedEvidence(s, t, "model summary, cited line"))
+			evs = append(evs, citedEvidence(s, t, label))
 		}
 	}
 	rec.Evidence = evs

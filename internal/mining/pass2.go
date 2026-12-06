@@ -91,11 +91,17 @@ type Item struct {
 }
 
 // Result is what one window (or a merge of windows) came back with:
-// the summary, its cited lines and the kept items.
+// the summary, its cited lines and the kept items. Cited says
+// whether the model cited at least one line that is in the window:
+// false means SummaryLines is the parser's fallback (the window's
+// first user line, or its first line when the window carries no
+// user turn) — the fallback must never read as a model citation
+// (finding 12).
 type Result struct {
 	Summary      string
 	SummaryLines []int
 	Items        []Item
+	Cited        bool
 }
 
 // Invalid counts the items the parser dropped, by reason: bad_kind
@@ -337,8 +343,12 @@ type parsedItem struct {
 // and a header without its footer leaves the key's body lines
 // behind — the cleaning must run on the complete text. The dropped
 // spans are returned, counted by the job into the pass2 row. The
-// errors are unparseable model output or empty summary — never the
-// model's text itself, which may carry private content.
+// result's Cited is true only when at least one of the model's own
+// lines survived the check: a summary that cites no line in the
+// window gets the fallback line and comes back not cited, so the
+// proposal step can label the evidence accordingly (finding 12).
+// The errors are unparseable model output or empty summary — never
+// the model's text itself, which may carry private content.
 func ParseResult(raw string, w Window) (Result, Invalid, secrets.Dropped, error) {
 	inv := Invalid{}
 	var drop secrets.Dropped
@@ -359,10 +369,12 @@ func ParseResult(raw string, w Window) (Result, Invalid, secrets.Dropped, error)
 	drop.Uncertain += sd.Uncertain
 	res := Result{Summary: cutAtWord(cleaned, maxSummaryChars)}
 	res.SummaryLines = keepLines(parsed.SummaryLines, w.Lines, maxSummaryLines)
-	if len(res.SummaryLines) == 0 {
+	res.Cited = len(res.SummaryLines) > 0
+	if !res.Cited {
 		// A summary that cites no line in the window still needs a
 		// line to quote: the window's first user line (the window's
-		// first line when the window carries no user turn).
+		// first line when the window carries no user turn). The
+		// result says it is not a model citation.
 		if n := firstUserLine(w.Text); n != 0 {
 			res.SummaryLines = []int{n}
 		} else if len(w.Lines) > 0 {
@@ -426,30 +438,32 @@ func ParseResult(raw string, w Window) (Result, Invalid, secrets.Dropped, error)
 // lines the merge was given — at most maxSummaryLines. The merge
 // input lists each window summary followed by its lines, so the
 // merged lines can be checked against allLines; when none survives,
-// the windows' first line is used. The dropped secret spans are
-// returned, like ParseResult's.
-func ParseMerge(raw string, allLines []int) (string, []int, secrets.Dropped, error) {
+// the windows' first line is used and the cited flag is false (the
+// fallback is not a model citation, finding 12). The dropped secret
+// spans are returned, like ParseResult's.
+func ParseMerge(raw string, allLines []int) (string, []int, bool, secrets.Dropped, error) {
 	var drop secrets.Dropped
 	obj, ok := balancedObject(raw)
 	if !ok {
-		return "", nil, drop, errors.New("unparseable model output")
+		return "", nil, false, drop, errors.New("unparseable model output")
 	}
 	var parsed parsedResult
 	if err := json.Unmarshal([]byte(obj), &parsed); err != nil {
-		return "", nil, drop, errors.New("unparseable model output")
+		return "", nil, false, drop, errors.New("unparseable model output")
 	}
 	summary := strings.TrimSpace(parsed.Summary)
 	if summary == "" {
-		return "", nil, drop, errors.New("empty summary")
+		return "", nil, false, drop, errors.New("empty summary")
 	}
 	cleaned, sd := secrets.Clean(summary)
 	drop.Certain += sd.Certain
 	drop.Uncertain += sd.Uncertain
 	lines := keepLines(parsed.SummaryLines, allLines, maxSummaryLines)
-	if len(lines) == 0 && len(allLines) > 0 {
+	cited := len(lines) > 0
+	if !cited && len(allLines) > 0 {
 		lines = []int{allLines[0]}
 	}
-	return cutAtWord(cleaned, maxSummaryChars), lines, drop, nil
+	return cutAtWord(cleaned, maxSummaryChars), lines, cited, drop, nil
 }
 
 // balancedObject returns the first balanced top-level {...} in s:
@@ -506,7 +520,7 @@ func firstUserLine(text string) int {
 		if i <= 2 {
 			continue
 		}
-		n, err := strconv.Atoi(line[2 : i-1])
+		n, err := strconv.Atoi(line[2:i])
 		if err == nil {
 			return n
 		}

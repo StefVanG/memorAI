@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/history"
 	"github.com/StefVanG/memorai/internal/model"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/store"
@@ -496,5 +497,33 @@ func TestModelItemsRoutedToReviewer(t *testing.T) {
 	}
 	if n := minedCount(t, d, "open"); n != 1 {
 		t.Errorf("open mined rows = %d, want 1 (the approved one closed)", n)
+	}
+}
+
+// TestSummaryRecordUncitedLabel (finding 12): a summary the parser
+// could not back with a model citation carries the fallback label
+// in its evidence, and a cited one keeps today's label.
+func TestSummaryRecordUncitedLabel(t *testing.T) {
+	s := history.Session{
+		Adapter: "claude-code", ID: strings.Repeat("a", 32), Origin: history.Interactive,
+		Started: "2026-01-02T10:00:00Z",
+		Turns:   []history.Turn{{Line: 1, Kind: history.User, Time: "2026-01-02T10:00:00Z", Text: "please fix the parser"}},
+	}
+	turns := turnAtLine(s)
+
+	cited := summaryRecord(s, "global", "They chose sqlite", []int{1}, turns, true)
+	if len(cited.Evidence) != 1 {
+		t.Fatalf("cited evidence = %d entries, want 1", len(cited.Evidence))
+	}
+	if want := "claude-code session, 2026-01-02: model summary, cited line"; cited.Evidence[0].Summary != want {
+		t.Errorf("cited evidence summary = %q, want %q", cited.Evidence[0].Summary, want)
+	}
+
+	uncited := summaryRecord(s, "global", "They chose sqlite", []int{1}, turns, false)
+	if len(uncited.Evidence) != 1 {
+		t.Fatalf("uncited evidence = %d entries, want 1", len(uncited.Evidence))
+	}
+	if want := "claude-code session, 2026-01-02: model summary, no citation (first line)"; uncited.Evidence[0].Summary != want {
+		t.Errorf("uncited evidence summary = %q, want %q", uncited.Evidence[0].Summary, want)
 	}
 }

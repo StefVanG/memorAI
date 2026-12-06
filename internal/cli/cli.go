@@ -3079,6 +3079,9 @@ func runCoverage(rest []string, stdout, stderr io.Writer) int {
 		if len(p2.Reasons) > 0 {
 			fmt.Fprintf(stdout, "    pass 2 reasons: %s\n", joinPairs(p2.Reasons))
 		}
+		if len(p2.Models) > 0 {
+			fmt.Fprintf(stdout, "    pass 2 models: %s\n", joinPairs(p2.Models))
+		}
 		if p2.NotDone > 0 {
 			fmt.Fprintf(stdout, "    pass 2: eligible, not yet done: %d\n", p2.NotDone)
 		}
@@ -3291,6 +3294,11 @@ func runMineReport(rest []string, stdout, stderr io.Writer) int {
 		}
 		line := fmt.Sprintf("batch %d: %d proposed, %d approved, %d rejected, %d open, confirmed %s",
 			b.ID, b.Proposed, b.Approved, b.Rejected, b.Open, confirmed)
+		if b.Model != "" {
+			// The model of the run that opened the batch
+			// (finding 8): shown only when a row recorded one.
+			line += ", model " + b.Model
+		}
 		if b.Flagged {
 			line += ", FLAGGED"
 			if b.Cleared {

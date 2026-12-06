@@ -636,3 +636,77 @@ func TestMigration12(t *testing.T) {
 		t.Errorf("ledger_since changed on reopen: %q -> %q", since, since2)
 	}
 }
+
+func TestMigration13PassModel(t *testing.T) {
+	// A version-12 database with a pass2 row, opened by the current
+	// code: the new model column exists with its '' default on the
+	// old row (the model is unknown, never recorded) and accepts a
+	// value.
+	path := filepath.Join(t.TempDir(), "m12.db")
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		if _, err := sqlDB.Exec(migrations[i]); err != nil {
+			sqlDB.Close()
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := sqlDB.Exec("PRAGMA user_version=12"); err != nil {
+		sqlDB.Close()
+		t.Fatalf("set user_version: %v", err)
+	}
+	src := "claude-code:" + strings.Repeat("1", 32)
+	if _, err := sqlDB.Exec(
+		`INSERT INTO pass2(source, digest, state, reason, windows, requests, candidates,
+			invalid, dropped_certain, dropped_uncertain, batch, scanned_at)
+		 VALUES (?, 'd1', 'summarized', '', 1, 1, 1, 0, 0, 0, 1, '2026-11-19T22:00:00Z')`,
+		src); err != nil {
+		sqlDB.Close()
+		t.Fatalf("insert pass2 row: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	var version int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d (the v12 database opens fully current)", version, len(migrations))
+	}
+
+	// The old row carries the new column's default.
+	var model string
+	if err := d.SQL().QueryRow(`SELECT model FROM pass2 WHERE source=?`, src).Scan(&model); err != nil {
+		t.Fatalf("read the old row's model: %v", err)
+	}
+	if model != "" {
+		t.Errorf("old row model = %q, want '' (unknown before migration 13)", model)
+	}
+
+	// The column accepts a recorded value.
+	err = d.Write(context.Background(), func(tx *sql.Tx) ([]Event, error) {
+		if _, err := tx.Exec(`UPDATE pass2 SET model='test' WHERE source=?`, src); err != nil {
+			return nil, err
+		}
+		return []Event{{Actor: "test", Op: "mine", Table: "pass2", RecordID: src}}, nil
+	})
+	if err != nil {
+		t.Fatalf("Write a model value: %v", err)
+	}
+	if err := d.SQL().QueryRow(`SELECT model FROM pass2 WHERE source=?`, src).Scan(&model); err != nil {
+		t.Fatalf("read the model after the write: %v", err)
+	}
+	if model != "test" {
+		t.Errorf("model after write = %q, want test", model)
+	}
+}

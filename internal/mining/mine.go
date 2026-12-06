@@ -118,7 +118,11 @@ type MineReport struct {
 
 // pass2Row is one row of the pass-2 table (migration 7): the
 // locators and counts for one mined session fingerprint, never raw
-// turn text.
+// turn text. Model is the model that produced the row (migration
+// 13): the configured model name for the endpoint transport,
+// <agent>:<model> (or <agent>:default) for the agent transport —
+// provenance, never an input to the unchanged-digest shortcut
+// (finding 8). ” for rows written before the column existed.
 type pass2Row struct {
 	Source           string `json:"source"`
 	Digest           string `json:"digest"`
@@ -132,6 +136,7 @@ type pass2Row struct {
 	DroppedUncertain int    `json:"dropped_uncertain"`
 	Batch            int    `json:"batch"`
 	ScannedAt        string `json:"scanned_at"`
+	Model            string `json:"model"`
 }
 
 // Mine runs one bounded, pausable pass-2 over the pass-1-parsed
@@ -214,6 +219,11 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 	if opt.MaxSessions <= 0 {
 		opt.MaxSessions = defaultMaxSessions
 	}
+	// The model every row the run writes records (finding 8): the
+	// client is built from this same block, so the identity is the
+	// transport's. Provenance only — the unchanged-digest shortcut
+	// never reads it (no re-mining on a model switch).
+	modelID := modelIdentity(cfg.Model)
 	lock, err := lockMine()
 	if err != nil {
 		return MineReport{}, err
@@ -305,7 +315,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 		skip := func(digest, reason string) error {
 			row := pass2Row{
 				Source: cov.Source, Digest: digest, State: "skipped", Reason: reason,
-				ScannedAt: nowStr, Batch: batch,
+				ScannedAt: nowStr, Batch: batch, Model: modelID,
 			}
 			if err := writePass2(ctx, d, row); err != nil {
 				return err
@@ -400,7 +410,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 		ws, dropW := BuildWindows(s, cfg.Pass2AgentMarkers, cfg.Model.WindowChars)
 		row := pass2Row{
 			Source: s.Fingerprint(), Digest: s.Digest, Windows: len(ws),
-			ScannedAt: nowStr, Batch: batch,
+			ScannedAt: nowStr, Batch: batch, Model: modelID,
 			DroppedCertain: dropW.Certain, DroppedUncertain: dropW.Uncertain,
 		}
 		switch {
@@ -570,10 +580,12 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 		var (
 			finalSummary string
 			finalLines   []int
+			finalCited   bool
 		)
 		if len(windowResults) == 1 {
 			finalSummary = windowResults[0].Summary
 			finalLines = windowResults[0].SummaryLines
+			finalCited = windowResults[0].Cited
 		} else {
 			// The consecutive windows' summaries are merged into
 			// one: each window's summary followed by its lines, so
@@ -625,7 +637,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 				}
 			}
 			var dropM secrets.Dropped
-			finalSummary, finalLines, dropM, err = ParseMerge(raw, allLines)
+			finalSummary, finalLines, finalCited, dropM, err = ParseMerge(raw, allLines)
 			if err != nil {
 				stop, werr := fail(err.Error())
 				if werr != nil || stop {
@@ -637,7 +649,7 @@ func Mine(ctx context.Context, d *db.DB, cfg store.Config, c *model.Client, user
 			row.DroppedUncertain += dropM.Uncertain
 		}
 
-		res := Result{Summary: finalSummary, SummaryLines: finalLines}
+		res := Result{Summary: finalSummary, SummaryLines: finalLines, Cited: finalCited}
 		for _, r := range windowResults {
 			res.Items = append(res.Items, r.Items...)
 		}
@@ -746,6 +758,13 @@ func SetPaused(d *db.DB, paused bool) error {
 type Batch struct {
 	ID, Proposed, Approved, Rejected, Open int
 	Flagged, Cleared                       bool
+	// Model is the model the run that opened the batch used
+	// (finding 8): read from the pass2 rows the run wrote for this
+	// batch — they all carry the same one, a run sends every
+	// request through one client. Empty for a batch whose pass2
+	// rows predate migration 13 (model '') or wrote no row, and
+	// the batch report shows it only when set.
+	Model string
 }
 
 // RejectPct is the batch's rejected rate as whole percents (rounded
@@ -799,6 +818,18 @@ func BatchQuality(d *db.DB, cfg store.Config) ([]Batch, error) {
 			return nil, err
 		} else {
 			b.Cleared = v != ""
+		}
+		// The model of the run that opened the batch (finding 8):
+		// one client sent every request of the run, so any of the
+		// batch's pass2 rows with a recorded model answers. '' is
+		// not a value: pre-migration-13 rows carry it, and the
+		// report shows the model only when it is set.
+		if err := d.SQL().QueryRow(
+			`SELECT model FROM pass2 WHERE batch=? AND model != '' ORDER BY source LIMIT 1`,
+			b.ID).Scan(&b.Model); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("memorai: read batch model: %w", err)
+			}
 		}
 		out = append(out, b)
 	}
@@ -996,7 +1027,7 @@ func eligibleSessions(d *db.DB) ([]covRow, error) {
 // readPass2 reads the whole pass-2 table, keyed by source.
 func readPass2(d *db.DB) (map[string]pass2Row, error) {
 	rows, err := d.SQL().Query(`SELECT source, digest, state, reason, windows, requests, candidates,
-		invalid, dropped_certain, dropped_uncertain, batch, scanned_at FROM pass2`)
+		invalid, dropped_certain, dropped_uncertain, batch, scanned_at, model FROM pass2`)
 	if err != nil {
 		return nil, fmt.Errorf("memorai: read pass2: %w", err)
 	}
@@ -1005,7 +1036,8 @@ func readPass2(d *db.DB) (map[string]pass2Row, error) {
 	for rows.Next() {
 		var r pass2Row
 		if err := rows.Scan(&r.Source, &r.Digest, &r.State, &r.Reason, &r.Windows, &r.Requests,
-			&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt); err != nil {
+			&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt,
+			&r.Model); err != nil {
 			return nil, fmt.Errorf("memorai: read pass2: %w", err)
 		}
 		out[r.Source] = r
@@ -1048,6 +1080,24 @@ func openMined(d *db.DB) (int, error) {
 	return n, nil
 }
 
+// modelIdentity is the model one run records in every pass2 row it
+// writes (finding 8): the configured model name for the endpoint
+// transport, the agent name plus the configured model for the agent
+// transport, or the agent name plus default when the agent block
+// names no model — the CLI's own default is not a model identity,
+// so it is marked unknown. The client is built from this same
+// config block (model.Open / model.New), so the block says which
+// transport carried the windows.
+func modelIdentity(m store.ModelConfig) string {
+	if m.Agent != "" {
+		if m.Model != "" {
+			return m.Agent + ":" + m.Model
+		}
+		return m.Agent + ":default"
+	}
+	return m.Model
+}
+
 // writePass2 writes r in its own db.Write, with one audit event
 // carrying the row before and after.
 func writePass2(ctx context.Context, d *db.DB, r pass2Row) error {
@@ -1067,16 +1117,16 @@ func upsertPass2Tx(tx *sql.Tx, r pass2Row) ([]db.Event, error) {
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO pass2(source, digest, state, reason, windows, requests, candidates,
-			invalid, dropped_certain, dropped_uncertain, batch, scanned_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+			invalid, dropped_certain, dropped_uncertain, batch, scanned_at, model)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(source) DO UPDATE SET
 			digest=excluded.digest, state=excluded.state, reason=excluded.reason,
 			windows=excluded.windows, requests=excluded.requests, candidates=excluded.candidates,
 			invalid=excluded.invalid, dropped_certain=excluded.dropped_certain,
 			dropped_uncertain=excluded.dropped_uncertain, batch=excluded.batch,
-			scanned_at=excluded.scanned_at`,
+			scanned_at=excluded.scanned_at, model=excluded.model`,
 		r.Source, r.Digest, r.State, r.Reason, r.Windows, r.Requests, r.Candidates,
-		r.Invalid, r.DroppedCertain, r.DroppedUncertain, r.Batch, r.ScannedAt); err != nil {
+		r.Invalid, r.DroppedCertain, r.DroppedUncertain, r.Batch, r.ScannedAt, r.Model); err != nil {
 		return nil, err
 	}
 	return []db.Event{{
@@ -1088,10 +1138,11 @@ func upsertPass2Tx(tx *sql.Tx, r pass2Row) ([]db.Event, error) {
 // pass2In reads the pass2 row for source from tx, or nil when absent.
 func pass2In(tx *sql.Tx, source string) (*pass2Row, error) {
 	row := tx.QueryRow(`SELECT source, digest, state, reason, windows, requests, candidates,
-		invalid, dropped_certain, dropped_uncertain, batch, scanned_at FROM pass2 WHERE source=?`, source)
+		invalid, dropped_certain, dropped_uncertain, batch, scanned_at, model FROM pass2 WHERE source=?`, source)
 	var r pass2Row
 	if err := row.Scan(&r.Source, &r.Digest, &r.State, &r.Reason, &r.Windows, &r.Requests,
-		&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt); err != nil {
+		&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt,
+		&r.Model); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}

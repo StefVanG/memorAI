@@ -2475,7 +2475,9 @@ func TestMineQualityCLI(t *testing.T) {
 	if rc := cli.Run([]string{"mine", "report"}, &out, &errOut, time.Now()); rc != 0 {
 		t.Fatalf("mine report exited %d: %s", rc, errOut.String())
 	}
-	wantReport := "batch 1: 2 proposed, 1 approved, 1 rejected, 0 open, confirmed 50%, FLAGGED\n"
+	// The batch's model segment (finding 8) is the run's configured
+	// model name.
+	wantReport := "batch 1: 2 proposed, 1 approved, 1 rejected, 0 open, confirmed 50%, model test, FLAGGED\n"
 	if out.String() != wantReport {
 		t.Errorf("mine report output = %q, want %q", out.String(), wantReport)
 	}
@@ -2576,8 +2578,8 @@ func TestMineQualityCLI(t *testing.T) {
 	if rc := cli.Run([]string{"mine", "report"}, &out, &errOut, time.Now()); rc != 0 {
 		t.Fatalf("mine report after clear exited %d: %s", rc, errOut.String())
 	}
-	wantFinal := "batch 1: 2 proposed, 1 approved, 1 rejected, 0 open, confirmed 50%, FLAGGED, cleared\n" +
-		"batch 2: 1 proposed, 0 approved, 0 rejected, 1 open, confirmed -\n"
+	wantFinal := "batch 1: 2 proposed, 1 approved, 1 rejected, 0 open, confirmed 50%, model test, FLAGGED, cleared\n" +
+		"batch 2: 1 proposed, 0 approved, 0 rejected, 1 open, confirmed -, model test\n"
 	if out.String() != wantFinal {
 		t.Errorf("final mine report output = %q, want %q", out.String(), wantFinal)
 	}

@@ -311,6 +311,19 @@ ALTER TABLE review_items ADD COLUMN result_row INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE undos(item_id INTEGER PRIMARY KEY REFERENCES review_items(id), at TEXT NOT NULL, reason TEXT NOT NULL);
 INSERT OR IGNORE INTO settings(key, value) VALUES('ledger_since', strftime('%Y-%m-%dT%H:%M:%SZ','now'));
 `,
+	// Migration 13: the model that produced each pass2 row (review
+	// finding 8): the configured model name for the endpoint
+	// transport, or <agent>:<model> (or <agent>:default when the
+	// agent block names no model) for the agent transport. A
+	// summary is never attributed to its source history alone, and
+	// the batch and coverage reports can name the model that
+	// produced a batch of rows. Rows written before the column
+	// exists keep the default '' — the model is unknown, not
+	// recorded. The column is provenance, never an input to the
+	// unchanged-digest shortcut (no re-mining).
+	`
+ALTER TABLE pass2 ADD COLUMN model TEXT NOT NULL DEFAULT '';
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

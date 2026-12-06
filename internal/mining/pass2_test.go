@@ -221,6 +221,9 @@ func TestParseResultStrict(t *testing.T) {
 	if want := []int{1, 2}; !reflect.DeepEqual(res.SummaryLines, want) {
 		t.Errorf("SummaryLines = %v, want %v (9 is outside the window)", res.SummaryLines, want)
 	}
+	if !res.Cited {
+		t.Errorf("Cited = false, want true (the model cited lines 1 and 2)")
+	}
 	if len(res.Items) != 8 {
 		t.Errorf("Items = %d, want 8 (at most)", len(res.Items))
 	}
@@ -241,7 +244,7 @@ func TestParseResultStrict(t *testing.T) {
 	}
 
 	// A summary that cites no line in the window falls back to the
-	// window's first user line.
+	// window's first user line, and the result says it is not cited.
 	raw2 := `{"summary": "They chose sqlite", "summary_lines": [9, 8], "items": []}`
 	res, _, _, err = ParseResult(raw2, w)
 	if err != nil {
@@ -249,6 +252,9 @@ func TestParseResultStrict(t *testing.T) {
 	}
 	if want := []int{1}; !reflect.DeepEqual(res.SummaryLines, want) {
 		t.Errorf("SummaryLines = %v, want %v (the window's first user line)", res.SummaryLines, want)
+	}
+	if res.Cited {
+		t.Errorf("Cited = true, want false (the fallback is not a model citation)")
 	}
 
 	// A 800-char summary is cut to 600.
@@ -287,7 +293,7 @@ func TestParseResultStrict(t *testing.T) {
 func TestParseMerge(t *testing.T) {
 	allLines := []int{1, 2, 3}
 	raw := "Summary:\n```json\n{\"summary\": \"They tried the cache and chose sqlite\", \"summary_lines\": [1, 9]}\n```\n"
-	s, sl, _, err := ParseMerge(raw, allLines)
+	s, sl, cited, _, err := ParseMerge(raw, allLines)
 	if err != nil {
 		t.Fatalf("ParseMerge: %v", err)
 	}
@@ -297,17 +303,23 @@ func TestParseMerge(t *testing.T) {
 	if want := []int{1}; !reflect.DeepEqual(sl, want) {
 		t.Errorf("lines = %v, want %v (9 is outside the windows)", sl, want)
 	}
+	if !cited {
+		t.Errorf("cited = false, want true (the model cited line 1)")
+	}
 
-	// No usable line: the windows' first line.
-	s, sl, _, err = ParseMerge(`{"summary": "x", "summary_lines": [9]}`, allLines)
+	// No usable line: the windows' first line, not cited.
+	s, sl, cited, _, err = ParseMerge(`{"summary": "x", "summary_lines": [9]}`, allLines)
 	if err != nil {
 		t.Fatalf("ParseMerge (fallback): %v", err)
 	}
 	if want := []int{1}; !reflect.DeepEqual(sl, want) {
 		t.Errorf("lines = %v, want %v (the windows' first line)", sl, want)
 	}
+	if cited {
+		t.Errorf("cited = true, want false (the fallback line is not a citation)")
+	}
 
-	_, _, _, err = ParseMerge("no json here", allLines)
+	_, _, _, _, err = ParseMerge("no json here", allLines)
 	if err == nil || err.Error() != "unparseable model output" {
 		t.Errorf("ParseMerge (non-JSON) err = %v, want unparseable model output", err)
 	}
@@ -315,10 +327,105 @@ func TestParseMerge(t *testing.T) {
 		"blank summary": `{"summary": "  ", "summary_lines": [1]}`,
 		"empty object":  `{}`,
 	} {
-		_, _, _, err := ParseMerge(raw, allLines)
+		_, _, _, _, err := ParseMerge(raw, allLines)
 		if err == nil || err.Error() != "empty summary" {
 			t.Errorf("ParseMerge(%s) err = %v, want empty summary", name, err)
 		}
+	}
+}
+
+// TestParseResultNoCitation (finding 12): a summary with no usable
+// line from the model still gets the fallback line (the window's
+// first user line), but the result says it is not cited; a line the
+// model actually gave and that is in the window is cited.
+func TestParseResultNoCitation(t *testing.T) {
+	w := promptWindow()
+
+	raw := `{"summary": "They chose sqlite", "summary_lines": [9, 8], "items": []}`
+	res, _, _, err := ParseResult(raw, w)
+	if err != nil {
+		t.Fatalf("ParseResult: %v", err)
+	}
+	if want := []int{1}; !reflect.DeepEqual(res.SummaryLines, want) {
+		t.Errorf("SummaryLines = %v, want %v (the fallback, the first user line)", res.SummaryLines, want)
+	}
+	if res.Cited {
+		t.Errorf("Cited = true, want false (no line the model gave is in the window)")
+	}
+
+	// An empty line list is the same case: fallback, not cited.
+	res, _, _, err = ParseResult(`{"summary": "They chose sqlite", "summary_lines": [], "items": []}`, w)
+	if err != nil {
+		t.Fatalf("ParseResult (empty lines): %v", err)
+	}
+	if want := []int{1}; !reflect.DeepEqual(res.SummaryLines, want) {
+		t.Errorf("SummaryLines = %v, want %v (the fallback)", res.SummaryLines, want)
+	}
+	if res.Cited {
+		t.Errorf("Cited = true, want false (no line list at all)")
+	}
+
+	// A line the model gave that is in the window: cited.
+	res, _, _, err = ParseResult(`{"summary": "They chose sqlite", "summary_lines": [3], "items": []}`, w)
+	if err != nil {
+		t.Fatalf("ParseResult (cited): %v", err)
+	}
+	if want := []int{3}; !reflect.DeepEqual(res.SummaryLines, want) {
+		t.Errorf("SummaryLines = %v, want %v", res.SummaryLines, want)
+	}
+	if !res.Cited {
+		t.Errorf("Cited = false, want true (the model cited line 3)")
+	}
+}
+
+// TestParseMergeNoCitation (finding 12): the merge answer follows
+// the same rule — no usable line keeps the fallback (the windows'
+// first line) and says not cited; a usable line is cited.
+func TestParseMergeNoCitation(t *testing.T) {
+	allLines := []int{1, 2, 3}
+
+	s, sl, cited, _, err := ParseMerge(`{"summary": "They chose sqlite", "summary_lines": [9]}`, allLines)
+	if err != nil {
+		t.Fatalf("ParseMerge: %v", err)
+	}
+	if s == "" {
+		t.Errorf("summary is empty, want the model's summary")
+	}
+	if want := []int{1}; !reflect.DeepEqual(sl, want) {
+		t.Errorf("lines = %v, want %v (the fallback, the windows' first line)", sl, want)
+	}
+	if cited {
+		t.Errorf("cited = true, want false (no line the model gave is in the windows)")
+	}
+
+	s, sl, cited, _, err = ParseMerge(`{"summary": "They chose sqlite", "summary_lines": [2]}`, allLines)
+	if err != nil {
+		t.Fatalf("ParseMerge (cited): %v", err)
+	}
+	if want := []int{2}; !reflect.DeepEqual(sl, want) {
+		t.Errorf("lines = %v, want %v", sl, want)
+	}
+	if !cited {
+		t.Errorf("cited = false, want true (the model cited line 2)")
+	}
+}
+
+// TestFirstUserLineMultiDigit: the first user turn's line number
+// survives with any digit count — [L5], [L12] and [L123] give 5, 12
+// and 123 (the old slice dropped the last digit: 0, 1, 12).
+func TestFirstUserLineMultiDigit(t *testing.T) {
+	for text, want := range map[string]int{
+		"[L5] user: a turn":                      5,
+		"[L12] user: a turn":                     12,
+		"[L123] user: a turn":                    123,
+		"[L1] agent: beta\n\n[L12] user: a turn": 12,
+	} {
+		if got := firstUserLine(text); got != want {
+			t.Errorf("firstUserLine(%q) = %d, want %d", text, got, want)
+		}
+	}
+	if got := firstUserLine("[L1] agent: beta\n\n[L2] agent: gamma"); got != 0 {
+		t.Errorf("firstUserLine(agent-only window) = %d, want 0", got)
 	}
 }
 
@@ -402,7 +509,7 @@ func TestParseResultStringLineNumbers(t *testing.T) {
 func TestParseMergeStringLineNumbers(t *testing.T) {
 	allLines := []int{1, 2, 3}
 	raw := `{"summary": "They chose sqlite", "summary_lines": ["1", "L2", "x", 2.5]}`
-	s, sl, _, err := ParseMerge(raw, allLines)
+	s, sl, cited, _, err := ParseMerge(raw, allLines)
 	if err != nil {
 		t.Fatalf("ParseMerge: %v", err)
 	}
@@ -411,6 +518,9 @@ func TestParseMergeStringLineNumbers(t *testing.T) {
 	}
 	if want := []int{1, 2}; !reflect.DeepEqual(sl, want) {
 		t.Errorf("lines = %v, want %v (x and 2.5 dropped)", sl, want)
+	}
+	if !cited {
+		t.Errorf("cited = false, want true (lines 1 and 2 are model citations)")
 	}
 }
 

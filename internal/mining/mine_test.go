@@ -794,7 +794,7 @@ func reflectEqualMaps(a, b map[string]covRow) bool {
 func pass2Rows(t *testing.T, d *db.DB) map[string]pass2Row {
 	t.Helper()
 	rows, err := d.SQL().Query(`SELECT source, digest, state, reason, windows, requests, candidates,
-		invalid, dropped_certain, dropped_uncertain, batch, scanned_at FROM pass2 ORDER BY source`)
+		invalid, dropped_certain, dropped_uncertain, batch, scanned_at, model FROM pass2 ORDER BY source`)
 	if err != nil {
 		t.Fatalf("query pass2: %v", err)
 	}
@@ -803,7 +803,8 @@ func pass2Rows(t *testing.T, d *db.DB) map[string]pass2Row {
 	for rows.Next() {
 		var r pass2Row
 		if err := rows.Scan(&r.Source, &r.Digest, &r.State, &r.Reason, &r.Windows, &r.Requests,
-			&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt); err != nil {
+			&r.Candidates, &r.Invalid, &r.DroppedCertain, &r.DroppedUncertain, &r.Batch, &r.ScannedAt,
+			&r.Model); err != nil {
 			t.Fatalf("scan pass2: %v", err)
 		}
 		out[r.Source] = r
@@ -1137,4 +1138,105 @@ func TestMineKeyCommandFailureIsNotARequest(t *testing.T) {
 	if row.Requests != 0 || row.Batch != 0 {
 		t.Errorf("row requests = %d batch = %d, want 0 and 0", row.Requests, row.Batch)
 	}
+}
+
+// TestMineRecordsModel (finding 8): every pass2 row the run writes
+// carries the model that produced it — the configured model name for
+// the endpoint transport, the agent name plus the configured model
+// for the agent transport, or the agent name plus default when the
+// agent block names no model.
+func TestMineRecordsModel(t *testing.T) {
+	t.Run("endpoint", func(t *testing.T) {
+		_, root, cfg, d := mineEnv(t)
+		m := newFakeModel(t, func(string, string) string { return validResult })
+		seedSessions(t, cfg.History[0].Path, "a", "b")
+		backfillSeed(t, d, cfg)
+		// b's file goes away after the backfill: its row is the
+		// source-gone skip, written by the run — it carries the
+		// model too.
+		if err := os.Remove(filepath.Join(root, "b.jsonl")); err != nil {
+			t.Fatalf("remove b.jsonl: %v", err)
+		}
+		cfg.Model.BaseURL = m.srv.URL
+		c, err := model.New(cfg.Model, nil)
+		if err != nil {
+			t.Fatalf("model.New: %v", err)
+		}
+		rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+		if err != nil {
+			t.Fatalf("Mine: %v", err)
+		}
+		if rep.Summarized != 1 || rep.Skipped != 1 {
+			t.Fatalf("report = %+v, want 1 summarized and 1 skipped", rep)
+		}
+		rows := pass2Rows(t, d)
+		if len(rows) != 2 {
+			t.Fatalf("pass2 rows = %d, want 2", len(rows))
+		}
+		for src, r := range rows {
+			if r.Model != "test" {
+				t.Errorf("row %s (%s) model = %q, want %q (the configured model name)", src, r.State, r.Model, "test")
+			}
+		}
+	})
+
+	t.Run("agent, no model set", func(t *testing.T) {
+		home, root, cfg, d := mineEnv(t)
+		body := "if [ \"$n\" -eq 1 ]; then\n" +
+			"  printf '%s' '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n" +
+			"else\n" +
+			"  printf '%s' '{\"is_error\":false,\"num_turns\":1,\"result\":" + strconv.Quote(validResult) + "}'\n" +
+			"fi\n"
+		rep, _ := seedAndMineAgent(t, home, root, cfg, d, "claude", body, "a")
+		if rep.Summarized != 1 {
+			t.Fatalf("report = %+v, want 1 summarized", rep)
+		}
+		rows := pass2Rows(t, d)
+		if len(rows) != 1 {
+			t.Fatalf("pass2 rows = %d, want 1", len(rows))
+		}
+		for src, r := range rows {
+			if r.Model != "claude:default" {
+				t.Errorf("row %s model = %q, want claude:default (no model set)", src, r.Model)
+			}
+		}
+	})
+
+	t.Run("agent, model set", func(t *testing.T) {
+		home, root, cfg, d := mineEnv(t)
+		seedSessions(t, root, "a")
+		backfillSeed(t, d, cfg)
+		cfg.Model = store.ModelConfig{
+			Enabled: true, Agent: "claude", Model: "qwen3.8-27b",
+			TimeoutSeconds: 300, WindowChars: 24000, MaxWindows: 12,
+		}
+		binDir := t.TempDir()
+		t.Setenv("PATH", binDir)
+		body := "if [ \"$n\" -eq 1 ]; then\n" +
+			"  printf '%s' '{\"is_error\":false,\"num_turns\":1,\"result\":\"NO_TOOLS\"}'\n" +
+			"else\n" +
+			"  printf '%s' '{\"is_error\":false,\"num_turns\":1,\"result\":" + strconv.Quote(validResult) + "}'\n" +
+			"fi\n"
+		fakeAgentCLI(t, binDir, "claude", body)
+		c, err := model.Open(cfg.Model, home)
+		if err != nil {
+			t.Fatalf("model.Open: %v", err)
+		}
+		rep, err := Mine(context.Background(), d, cfg, c, "", MineOptions{}, func() time.Time { return mineNow })
+		if err != nil {
+			t.Fatalf("Mine: %v", err)
+		}
+		if rep.Summarized != 1 {
+			t.Fatalf("report = %+v, want 1 summarized", rep)
+		}
+		rows := pass2Rows(t, d)
+		if len(rows) != 1 {
+			t.Fatalf("pass2 rows = %d, want 1", len(rows))
+		}
+		for src, r := range rows {
+			if r.Model != "claude:qwen3.8-27b" {
+				t.Errorf("row %s model = %q, want claude:qwen3.8-27b (the agent plus its configured model)", src, r.Model)
+			}
+		}
+	})
 }

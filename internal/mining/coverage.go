@@ -245,12 +245,15 @@ type Report struct {
 // (phase 3, task 3): the rows' states, their reasons, how many
 // pass-1-parsed sessions the job has not reached a terminal state
 // for (no row yet, or failed and due a retry), and whether the job
-// is paused.
+// is paused. Models is the rows per recorded model (finding 8):
+// the models that produced the stored rows, ” rows (a store from
+// before migration 13) left out.
 type Pass2Summary struct {
 	Summarized int
 	Failed     int
 	Skipped    int
 	Reasons    map[string]int
+	Models     map[string]int
 	NotDone    int
 	Paused     bool
 }
@@ -864,6 +867,14 @@ func Coverage(d *db.DB) (Summary, error) {
 			return s, fmt.Errorf("memorai: pass2 reasons: %w", err)
 		} else {
 			p2.Reasons = reasons
+		}
+		// The models that produced the stored rows (finding 8):
+		// '' is not a model (a pre-migration-13 store), so the
+		// count leaves it out and the report shows nothing.
+		if models, err := counts(`SELECT model, COUNT(*) FROM pass2 WHERE model != '' GROUP BY model`); err != nil {
+			return s, fmt.Errorf("memorai: pass2 models: %w", err)
+		} else {
+			p2.Models = models
 		}
 		// Not done: a parsed session with no pass2 row yet, or a
 		// failed one that is due a retry. A summarized or skipped
