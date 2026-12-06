@@ -13,9 +13,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -47,6 +49,46 @@ const (
 )
 
 var dummyDB = []byte("dummy database bytes")
+
+// TestMain re-executes the test binary as the child process of
+// TestForceRestoreWALFromExitedWriter: when the env var is set, the
+// binary plays the writer that dies without checkpointing its WAL.
+func TestMain(m *testing.M) {
+	if home := os.Getenv(walWriterHomeEnv); home != "" {
+		os.Exit(walWriterChild(home))
+	}
+	os.Exit(m.Run())
+}
+
+// walWriterHomeEnv marks the re-executed test binary as the child
+// writer of TestForceRestoreWALFromExitedWriter: the value is the
+// home of the store the child writes.
+const walWriterHomeEnv = "MEMORAI_BACKUP_WAL_WRITER_HOME"
+
+// walWriterChild is the child process: it opens the store with
+// wal_autocheckpoint off, writes one row, and exits without closing
+// the connection — the row stays in the WAL, as a writer that died
+// mid-session would leave it. Returns the exit code.
+func walWriterChild(home string) int {
+	u := url.URL{Scheme: "file", Path: filepath.Join(home, "memorai.db")}
+	u.RawQuery = "_pragma=busy_timeout(5000)&_pragma=wal_autocheckpoint(0)"
+	sqlDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "wal writer: open:", err)
+		return 1
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO records(kind, key, scope, text, question, reason, outcome, conditions, ` +
+			`why_changed, source_class, status, decided_by, valid_from) ` +
+			`VALUES ('note', 'wal.writer', 'global', 'wal writer row', '', '', '', '', '', 'S1', 'stated-unverified', 'user', '2026-11-16T00:00:00Z')`,
+	); err != nil {
+		fmt.Fprintln(os.Stderr, "wal writer: insert:", err)
+		return 1
+	}
+	// No Close: the connection dies with the process and the row
+	// stays in the WAL.
+	return 0
+}
 
 // tarEntry is one entry the ageTar fixture writes.
 type tarEntry struct {
@@ -367,6 +409,13 @@ func TestRestoreRefusesExistingStore(t *testing.T) {
 	if _, _, err := records.Add(dbB, "test", bNote, now); err != nil {
 		t.Fatalf("add B note: %v", err)
 	}
+	// The handle is closed before the restore: the refusal this
+	// test checks is the existing-store check, and Codex #1 takes
+	// the store lock before the existence check — an open handle
+	// would meet the lock refusal first.
+	if err := dbB.Close(); err != nil {
+		t.Fatalf("close B: %v", err)
+	}
 	before := snapshot(t, homeB)
 	_, err = backup.Restore(out, homeB, testPass, false)
 	if err == nil {
@@ -377,7 +426,6 @@ func TestRestoreRefusesExistingStore(t *testing.T) {
 	}
 	same(t, "existing store refusal", before, snapshot(t, homeB))
 	// Home B still holds its own data and no replaced- directory.
-	dbB.Close()
 	dbB2, err := db.Open(filepath.Join(homeB, "memorai.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -769,6 +817,244 @@ func TestForceRestoreAfterClose(t *testing.T) {
 	got := rawQuery(t, filepath.Join(homeA, replaced), `SELECT count(*) FROM records`)
 	if n, ok := got.(int64); !ok || n != 5 {
 		t.Fatalf("replaced store records = %v, want 5 rows", got)
+	}
+}
+
+// TestBackupHoldsSharedLock: a backup holds the shared store lock
+// for its whole run (Codex #1) — a force restore of the same home
+// that is running in the middle is refused before anything is moved,
+// and after the backup returns the lock is released and the restore
+// succeeds.
+func TestBackupHoldsSharedLock(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	// The source store of the backup the restore installs.
+	homeC := newHome(t, filepath.Join(tmp, "c"))
+	populate(t, homeC, now)
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(homeC, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	// The store the backup takes and the restore wants to swap.
+	homeA := newHome(t, filepath.Join(tmp, "a"))
+	populate(t, homeA, now)
+
+	// Hold the backup between its store open and its finished
+	// archive.
+	held := make(chan struct{})
+	release := make(chan struct{})
+	backup.SetStoreOpenHook(func() {
+		close(held)
+		<-release
+	})
+	t.Cleanup(func() { backup.SetStoreOpenHook(nil) })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- backup.Write(homeA, filepath.Join(tmp, "backup-a.age"), testPass)
+	}()
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second):
+		t.Fatal("backup.Write did not reach the store-open hook")
+	}
+
+	before := snapshot(t, homeA)
+	_, err := backup.Restore(out, homeA, testPass, true)
+	if err == nil {
+		t.Fatal("force restore while the backup holds the store: want a refusal, got nil")
+	}
+	if !strings.Contains(err.Error(), "the store is open in another process") {
+		t.Fatalf("refusal error = %v, want the open-process text", err)
+	}
+	same(t, "backup holds the store lock", before, snapshot(t, homeA))
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("backup.Write after the release: %v", err)
+	}
+	// The backup released the lock when it returned: the same
+	// restore now succeeds.
+	if _, err := backup.Restore(out, homeA, testPass, true); err != nil {
+		t.Fatalf("force restore after the backup finished: %v", err)
+	}
+}
+
+// TestRestoreLockBeforeExistenceCheck: a restore takes the
+// exclusive store lock before it looks at whether memorai.db even
+// exists — for every restore, with or without --force (Codex #1) —
+// so a db.Open racing the restore is refused with ErrRestoring both
+// for a fresh restore installing into a home without a store and for
+// a restore meeting an existing one.
+func TestRestoreLockBeforeExistenceCheck(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	homeC := newHome(t, filepath.Join(tmp, "c"))
+	populate(t, homeC, now)
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(homeC, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+
+	// Shrink the open's store-lock budget so the racing db.Open
+	// gives up promptly.
+	oldWait := db.OpenLockWait
+	db.OpenLockWait = 500 * time.Millisecond
+	t.Cleanup(func() { db.OpenLockWait = oldWait })
+
+	homeA := newHome(t, filepath.Join(tmp, "a"))
+	populate(t, homeA, now)
+	cases := []struct {
+		name    string
+		home    string
+		refused bool
+	}{
+		// A home that does not exist yet: a fresh restore installs
+		// files into it.
+		{"fresh home without a store", filepath.Join(tmp, "fresh"), false},
+		// An existing store, without --force: the lock is taken
+		// before the existence check and before the force check.
+		{"existing store", homeA, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			held := make(chan struct{})
+			release := make(chan struct{})
+			backup.SetExLockHook(func() {
+				close(held)
+				<-release
+			})
+			t.Cleanup(func() { backup.SetExLockHook(nil) })
+			before := snapshot(t, tc.home)
+			restored := make(chan error, 1)
+			go func() {
+				_, rerr := backup.Restore(out, tc.home, testPass, false)
+				restored <- rerr
+			}()
+			select {
+			case <-held:
+			case <-time.After(30 * time.Second):
+				t.Fatal("restore did not reach the store lock")
+			}
+			// While the restore holds the exclusive lock, a
+			// db.Open of the destination home is refused with
+			// ErrRestoring.
+			if _, err := db.Open(filepath.Join(tc.home, "memorai.db")); !errors.Is(err, db.ErrRestoring) {
+				t.Fatalf("db.Open while the restore holds the lock: %v, want ErrRestoring", err)
+			}
+			close(release)
+			err := <-restored
+			if tc.refused {
+				if err == nil {
+					t.Fatal("restore over the existing store without --force: want the refusal, got nil")
+				}
+				if !strings.Contains(err.Error(), "already has a store") {
+					t.Fatalf("refusal error = %v, want the existing-store text", err)
+				}
+				same(t, tc.name, before, snapshot(t, tc.home))
+				// The store kept its data and opens again.
+				d, err := db.Open(filepath.Join(tc.home, "memorai.db"))
+				if err != nil {
+					t.Fatalf("reopen the store: %v", err)
+				}
+				defer d.Close()
+				if r, err := records.Get(d, "note", "marker", "global"); err != nil || r.Text != marker {
+					t.Fatalf("the store's data changed: %+v (%v)", r, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("fresh restore: %v", err)
+			}
+			// The store is installed and openable.
+			d, err := db.Open(filepath.Join(tc.home, "memorai.db"))
+			if err != nil {
+				t.Fatalf("open the installed store: %v", err)
+			}
+			defer d.Close()
+			if r, err := records.Get(d, "note", "marker", "global"); err != nil || r.Text != marker {
+				t.Fatalf("installed store is not the backup's: %+v (%v)", r, err)
+			}
+		})
+	}
+}
+
+// TestForceRestoreWALFromExitedWriter: a writer that died without
+// checkpointing leaves its row in the WAL — the parent's force
+// restore must checkpoint that WAL into the main file before it
+// moves the store, so the moved copy carries the row (Codex #1).
+func TestForceRestoreWALFromExitedWriter(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	homeC := newHome(t, filepath.Join(tmp, "c"))
+	populate(t, homeC, now)
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(homeC, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	homeA := newHome(t, filepath.Join(tmp, "a"))
+	populate(t, homeA, now)
+	dbPath := filepath.Join(homeA, "memorai.db")
+
+	// The writer: a child process re-executes this test binary. It
+	// opens the store with wal_autocheckpoint off, writes one row,
+	// and exits without closing its connection.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe)
+	cmd.Env = append(os.Environ(), walWriterHomeEnv+"="+homeA)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the wal writer child: %v", err)
+	}
+	// The row is in the WAL and not in the main file: the situation
+	// the restore's checkpoint must recover.
+	if fi, err := os.Stat(dbPath + "-wal"); err != nil || fi.Size() == 0 {
+		t.Fatalf("the writer left no un-checkpointed WAL: %v", err)
+	}
+	if n := rawQuery(t, homeA, `SELECT count(*) FROM records WHERE key='wal.writer'`); n != int64(0) {
+		t.Fatalf("the writer's row reached the main file: count = %v", n)
+	}
+
+	// The writer is gone — its lock was released with the process —
+	// so the force restore runs.
+	if _, err := backup.Restore(out, homeA, testPass, true); err != nil {
+		t.Fatalf("force restore: %v", err)
+	}
+	// The moved store carries the writer's row: the un-checkpointed
+	// WAL frame reached the moved main file.
+	entries, err := os.ReadDir(homeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replaced string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "replaced-") {
+			if replaced != "" {
+				t.Fatalf("several replaced- directories: %s and %s", replaced, e.Name())
+			}
+			replaced = e.Name()
+		}
+	}
+	if replaced == "" {
+		t.Fatal("no replaced-<timestamp> directory in home A")
+	}
+	got := rawQuery(t, filepath.Join(homeA, replaced), `SELECT text FROM records WHERE key='wal.writer'`)
+	if got != "wal writer row" {
+		t.Fatalf("moved store's wal row = %v, want the writer's row", got)
+	}
+	// The installed store is the backup's.
+	inst, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open the installed store: %v", err)
+	}
+	defer inst.Close()
+	if r, err := records.Get(inst, "note", "marker", "global"); err != nil || r.Text != marker {
+		t.Fatalf("installed store is not the backup's: %+v (%v)", r, err)
+	}
+	if _, err := records.Get(inst, "note", "wal.writer", "global"); err == nil {
+		t.Fatal("the installed store holds the writer's row")
 	}
 }
 

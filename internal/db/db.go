@@ -67,10 +67,58 @@ const StoreLockName = "store.lock"
 // rather than open a half-moved store.
 var ErrRestoring = errors.New("memorai: the store is being restored; try again in a moment")
 
-// openLockWait is how long Open waits for the store lock before
-// failing with ErrRestoring. A package variable so a test can shrink
-// the wait.
-var openLockWait = 10 * time.Second
+// OpenLockWait is how long Open (and a backup's shared store lock)
+// waits for the store lock before failing with ErrRestoring. A
+// package variable so a test can shrink the wait.
+var OpenLockWait = 10 * time.Second
+
+// errStoreOpenElsewhere is the exclusive store lock's refusal: a
+// live handle holds the store — an agent's MCP server or a running
+// memorai command — and the caller must close those sessions before
+// retrying.
+var errStoreOpenElsewhere = errors.New("memorai: the store is open in another process (an agent's MCP server or a running memorai command); close those sessions and retry")
+
+// AcquireStoreLock opens the lock file StoreLockName in dir, creating
+// it with mode 0600 when missing, and takes the flock on it: shared
+// when exclusive is false — what every open handle (Open) and a
+// backup hold — and exclusive when it is true — what a restore holds
+// while it swaps the store's files (finding 6). A shared lock retries
+// its non-blocking attempt every 50 ms until OpenLockWait and then
+// fails with ErrRestoring: a restore is in flight, and waiting longer
+// would sit out an unbounded swap. An exclusive lock makes a single
+// attempt: a busy lock is a live handle, and the caller refuses
+// rather than waits.
+//
+// The caller closes the returned file to release the lock. A restore
+// must do so before it opens the restored store itself: flock locks
+// of two descriptors of one process conflict, so the restore's own
+// open would meet its own lock.
+func AcquireStoreLock(dir string, exclusive bool) (*os.File, error) {
+	lockPath := filepath.Join(dir, StoreLockName)
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: %s: %w", lockPath, err)
+	}
+	flags := syscall.LOCK_SH | syscall.LOCK_NB
+	if exclusive {
+		flags = syscall.LOCK_EX | syscall.LOCK_NB
+	}
+	const lockRetryPause = 50 * time.Millisecond
+	deadline := time.Now().Add(OpenLockWait)
+	for {
+		if err := syscall.Flock(int(lf.Fd()), flags); err == nil {
+			return lf, nil
+		}
+		if exclusive || time.Now().Add(lockRetryPause).After(deadline) {
+			lf.Close()
+			if exclusive {
+				return nil, errStoreOpenElsewhere
+			}
+			return nil, ErrRestoring
+		}
+		time.Sleep(lockRetryPause)
+	}
+}
 
 // DB wraps an open SQLite database.
 type DB struct {
@@ -84,16 +132,18 @@ type DB struct {
 // missing, and applies any pending migrations. Errors name the file.
 func Open(path string) (*DB, error) {
 	// The shared store lock, taken before the database file is
-	// touched: a force restore holds StoreLockName exclusively while
-	// it swaps the store's files out of the folder, and an open in
-	// the middle of the swap would create or read a file the swap no
+	// touched: a restore holds StoreLockName exclusively while it
+	// swaps the store's files out of the folder, and an open in the
+	// middle of the swap would create or read a file the swap no
 	// longer sees. Handles coexist (shared locks); a busy lock is a
 	// restore in flight, and after the budget the open fails with
 	// ErrRestoring rather than sit out an unbounded swap.
-	lockPath := filepath.Join(filepath.Dir(path), StoreLockName)
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lf, err := AcquireStoreLock(filepath.Dir(path), false)
 	if err != nil {
-		return nil, fmt.Errorf("memorai: %s: %w", lockPath, err)
+		if errors.Is(err, ErrRestoring) {
+			return nil, fmt.Errorf("memorai: %s: %w", path, ErrRestoring)
+		}
+		return nil, err
 	}
 	// The lock file is claimed by the returned DB on success; every
 	// failure path closes it (and with it drops the lock).
@@ -103,18 +153,6 @@ func Open(path string) (*DB, error) {
 			lf.Close()
 		}
 	}()
-	const lockRetryPause = 50 * time.Millisecond
-	lockDeadline := time.Now().Add(openLockWait)
-	for {
-		err := syscall.Flock(int(lf.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if time.Now().Add(lockRetryPause).After(lockDeadline) {
-			return nil, fmt.Errorf("memorai: %s: %w", path, ErrRestoring)
-		}
-		time.Sleep(lockRetryPause)
-	}
 
 	// O_CREATE|O_EXCL makes the creation atomic: exactly one process wins
 	// the race to create a fresh database, and the losers get ErrExist and

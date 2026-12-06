@@ -736,9 +736,9 @@ func TestOpenWhileRestoreHoldsLock(t *testing.T) {
 
 	// The wait is a package variable: shrink it so the test does not
 	// sit out the full budget.
-	oldWait := openLockWait
-	openLockWait = 500 * time.Millisecond
-	defer func() { openLockWait = oldWait }()
+	oldWait := OpenLockWait
+	OpenLockWait = 500 * time.Millisecond
+	defer func() { OpenLockWait = oldWait }()
 
 	begin := time.Now()
 	_, err = Open(path)
@@ -749,6 +749,6 @@ func TestOpenWhileRestoreHoldsLock(t *testing.T) {
 	// default.
 	if elapsed := time.Since(begin); elapsed > 3*time.Second {
 		t.Errorf("Open waited %v for the store lock, want to give up near the %v budget",
-			elapsed, openLockWait)
+			elapsed, OpenLockWait)
 	}
 }

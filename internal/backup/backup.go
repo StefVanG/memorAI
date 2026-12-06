@@ -30,7 +30,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"filippo.io/age"
@@ -82,10 +81,19 @@ type Report struct {
 	DoctorProblems []string
 }
 
+// afterStoreOpen is a test hook (Codex #1): Write calls it right
+// after it opens the store, while the shared store lock is held — a
+// test holds the backup between the store open and the finished
+// archive to prove the lock is the backup's concurrency guard.
+var afterStoreOpen func()
+
 // Write writes the encrypted backup of the data home home to out
 // (mode 0600). It refuses an empty passphrase and an existing out
 // before anything is written, and it leaves no half-written file
-// behind: any failure removes out again.
+// behind: any failure removes out again. The backup holds the shared
+// store lock for its whole run (Codex #1): a restore takes the same
+// lock exclusively while it swaps the store's files, so the two
+// cannot run at once.
 func Write(home, out, passphrase string) error {
 	if passphrase == "" {
 		return errors.New("memorai: the passphrase must not be empty")
@@ -98,11 +106,24 @@ func Write(home, out, passphrase string) error {
 	if err := store.RequireInitialized(home); err != nil {
 		return err
 	}
+	// The shared store lock, taken before the store is opened and
+	// held until the archive is written (Codex #1): a restore in
+	// flight takes the same lock exclusively while it swaps the
+	// store's files, and a backup mid-swap would archive a store
+	// that is being moved.
+	lock, err := db.AcquireStoreLock(home, false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	sqlDB, err := openStore(home)
 	if err != nil {
 		return err
 	}
 	defer sqlDB.Close()
+	if afterStoreOpen != nil {
+		afterStoreOpen()
+	}
 	// A consistent standalone copy of the store: VACUUM INTO reads
 	// every committed row — the un-checkpointed WAL frames included —
 	// and writes them into a fresh file in the home. The temp file is
@@ -177,6 +198,12 @@ func Write(home, out, passphrase string) error {
 // use, as a variable the tests can replace to fail a step.
 var rename = os.Rename
 
+// afterExLock is a test hook (Codex #1): Restore calls it right
+// after it takes the exclusive store lock, before the store's
+// existence is checked — a test holds the restore there to prove
+// the lock guards the home before any of its files are looked at.
+var afterExLock func()
+
 // Restore installs the encrypted backup in into the data home home.
 //
 // The checks run before the home is touched: the age file decrypts
@@ -184,7 +211,10 @@ var rename = os.Rename
 // all, fails here), the tar holds exactly the three expected
 // entries, the format line matches, and the staged database carries
 // no value matching a secret pattern. Only then is the home created
-// when missing; an existing store is replaced only with force —
+// when missing, and the exclusive store lock is taken before the
+// store's existence is even checked, for every restore — with or
+// without force (Codex #1) — and held through the install or the
+// rollback. An existing store is replaced only with force —
 // checkpointed, moved into home/replaced-<utc timestamp>/ (kept,
 // never deleted) and swapped out for the staged one, with the old
 // files moved back when the swap fails. The home's config.json wins
@@ -250,23 +280,28 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 		}
 	}
 	dbPath := filepath.Join(home, "memorai.db")
+	// Codex #1: the exclusive store lock is taken before the
+	// store's existence is even checked, for every restore — a
+	// fresh restore installs files into the home's folder, and a
+	// db.Open racing the install would create or read a file the
+	// install replaces. It is held through the swap or the rollback
+	// and released before the db.Open below opens the restored store
+	// in this process (flocks of two descriptors of one process
+	// conflict). A busy lock is a process that has the store open,
+	// and the restore is refused with nothing moved (finding 6).
+	storeLock, err := db.AcquireStoreLock(home, true)
+	if err != nil {
+		return rep, err
+	}
+	if afterExLock != nil {
+		afterExLock()
+	}
 	var replaced string
 	var moved []string
-	// Finding 6: the exclusive store lock, held across the whole
-	// swap (checkpoint, move, install) so the store's files are not
-	// moved under a live handle, and released before the db.Open
-	// below opens the restored store in this process.
-	var storeLock *os.File
 	if _, err := os.Stat(dbPath); err == nil {
 		if !force {
+			storeLock.Close()
 			return rep, fmt.Errorf("memorai: %s already has a store; use --force to replace it", home)
-		}
-		// Take the exclusive store lock before the store's files are
-		// touched: a busy lock is a process that has the store open,
-		// and the restore is refused with nothing moved (finding 6).
-		storeLock, err = takeStoreExLock(home)
-		if err != nil {
-			return rep, err
 		}
 		// Checkpoint the store's WAL into its main file first: the
 		// moved files must be a complete, openable store.
@@ -296,6 +331,7 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 			moved = append(moved, name)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		storeLock.Close()
 		return rep, fmt.Errorf("memorai: %s: %w", dbPath, err)
 	}
 	if err := rename(filepath.Join(staging, "memorai.db"), dbPath); err != nil {
@@ -311,13 +347,12 @@ func Restore(in, home, passphrase string, force bool) (Report, error) {
 		}
 		return rep, fmt.Errorf("memorai: install %s: %w", dbPath, err)
 	}
-	// The swap is done: release the exclusive store lock before the
-	// db.Open below — the open takes the same lock (shared) through a
-	// second descriptor, and two descriptors of one process conflict,
-	// so the restore's own open would meet its own lock.
-	if storeLock != nil {
-		storeLock.Close()
-	}
+	// The install is done: release the exclusive store lock before
+	// the db.Open below — the open takes the same lock (shared)
+	// through a second descriptor, and two descriptors of one
+	// process conflict, so the restore's own open would meet its own
+	// lock.
+	storeLock.Close()
 	// config.json: installed only when the home has none; otherwise
 	// the home's config is kept and the differing keys are listed.
 	cfgPath := filepath.Join(home, "config.json")
@@ -732,29 +767,6 @@ func openStore(home string) (*sql.DB, error) {
 		return nil, fmt.Errorf("memorai: open %s: %w", path, err)
 	}
 	return sqlDB, nil
-}
-
-// takeStoreExLock opens home/store.lock (the file db.Open holds
-// shared for the life of every open handle) and takes the exclusive,
-// non-blocking flock on it: the force restore's swap of the store's
-// files must not run under a live handle (finding 6). A busy lock is
-// a process that has the store open — an agent's MCP server or a
-// running memorai command — and the restore is refused with nothing
-// moved. The caller closes the returned file to release the lock, and
-// must do so before db.Open on the restored store: a flock of two
-// descriptors of the same process conflicts, even with the same
-// owner, so the restore's own open would meet its own lock.
-func takeStoreExLock(home string) (*os.File, error) {
-	lockPath := filepath.Join(home, db.StoreLockName)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("memorai: %s: %w", lockPath, err)
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, errors.New("memorai: the store is open in another process (an agent's MCP server or a running memorai command); close those sessions and retry")
-	}
-	return f, nil
 }
 
 // checkpointStore forces the store's un-checkpointed WAL frames into
