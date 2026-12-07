@@ -38,18 +38,19 @@ func TestProbeRunsOnlyConfigured(t *testing.T) {
 	t.Setenv("HOME", home)
 	script := fixtureScript(t, dir, "value.sh",
 		"echo \"fixture 1.2.3\"\necho \"env PATH=$PATH HOME=$HOME\"\n")
+	// 30 s, not 5: a /bin/sh spawn has hit 5 s under a cold, loaded -race CI run; these cases assert values, not timing.
 	if got, err := Run(store.Probe{Fact: "fixture.version", Exec: script,
-		Pattern: `fixture (?P<v>[\d.]+)`, TimeoutSeconds: 5}); err != nil || got != "1.2.3" {
+		Pattern: `fixture (?P<v>[\d.]+)`, TimeoutSeconds: 30}); err != nil || got != "1.2.3" {
 		t.Fatalf("Run = %q, %v; want 1.2.3", got, err)
 	}
 	// The fixed environment: PATH and HOME only, with the values
 	// the contract names — nothing the machine's shell carries.
 	if got, err := Run(store.Probe{Fact: "fixture.path", Exec: script,
-		Pattern: `PATH=(?P<v>[^ ]+)`, TimeoutSeconds: 5}); err != nil || got != "/usr/bin:/bin" {
+		Pattern: `PATH=(?P<v>[^ ]+)`, TimeoutSeconds: 30}); err != nil || got != "/usr/bin:/bin" {
 		t.Fatalf("PATH = %q, %v; want /usr/bin:/bin", got, err)
 	}
 	if got, err := Run(store.Probe{Fact: "fixture.home", Exec: script,
-		Pattern: `HOME=(?P<v>[^\n]+)`, TimeoutSeconds: 5}); err != nil || got != home {
+		Pattern: `HOME=(?P<v>[^\n]+)`, TimeoutSeconds: 30}); err != nil || got != home {
 		t.Fatalf("HOME = %q, %v; want %q", got, err, home)
 	}
 	// No shell: an arg with shell metacharacters arrives as one
@@ -57,7 +58,7 @@ func TestProbeRunsOnlyConfigured(t *testing.T) {
 	argScript := fixtureScript(t, dir, "arg.sh", `printf 'arg:%s\n' "$1"`)
 	arg := "a$b `c`"
 	got, err := Run(store.Probe{Fact: "fixture.arg", Exec: argScript,
-		Args: []string{arg}, Pattern: `arg:(?P<v>[^\n]+)`, TimeoutSeconds: 5})
+		Args: []string{arg}, Pattern: `arg:(?P<v>[^\n]+)`, TimeoutSeconds: 30})
 	if err != nil || got != arg {
 		t.Fatalf("Run with a metacharacter arg = %q, %v; want the arg as is (%q)", got, err, arg)
 	}
