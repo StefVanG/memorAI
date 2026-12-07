@@ -1,0 +1,83 @@
+# CI for the public memorAI repo (phase 6, step 6): the same gate the
+# agents run locally, plus the publishing guard (secret patterns only —
+# a fresh MEMORAI_HOME holds no private terms) and a CycloneDX SBOM of
+# the actual build graph, attached to the run.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        # v7.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        # gofmt -l exits 0 even when it prints files; the gate is
+        # that it prints nothing.
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "unformatted files:"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test (race detector)
+        run: go test ./... -race
+
+      - name: Guard (secret patterns)
+        # A fresh home derives no private terms, so the guard reports
+        # secret patterns only; exit 0 is the gate.
+        run: |
+          go build -o memorai ./cmd/memorai
+          MEMORAI_HOME="$RUNNER_TEMP/mh" ./memorai init
+          MEMORAI_HOME="$RUNNER_TEMP/mh" ./memorai guard "$GITHUB_WORKSPACE"
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        # v7.1.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate SBOM (CycloneDX)
+        # Pinned version, run as a standalone module so go.mod gains
+        # nothing (spec: the SBOM is a CI-only artifact).
+        run: go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/memorai -json -output sbom.cdx.json
+
+      - name: Upload SBOM
+        # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sbom
+          path: sbom.cdx.json
