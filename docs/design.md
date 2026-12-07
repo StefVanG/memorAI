@@ -140,6 +140,7 @@ sources (read-only): repos · instruction files · agent histories
 | 4 | Autonomy ledger, undo, summary | Test 7 |
 | 5 | Optional model mining (pass 2); vectors only after measured misses | Test 6 |
 | 6 | Public release: docs, example config, guard in CI, SBOM; a README section answering "why memorAI when there are plenty of free, open-source LLM memory projects?" (the owner's decision of 2026-12-06), every memorAI claim checked against the code and every other project's facts re-verified at publication | Clean clone works with the example config; no private string in tree or history |
+| 6b | Real use (the owner's decision of 2026-12-07): the repository is public but not promoted. The owner's histories are mined in nightly batches (`mine --max 20`), each batch reviewed by the reviewer agent; recall misses (something the owner expected memory to know) are recorded as they happen | The owner judges memorAI solid. The recorded misses and batch results decide what comes next: phase 7, a §12 item, or vectors (phase 5: only after measured misses) |
 | 7 | Optional official-docs snapshots: explicit list, version-pinned, served offline, tracked apart from memory facts | Works online; offline behaviour unchanged |
 
 Rough size, from the independent estimates: 12–19 weeks for phases 0–5 for one developer with agents. The existing code (§10) shortens phases 0–1.
