@@ -81,7 +81,7 @@ An example configuration is in [`docs/example-config.json`](docs/example-config.
 
 ## Before you publish a repo
 
-`memorai guard <repo>` scans a repo — and, as a git pre-push hook, exactly the commits a push would send — for secret patterns and your own private terms. See [`docs/reference.md`](docs/reference.md#publishing-guard).
+`memorai guard <repo>` scans a repo — and, as a git pre-push hook, exactly the commits, tag annotations and names a push would send to its destination — for secret patterns and your own private terms. See [`docs/reference.md`](docs/reference.md#publishing-guard).
 
 ## Honest limits
 

@@ -2757,29 +2757,40 @@ func setupModelBlockPrint(m store.ModelConfig) string {
 // not the rest of the line. Exit 1 on findings, 0 when clean. The
 // terms are the configured private_terms, every fact value and every
 // tracked repo's logical name: the strings that identify this
-// installation. A derived term (a fact value, a repo name) equal to
-// a word in guard_ignore_terms is dropped (case-insensitive) — a
-// public word the store happens to hold; private_terms are never
-// dropped. Terms under 4 chars are skipped by the scan itself. The
-// guarded repo's own base name is skipped as a term (case-
-// insensitive), after the argument is resolved to an absolute,
-// symlink-free path: guarding a repo must not flag every mention of
-// its own name, however that name got into the term list, and
-// "guard ." and "guard <abs path>" must agree.
+// installation. The filters below apply to DERIVED terms (fact
+// values, repo names) only: a derived term equal to a word in
+// guard_ignore_terms is dropped (case-insensitive) — a public word
+// the store happens to hold — and a derived term equal to the guarded
+// repo's own base name is dropped: guarding a repo must not flag
+// every mention of its own name, however that name got into the term
+// list. An explicit private_terms entry is never dropped, even when
+// it matches the checkout folder or the ignore list. Terms under 4
+// chars are not scanned; each is reported once on stderr as ignored,
+// never silently. The argument is resolved to an absolute,
+// symlink-free path, then to the git root (a nested path guards the
+// whole repository), so "guard .", "guard <abs path>" and
+// "guard <repo>/subdir" agree, and the own-name check sees the root's
+// base name.
 //
 // With --push the scan covers what the push transfers instead of the
 // worktree: the first positional is the destination remote's name
 // (the pre-push hook's $1), and stdin carries git's pre-push lines
 // ("<local ref> <local sha> <remote ref> <remote sha>" per ref
-// update). Deletions (local sha all zeros) are skipped. A non-zero
-// remote sha means the ref exists on the destination: the scan covers
-// "<remote sha>..<local sha>". An all-zero one means the ref is new:
-// the scan covers "<local sha> --not --remotes=<remote>" — the
-// destination's own refs are excluded, commits that are only on
-// another remote are not, because the push sends them to the
-// destination. So every line scans exactly the commits and messages
-// the push would add, and a secret removed only in the worktree still
-// blocks the push.
+// update). Deletions (local sha all zeros) are skipped. The
+// destination's real state is read once with `git ls-remote` on the
+// remote's push URL (its fetch URL without a pushurl) — not the local
+// tracking refs, which may be stale or reflect a different URL: a
+// non-zero remote sha present locally is the exact range
+// "<remote sha>..<local sha>"; otherwise the scan covers
+// "<local sha> --not <sha>" for every destination sha that is
+// present in the local object store. A destination sha that is not
+// local cannot bound a range: it is never used to exclude, and the
+// scan is conservative — it may rescan, it never skips, and it does
+// not fail. Commit messages, the names of pushed files, directories
+// and refs, and an annotated tag's annotation (its commit may already
+// be at the destination) are scanned too. So every line scans exactly
+// what the push would add, and a secret removed only in the worktree
+// still blocks the push.
 func runGuard(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("guard", stderr)
 	push := fs.Bool("push", false, "scan the commits being pushed (reads the pre-push stdin)")
@@ -2808,10 +2819,12 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
-	// The repo argument resolved to an absolute, symlink-free path
-	// before the own-name check: "guard ." run from inside a repo
-	// must skip the repo's own name the same way "guard <abs>" does,
-	// and the scan below runs on the resolved path.
+	// The repo argument resolved to an absolute, symlink-free path,
+	// then to the git repository root: "guard ." run from inside a
+	// repo must skip the repo's own name the same way "guard <abs>"
+	// does, a nested path (<repo>/internal) must guard the whole
+	// repository, and the own-name check below sees the root's base
+	// name.
 	repo, err := filepath.Abs(repoArg)
 	if err != nil {
 		return fail(err, stderr)
@@ -2820,44 +2833,52 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
-	// A derived term (a fact value, a repo name) equal to a word in
-	// guard_ignore_terms (case-insensitive) is dropped: a public
-	// word the store happens to hold. private_terms are never
-	// dropped, whatever the ignore list says.
+	if top, err := guard.Toplevel(repo); err == nil {
+		repo = top
+	}
+	// Derived terms (fact values, repo names) are dropped when they
+	// equal a word in guard_ignore_terms — a public word the store
+	// happens to hold — or the guarded repo's own base name
+	// (case-insensitive). Explicit private_terms are never dropped
+	// by either filter.
+	own := strings.ToLower(filepath.Base(repo))
 	ignored := make(map[string]bool, len(cfg.GuardIgnoreTerms))
 	for _, term := range cfg.GuardIgnoreTerms {
 		ignored[strings.ToLower(term)] = true
 	}
 	terms := append([]string{}, cfg.PrivateTerms...)
+	addDerived := func(value string) {
+		if ignored[strings.ToLower(value)] {
+			return
+		}
+		if own != "" && own != "." && strings.ToLower(value) == own {
+			return
+		}
+		terms = append(terms, value)
+	}
 	fls, err := facts.List(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	for _, f := range fls {
-		if ignored[strings.ToLower(f.Value)] {
-			continue
-		}
-		terms = append(terms, f.Value)
+		addDerived(f.Value)
 	}
 	rs, err := repos.Load(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	for _, r := range rs {
-		if ignored[strings.ToLower(r.Name)] {
+		addDerived(r.Name)
+	}
+	// A term under the scanner's minimum is not scanned: one stderr
+	// line for it, never silently.
+	warned := make(map[string]bool)
+	for _, term := range terms {
+		if len(term) >= guard.MinTermLen || warned[strings.ToLower(term)] {
 			continue
 		}
-		terms = append(terms, r.Name)
-	}
-	own := strings.ToLower(filepath.Base(repo))
-	if own != "" && own != "." {
-		kept := terms[:0]
-		for _, term := range terms {
-			if strings.ToLower(term) != own {
-				kept = append(kept, term)
-			}
-		}
-		terms = kept
+		warned[strings.ToLower(term)] = true
+		fmt.Fprintln(stderr, guard.ShortTermWarning(term))
 	}
 	if *push {
 		return runGuardPush(repo, remote, terms, os.Stdin, stdout, stderr)
@@ -2882,18 +2903,35 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 const zeroSHA = "0000000000000000000000000000000000000000"
 
 // runGuardPush is the --push mode of guard: it reads the pre-push
-// stdin from stdin and scans, per ref update, exactly the commits
-// the destination remote lacks. A line is "<local ref> <local sha>
-// <remote ref> <remote sha>"; deletions (local sha all zeros) are
-// skipped. A non-zero remote sha means the ref exists on the
-// destination and the range is "<remote sha>..<local sha>"; an
-// all-zero one means the ref is new and the range is "<local sha>
-// --not --remotes=<remote>", where remote is the destination's name
-// — the destination's own refs are excluded, commits that are only
-// on another remote are not: the push sends them to the destination.
-// A malformed line is an error (the push is refused), never skipped:
-// a guard that cannot verify a line must not allow it.
+// stdin and scans, per ref update, exactly what the push transfers —
+// the commits the destination really lacks, their messages, the names
+// of the pushed files, directories and refs, and any annotated tag's
+// annotation. A line is "<local ref> <local sha> <remote ref>
+// <remote sha>"; deletions (local sha all zeros) are skipped. The
+// destination's state is read once from its push URL (git
+// ls-remote), not from the local tracking refs: those may be stale,
+// or reflect a different URL than the pushurl. A non-zero remote sha
+// that is present in the local object store bounds the exact range
+// "<remote sha>..<local sha>"; otherwise — a ref new on the
+// destination, or an advertised sha the local store does not have
+// (a force-push of foreign history) — the scan covers "<local sha>
+// --not <sha>" for every destination sha that IS present locally. A
+// destination sha that is not local is never used to exclude: the
+// scan may rescan, it never skips, and it does not fail on it. A
+// malformed line is an error (the push is refused), never skipped: a
+// guard that cannot verify a line must not allow it.
 func runGuardPush(repo, remote string, terms []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	// The destination's real state, read once: the object ids its
+	// push URL advertises (every ref). The local tracking refs are
+	// not consulted.
+	pushURL, err := guard.PushURL(repo, remote)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	destShas, err := guard.RemoteShas(repo, pushURL)
+	if err != nil {
+		return fail(err, stderr)
+	}
 	var all []guard.Finding
 	scanner := bufio.NewScanner(stdin)
 	for scanner.Scan() {
@@ -2905,24 +2943,55 @@ func runGuardPush(repo, remote string, terms []string, stdin io.Reader, stdout, 
 		if len(fields) < 4 {
 			return fail(fmt.Errorf("guard --push: malformed pre-push line %q", line), stderr)
 		}
-		localSHA := fields[1]
+		localRef, localSHA, remoteSHA := fields[0], fields[1], fields[3]
 		if localSHA == zeroSHA {
 			continue // ref deletion: nothing to push
 		}
-		remoteSHA := fields[3]
-		var revs []string
-		if remoteSHA == zeroSHA {
-			// New ref on the destination: everything it lacks,
-			// including commits that are only on other remotes.
-			revs = []string{localSHA, "--not", "--remotes=" + remote}
+		// The names the push publishes: the ref the destination
+		// will carry (both spellings when they differ).
+		refs := []string{localRef}
+		if fields[2] != localRef {
+			refs = append(refs, fields[2])
+		}
+		for _, ref := range refs {
+			all = append(all, guard.Scan(ref, "ref:"+ref, terms)...)
+		}
+		// The range bounds: the destination shas this push must
+		// not rescan. An advertised old sha present locally is the
+		// exact one; otherwise every destination sha that is
+		// present locally (a new ref, or an old sha the local
+		// object store never had). A sha that is not local cannot
+		// bound a rev-list range and is excluded from the bounds —
+		// the scan is conservative, it never skips.
+		var bounds []string
+		if remoteSHA != zeroSHA && guard.ObjectPresent(repo, remoteSHA) {
+			bounds = []string{remoteSHA}
 		} else {
-			revs = []string{remoteSHA + ".." + localSHA}
+			for _, sha := range destShas {
+				if guard.ObjectPresent(repo, sha) {
+					bounds = append(bounds, sha)
+				}
+			}
+		}
+		revs := []string{localSHA}
+		for _, b := range bounds {
+			revs = append(revs, "--not", b)
 		}
 		findings, err := guard.CheckRange(repo, revs, terms)
 		if err != nil {
 			return fail(err, stderr)
 		}
 		all = append(all, findings...)
+		// An annotated tag on a commit the destination already
+		// has transfers no commits — but the tag object (its
+		// name, tagger and annotation) still goes up.
+		if typ, err := guard.ObjectType(repo, localSHA); err == nil && typ == "tag" {
+			tagFindings, err := guard.CheckTag(repo, localSHA, terms)
+			if err != nil {
+				return fail(err, stderr)
+			}
+			all = append(all, tagFindings...)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return fail(err, stderr)

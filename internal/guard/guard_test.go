@@ -265,6 +265,75 @@ func TestPushMergeResolution(t *testing.T) {
 	findDiff(t, got, want)
 }
 
+// TestShortTermWarning: the stderr line for a term the scan skips as
+// too short. A term that itself matches a secret pattern is not
+// echoed: the warning must not print the thing it warns about.
+func TestShortTermWarning(t *testing.T) {
+	if got := guard.ShortTermWarning("abc"); !strings.Contains(got, `"abc"`) || !strings.Contains(got, "ignored") {
+		t.Fatalf("ShortTermWarning(abc) = %q, want the term and 'ignored'", got)
+	}
+	w := guard.ShortTermWarning(pemLine())
+	if strings.Contains(w, "PRIVATE KEY") || strings.Contains(w, "-----BEGIN") {
+		t.Fatalf("ShortTermWarning echoed a secret-pattern term: %q", w)
+	}
+	if !strings.Contains(w, "ignored") {
+		t.Fatalf("ShortTermWarning(secret term) = %q, want 'ignored'", w)
+	}
+}
+
+// TestPushSubmoduleGitlink: a commit that moves a submodule pointer
+// (mode 160000) records another repository's commit sha, not a blob
+// of this repository — the range scan must not try to read it as a
+// blob and must not fail the push.
+func TestPushSubmoduleGitlink(t *testing.T) {
+	setTestIdentity(t)
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatalf("mkdir parent: %v", err)
+	}
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	// The submodule's own history. Its objects live in its own
+	// repository; the parent only records the pointer.
+	runGit(t, sub, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(sub, "inner.txt"), []byte("inner one\n"), 0o644); err != nil {
+		t.Fatalf("write inner: %v", err)
+	}
+	runGit(t, sub, "add", "-A")
+	runGit(t, sub, "commit", "-m", "sub one")
+	sub1 := strings.Fields(mustGit(t, sub, "rev-parse", "HEAD"))[0]
+	// The parent: a clean first commit, then the gitlink.
+	runGit(t, parent, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(parent, "notes.txt"), []byte("clean\n"), 0o644); err != nil {
+		t.Fatalf("write notes: %v", err)
+	}
+	runGit(t, parent, "add", "-A")
+	runGit(t, parent, "commit", "-m", "parent one")
+	setGitlink := func(sha, msg string) {
+		t.Helper()
+		runGit(t, parent, "update-index", "--add", "--cacheinfo", "160000,"+sha+",sub")
+		runGit(t, parent, "commit", "-m", msg)
+	}
+	setGitlink(sub1, "add submodule")
+	// A new submodule commit, and the pointer moved to it.
+	if err := os.WriteFile(filepath.Join(sub, "inner.txt"), []byte("inner two\n"), 0o644); err != nil {
+		t.Fatalf("write inner: %v", err)
+	}
+	runGit(t, sub, "commit", "-am", "sub two")
+	sub2 := strings.Fields(mustGit(t, sub, "rev-parse", "HEAD"))[0]
+	setGitlink(sub2, "update submodule")
+	p3 := strings.Fields(mustGit(t, parent, "rev-parse", "HEAD"))[0]
+
+	got, err := guard.CheckRange(parent, []string{p3}, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("CheckRange over the gitlink commit: %v", err)
+	}
+	findDiff(t, got, nil)
+}
+
 // TestCheckRangeExcludesAncestorCommits: a commit already on a remote
 // is not in the pushed range — with the ancestor excluded, a clean
 // range yields no findings, while the full range would carry the term.

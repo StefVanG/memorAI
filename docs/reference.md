@@ -1260,20 +1260,34 @@ The guard reports `file:line: <rule>` for secret-pattern matches (the
 rule name only — never the secret text) and `file:line: <term>` for
 private terms, and exits 1 on any finding. It scans tracked files
 only, skips binary files, and looks for every fact value, every
-tracked repo's base name and the config's `private_terms` (terms under
-4 chars are ignored). A derived term (a fact value, a repo name)
+tracked repo's base name and the config's `private_terms` (terms
+under 4 chars are not scanned; each is reported once on stderr as
+ignored, never silently). A derived term (a fact value, a repo name)
 equal to a word in the config's `guard_ignore_terms` is dropped
-(case-insensitive) — a public word the store happens to hold; a
-`private_terms` entry is never dropped. `scripts/pre-push` wraps the
+(case-insensitive) — a public word the store happens to hold — and a
+derived term equal to the guarded repo's own base name is dropped:
+an explicit `private_terms` entry is never dropped by either filter,
+even when it matches the checkout folder. A nested path
+(`memorai guard <repo>/subdir`) resolves to the repository root, so
+it scans the same files as the root. File and directory names are
+scanned as well: a private term in a path is a finding on its own.
+`scripts/pre-push` wraps the
 guard in push mode:
-at push time it scans exactly the commits the destination remote
-lacks — for a ref it already has, the commits between its sha and
-yours; for a new ref, everything your ref has that the destination
-does not, even commits already on another remote. It reads their
-messages and the file contents the commits add, including the lines
-a merge's conflict resolution introduces, not the worktree — so a
-secret anywhere in what the push would upload is refused. Install it
-per repo; first
+at push time it reads the destination's real state (git ls-remote on
+the remote's push URL, not the local tracking refs) and scans
+exactly what the push transfers — for a ref the destination already
+has, the commits between its sha and yours; for a new ref,
+everything your ref has that the destination does not, even commits
+already on another remote; a destination sha the local object store
+does not have (a force-push of foreign history) never bounds the
+range — the scan is conservative, it may rescan, it never skips. It
+reads commit messages, the file contents the commits add (including
+the lines a merge's conflict resolution introduces), the names of
+pushed files, directories and refs, and an annotated tag's
+annotation — a tag on a commit the destination already has transfers
+no commits, but its annotation still goes up. Not the worktree — so
+a secret anywhere in what the push would upload is refused. Install
+it per repo; first
 check that the repo has no pre-push hook, and if it does, call
 memorai from that hook instead of replacing it:
 

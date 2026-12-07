@@ -895,6 +895,11 @@ func TestGuardPushScansPushedCommits(t *testing.T) {
 	repo := filepath.Join(t.TempDir(), "app")
 	secret := "token: abcdef" + "123456"
 	newRepo(t, repo, map[string]string{"notes.txt": "the port is " + secret + "\n"})
+	// The destination remote (empty: the push would create its ref):
+	// push mode reads its real state with git ls-remote.
+	tmp := t.TempDir()
+	runGit(t, tmp, "init", "--bare", "origin.git")
+	runGit(t, repo, "remote", "add", "origin", filepath.Join(tmp, "origin.git"))
 	// Remove the secret in the worktree only: HEAD still carries it,
 	// which is exactly what a push would transfer.
 	mustWrite(t, filepath.Join(repo, "notes.txt"), "the port is 8080\n")
@@ -924,6 +929,7 @@ func TestGuardPushScansPushedCommits(t *testing.T) {
 	// A repo whose pushed history is clean gets no findings.
 	clean := filepath.Join(t.TempDir(), "clean")
 	newRepo(t, clean, map[string]string{"notes.txt": "the port is 8080\n"})
+	runGit(t, clean, "remote", "add", "origin", filepath.Join(tmp, "origin.git"))
 	cleanSHA := strings.Fields(runGitOut(t, clean, "rev-parse", "HEAD"))[0]
 	withStdin(t, "refs/heads/main "+cleanSHA+" refs/heads/main "+zero+"\n")
 	out.Reset()
@@ -1072,9 +1078,11 @@ func runGitOut(t *testing.T, dir string, args ...string) string {
 }
 
 // TestGuardSkipsOwnRepoName: guarding a repo must not flag every
-// mention of the repo's own base name, no matter where the name comes
-// from (a private term, a repo base name, a fact value); the same term
-// still flags a different repo.
+// mention of the repo's own base name when the name enters the term
+// list only as a derived term (the repo's tracked base name, a fact
+// value); an explicit private term of the same name is kept (see
+// TestGuardOwnNameKeepsExplicitTerm). The same derived term still
+// flags a different repo.
 func TestGuardSkipsOwnRepoName(t *testing.T) {
 	setTestIdentity(t)
 	now := time.Now()
@@ -1090,19 +1098,25 @@ func TestGuardSkipsOwnRepoName(t *testing.T) {
 	other := filepath.Join(root, "other")
 	newRepo(t, other, map[string]string{"notes.txt": "about blueorchid\n"})
 
+	// "blueorchid" also enters the term list as a fact value: a
+	// second derived route into the same name.
+	if rc := cli.Run([]string{"fact", "set", "site.city", "blueorchid",
+		"--kind", "service", "--origin", "stated", "--evidence", "stated by the user"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
+	}
 	cfg, err := store.LoadConfig(home)
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	cfg.Roots = []string{root}
-	cfg.PrivateTerms = []string{"blueorchid"}
 	writeConfigFile(t, home, cfg)
 	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
 	}
 
-	// Guarding blueorchid: the term "blueorchid" (private term AND
-	// repo base name) matches the repo's own name, so it is skipped.
+	// Guarding blueorchid: the name "blueorchid" (repo base name AND
+	// fact value, both derived) matches the repo's own name, so it is
+	// skipped.
 	out.Reset()
 	errOut.Reset()
 	if rc := cli.Run([]string{"guard", own}, &out, &errOut, now); rc != 0 {
@@ -1139,9 +1153,12 @@ func TestGuardDotEqualsAbsPath(t *testing.T) {
 	}
 	root := t.TempDir()
 	// The repo's directory is named like its registered name: the
-	// name is a term (a private term and the repo's name) and the
-	// repo must not flag its own mentions. "carmine" is a foreign
-	// term that both runs must report, so the findings are not empty.
+	// name is a DERIVED term (the tracked repo's base name) and the
+	// repo must not flag its own mentions; an explicit private term
+	// of the same name would be kept (see
+	// TestGuardOwnNameKeepsExplicitTerm). "carmine" is a foreign
+	// term that both runs must report, so the findings are not
+	// empty.
 	repo := filepath.Join(root, "blueorchid")
 	newRepo(t, repo, map[string]string{"notes.txt": "blueorchid and carmine ship tomorrow\n"})
 
@@ -1150,7 +1167,7 @@ func TestGuardDotEqualsAbsPath(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	cfg.Roots = []string{root}
-	cfg.PrivateTerms = []string{"blueorchid", "carmine"}
+	cfg.PrivateTerms = []string{"carmine"}
 	writeConfigFile(t, home, cfg)
 	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
@@ -1251,6 +1268,434 @@ func TestGuardIgnoreTerms(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "carmine") {
 		t.Fatalf("guard still reported the ignored repo name: %s", out.String())
+	}
+}
+
+// TestGuardOwnNameKeepsExplicitTerm: the own-name filter (and the
+// ignore filter) apply to derived terms only — a private_terms entry
+// equal to the checkout folder name is still scanned and reported.
+func TestGuardOwnNameKeepsExplicitTerm(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "blueorchid")
+	newRepo(t, repo, map[string]string{"notes.txt": "blueorchid ships tomorrow\n"})
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	// The explicit private term equals the checkout folder name.
+	cfg.PrivateTerms = []string{"blueorchid"}
+	writeConfigFile(t, home, cfg)
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", repo}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("guard exited %d, want 1 (the explicit term equals the repo name): %s%s",
+			rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "blueorchid") {
+		t.Fatalf("guard did not report the explicit private term: %s", out.String())
+	}
+}
+
+// TestGuardShortTermWarns: an explicit private term under the
+// scanner's minimum is not silently dropped — exactly one stderr line
+// reports it as ignored, and the scan result is unaffected.
+func TestGuardShortTermWarns(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "clean notes\n"})
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.PrivateTerms = []string{"abc"} // 3 chars: under the scanner's minimum
+	writeConfigFile(t, home, cfg)
+
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", repo}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("guard exited %d, want 0 (the short term is a warning, not a finding): %s%s",
+			rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "no findings") {
+		t.Fatalf("guard stdout = %q, want no findings", out.String())
+	}
+	warn := strings.TrimSpace(errOut.String())
+	lines := strings.Split(warn, "\n")
+	if len(lines) != 1 {
+		t.Fatalf("guard stderr has %d lines, want exactly one warning line: %q", len(lines), warn)
+	}
+	if !strings.Contains(warn, "abc") || !strings.Contains(warn, "ignored") {
+		t.Fatalf("guard stderr = %q, want the short term reported as ignored", warn)
+	}
+}
+
+// TestGuardNestedPathUsesRoot: a nested path (<repo>/internal, or "."
+// run from inside it) resolves to the git root, so it scans the same
+// files — and gives the same findings — as the root itself.
+func TestGuardNestedPathUsesRoot(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	// The term is in a ROOT file: a scan that stayed inside
+	// internal/ would miss it.
+	newRepo(t, repo, map[string]string{
+		"notes.txt":          "the carmine plan\n",
+		"internal/notes.txt": "clean\n",
+	})
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.PrivateTerms = []string{"carmine"}
+	writeConfigFile(t, home, cfg)
+
+	out.Reset()
+	errOut.Reset()
+	rcRoot := cli.Run([]string{"guard", repo}, &out, &errOut, now)
+	rootOut := out.String()
+	if rcRoot != 1 {
+		t.Fatalf("guard on the root exited %d, want 1 (carmine): %s%s", rcRoot, rootOut, errOut.String())
+	}
+	if !strings.Contains(rootOut, "carmine") {
+		t.Fatalf("guard on the root did not report the term: %s", rootOut)
+	}
+
+	// The nested path: identical findings.
+	out.Reset()
+	errOut.Reset()
+	rcNested := cli.Run([]string{"guard", filepath.Join(repo, "internal")}, &out, &errOut, now)
+	nestedOut := out.String()
+	if rcNested != rcRoot || nestedOut != rootOut {
+		t.Fatalf("guard <repo>/internal (rc %d) differs from guard <repo> (rc %d):\nnested: %s\nroot: %s",
+			rcNested, rcRoot, nestedOut, rootOut)
+	}
+
+	// And "." run from inside the subdirectory: identical again.
+	t.Chdir(filepath.Join(repo, "internal"))
+	out.Reset()
+	errOut.Reset()
+	rcDot := cli.Run([]string{"guard", "."}, &out, &errOut, now)
+	dotOut := out.String()
+	if rcDot != rcRoot || dotOut != rootOut {
+		t.Fatalf("guard . from inside internal/ (rc %d) differs from guard <repo> (rc %d):\ndot: %s\nroot: %s",
+			rcDot, rcRoot, dotOut, rootOut)
+	}
+}
+
+// TestPushUsesDestinationState: push mode verifies the range against
+// the destination's REAL state (git ls-remote on its push URL), not
+// the local tracking refs. A stale tracking ref and a remote whose
+// pushurl differs from its fetch URL no longer hide commits the
+// destination lacks; a destination ref absent from the local object
+// store neither bounds the range nor fails the scan.
+func TestPushUsesDestinationState(t *testing.T) {
+	// The local history, in two stages so each subtest can push C1
+	// to a fresh destination before C2 and C3 exist: C1 (a secret),
+	// C2 (a secret), C3 (clean).
+	startHistory := func(t *testing.T) (repo, c1 string) {
+		t.Helper()
+		repo = filepath.Join(t.TempDir(), "app")
+		tok := "token: abcdef" + "123456"
+		newRepo(t, repo, map[string]string{"notes.txt": "the port is " + tok + "\n"})
+		return repo, strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	}
+	finishHistory := func(t *testing.T, repo string) (c2, c3 string) {
+		t.Helper()
+		pem := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		mustWrite(t, filepath.Join(repo, "sec.txt"), pem+"\n")
+		runGit(t, repo, "add", "-A")
+		runGit(t, repo, "commit", "-m", "c2")
+		c2 = strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+		mustWrite(t, filepath.Join(repo, "notes.txt"), "cleaner\n")
+		runGit(t, repo, "commit", "-am", "c3")
+		return c2, strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	}
+	newHome := func(t *testing.T) (home string, now time.Time, out, errOut *bytes.Buffer) {
+		t.Helper()
+		setTestIdentity(t)
+		now = time.Now()
+		home = t.TempDir()
+		t.Setenv("MEMORAI_HOME", home)
+		out, errOut = &bytes.Buffer{}, &bytes.Buffer{}
+		if rc := cli.Run([]string{"init"}, out, errOut, now); rc != 0 {
+			t.Fatalf("init exited %d: %s", rc, errOut.String())
+		}
+		return home, now, out, errOut
+	}
+
+	t.Run("stale tracking ref", func(t *testing.T) {
+		_, now, out, errOut := newHome(t)
+		repo, c1 := startHistory(t)
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "dest.git")
+		runGit(t, tmp, "init", "--bare", "dest.git")
+		runGit(t, repo, "remote", "add", "dest", dest)
+		// The destination really has only C1 (the secret commit).
+		runGit(t, repo, "push", dest, "main:refs/heads/main")
+		c2, c3 := finishHistory(t, repo)
+		// A destination ref the local object store does not have:
+		// another repository's history, pushed to the destination as
+		// its own branch.
+		foreign := filepath.Join(t.TempDir(), "foreign")
+		newRepo(t, foreign, map[string]string{"f.txt": "foreign clean\n"})
+		runGit(t, foreign, "push", dest, "main:refs/heads/extra")
+		// Stale the tracking ref: locally claim the destination has
+		// C3 when it really has only C1.
+		runGit(t, repo, "update-ref", "refs/remotes/dest/main", c3)
+		// Push a new ref (feature = C3) at the destination.
+		zero := strings.Repeat("0", 40)
+		withStdin(t, "refs/heads/feature "+c3+" refs/heads/feature "+zero+"\n")
+		out.Reset()
+		errOut.Reset()
+		rc := cli.Run([]string{"guard", "--push", "dest", repo}, out, errOut, now)
+		if rc != 1 {
+			t.Fatalf("guard --push exited %d, want 1 (C2's secret, which the destination lacks): %s%s",
+				rc, out.String(), errOut.String())
+		}
+		s := out.String()
+		if !strings.Contains(s, c2[:7]+":sec.txt") {
+			t.Fatalf("guard --push did not report the commit the destination lacks: %s", s)
+		}
+		if strings.Contains(s, c1[:7]+":") {
+			t.Fatalf("guard --push reported a commit the destination really has: %s", s)
+		}
+	})
+
+	t.Run("pushurl differs from fetch url", func(t *testing.T) {
+		_, now, out, errOut := newHome(t)
+		repo, _ := startHistory(t)
+		tmp := t.TempDir()
+		priv := filepath.Join(tmp, "priv.git")
+		pub := filepath.Join(tmp, "pub.git")
+		runGit(t, tmp, "init", "--bare", "priv.git")
+		runGit(t, tmp, "init", "--bare", "pub.git")
+		// The fetch URL (priv) will carry the full history and the
+		// tracking refs; the push URL (pub) is the real destination
+		// and will have only C1.
+		runGit(t, repo, "remote", "add", "origin", priv)
+		runGit(t, repo, "remote", "set-url", "--push", "origin", pub)
+		runGit(t, repo, "push", priv, "main:refs/heads/main")
+		runGit(t, repo, "push", pub, "main:refs/heads/main")
+		c2, c3 := finishHistory(t, repo)
+		// The fetch URL now has the full history...
+		runGit(t, repo, "push", priv, "main")
+		runGit(t, repo, "fetch", "origin") // tracking ref: origin/main = C3
+		// ...while the push URL really has only C1. Push a new ref
+		// (feature = C3) to origin: it goes to pub, which lacks C2.
+		zero := strings.Repeat("0", 40)
+		withStdin(t, "refs/heads/feature "+c3+" refs/heads/feature "+zero+"\n")
+		out.Reset()
+		errOut.Reset()
+		rc := cli.Run([]string{"guard", "--push", "origin", repo}, out, errOut, now)
+		if rc != 1 {
+			t.Fatalf("guard --push exited %d, want 1 (C2's secret, absent from the pushurl remote): %s%s",
+				rc, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), c2[:7]+":sec.txt") {
+			t.Fatalf("guard --push did not report the commit the pushurl destination lacks: %s", out.String())
+		}
+	})
+}
+
+// TestPushForceWithAbsentOldCommit: a force-push whose advertised old
+// sha is not in the local object store does not fail the scan; the
+// outgoing commits are still scanned (conservatively, from the
+// roots the destination is known to have — here, none).
+func TestPushForceWithAbsentOldCommit(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "clean\n"})
+	c1 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	tok := "token: abcdef" + "123456"
+	mustWrite(t, filepath.Join(repo, "sec.txt"), tok+"\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "c2")
+	c2 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+
+	// The destination really holds a commit this repository has
+	// never seen: a force-push advertises it as the old sha.
+	foreign := filepath.Join(t.TempDir(), "foreign")
+	newRepo(t, foreign, map[string]string{"f.txt": "foreign clean\n"})
+	d1 := strings.Fields(runGitOut(t, foreign, "rev-parse", "HEAD"))[0]
+	tmp := t.TempDir()
+	dest := filepath.Join(tmp, "dest.git")
+	runGit(t, tmp, "init", "--bare", "dest.git")
+	runGit(t, repo, "remote", "add", "dest", dest)
+	runGit(t, foreign, "push", dest, "main:refs/heads/main")
+
+	// The force-push of main (C2) over the destination's foreign
+	// head (D1): no error, C2's secret is found.
+	withStdin(t, "refs/heads/main "+c2+" refs/heads/main "+d1+"\n")
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", "--push", "dest", repo}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("guard --push on the force-push exited %d, want 1 (C2's secret): %s%s",
+			rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, c2[:7]+":sec.txt") {
+		t.Fatalf("guard --push did not scan the outgoing commit: %s", s)
+	}
+	if strings.Contains(s, c1[:7]+":") && !strings.Contains(s, c2[:7]+":") {
+		t.Fatalf("guard --push reported only the clean commit: %s", s)
+	}
+
+	// The same destination state with a clean history: no findings.
+	runGit(t, repo, "branch", "clean", c1)
+	withStdin(t, "refs/heads/clean "+c1+" refs/heads/clean "+d1+"\n")
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", "--push", "dest", repo}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("guard --push on the clean history exited %d, want 0: %s%s",
+			rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "no findings") {
+		t.Fatalf("clean force-push = %q, want no findings", out.String())
+	}
+}
+
+// TestPushTagAnnotation: pushing an annotated tag on a commit the
+// destination already has transfers no commits — but the tag object
+// (its annotation) still goes up, and a private term in it blocks
+// the push.
+func TestPushTagAnnotation(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "clean\n"})
+	c1 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	tmp := t.TempDir()
+	dest := filepath.Join(tmp, "dest.git")
+	runGit(t, tmp, "init", "--bare", "dest.git")
+	runGit(t, repo, "remote", "add", "dest", dest)
+	runGit(t, repo, "push", "dest", "main") // the destination has C1
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.PrivateTerms = []string{"blueorchid"}
+	writeConfigFile(t, home, cfg)
+
+	// v1: the annotation carries the private term.
+	runGit(t, repo, "tag", "-a", "v1", "-m", "the blueorchid release", c1)
+	tag1 := strings.Fields(runGitOut(t, repo, "rev-parse", "refs/tags/v1^{tag}"))[0]
+	zero := strings.Repeat("0", 40)
+	withStdin(t, "refs/tags/v1 "+tag1+" refs/tags/v1 "+zero+"\n")
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", "--push", "dest", repo}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("guard --push on the annotated tag exited %d, want 1 (the term in the annotation): %s%s",
+			rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, ":tag") {
+		t.Fatalf("guard --push did not report the tag object: %s", s)
+	}
+	if !strings.Contains(s, "blueorchid") {
+		t.Fatalf("guard --push did not report the term in the tag annotation: %s", s)
+	}
+
+	// v2: a clean annotation does not block.
+	runGit(t, repo, "tag", "-a", "v2", "-m", "release two", c1)
+	tag2 := strings.Fields(runGitOut(t, repo, "rev-parse", "refs/tags/v2^{tag}"))[0]
+	withStdin(t, "refs/tags/v2 "+tag2+" refs/tags/v2 "+zero+"\n")
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", "--push", "dest", repo}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("guard --push on the clean tag exited %d, want 0: %s%s",
+			rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "no findings") {
+		t.Fatalf("clean tag = %q, want no findings", out.String())
+	}
+}
+
+// TestPushPathAndRefNames: a private term in a pushed file path (a
+// directory or file name) or in the pushed ref name is reported —
+// names are published with the push, and they were never scanned.
+func TestPushPathAndRefNames(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "clean\n"})
+	c1 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	// C2: the term is in the PATH only — the content is clean.
+	mustWrite(t, filepath.Join(repo, "blueorchid", "notes.txt"), "clean content\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "c2")
+	c2 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	// The term is also in the pushed branch name.
+	runGit(t, repo, "branch", "blueorchid", c2)
+
+	tmp := t.TempDir()
+	dest := filepath.Join(tmp, "dest.git")
+	runGit(t, tmp, "init", "--bare", "dest.git")
+	runGit(t, repo, "remote", "add", "dest", dest)
+	runGit(t, repo, "push", "dest", "main:refs/heads/main") // the destination has C1
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.PrivateTerms = []string{"blueorchid"}
+	writeConfigFile(t, home, cfg)
+
+	withStdin(t, "refs/heads/blueorchid "+c2+" refs/heads/blueorchid "+c1+"\n")
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", "--push", "dest", repo}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("guard --push exited %d, want 1 (the term in the path and the ref name): %s%s",
+			rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "blueorchid/notes.txt") {
+		t.Fatalf("guard --push did not report the term in the pushed file path: %s", s)
+	}
+	if !strings.Contains(s, "refs/heads/blueorchid") {
+		t.Fatalf("guard --push did not report the term in the pushed ref name: %s", s)
 	}
 }
 
