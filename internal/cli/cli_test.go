@@ -1518,6 +1518,65 @@ func TestPushUsesDestinationState(t *testing.T) {
 			t.Fatalf("guard --push did not report the commit the pushurl destination lacks: %s", out.String())
 		}
 	})
+
+	t.Run("several destination refs bound the range", func(t *testing.T) {
+		// The destination has two branches, each with a secret
+		// commit the push does not send. Every destination sha must
+		// exclude its history: none may turn into a positive rev.
+		_, now, out, errOut := newHome(t)
+		repo := filepath.Join(t.TempDir(), "app")
+		newRepo(t, repo, map[string]string{"notes.txt": "clean base\n"})
+		tok := "token: abcdef" + "123456"
+		for _, b := range []string{"a", "b"} {
+			runGit(t, repo, "checkout", "-q", "-b", b, "main")
+			mustWrite(t, filepath.Join(repo, b+".txt"), "the port is "+tok+"\n")
+			runGit(t, repo, "add", "-A")
+			runGit(t, repo, "commit", "-m", "secret on "+b)
+		}
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "dest.git")
+		runGit(t, tmp, "init", "--bare", "dest.git")
+		runGit(t, repo, "remote", "add", "dest", dest)
+		runGit(t, repo, "push", dest, "a:refs/heads/a", "b:refs/heads/b")
+		runGit(t, repo, "checkout", "-q", "-b", "feature", "main")
+		mustWrite(t, filepath.Join(repo, "notes.txt"), "still clean\n")
+		runGit(t, repo, "commit", "-am", "clean feature")
+		feature := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+		zero := strings.Repeat("0", 40)
+		withStdin(t, "refs/heads/feature "+feature+" refs/heads/feature "+zero+"\n")
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"guard", "--push", "dest", repo}, out, errOut, now); rc != 0 {
+			t.Fatalf("guard --push exited %d, want 0 (the secrets are already at the destination): %s%s",
+				rc, out.String(), errOut.String())
+		}
+	})
+
+	t.Run("destination reachable only through system config", func(t *testing.T) {
+		// The push reads the system git config (on macOS the
+		// credential helper lives there); the guard's view of the
+		// destination must too. Here a system-level insteadOf is the
+		// only way to reach the destination.
+		_, now, out, errOut := newHome(t)
+		repo, _ := startHistory(t)
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "dest.git")
+		runGit(t, tmp, "init", "--bare", "dest.git")
+		runGit(t, repo, "push", dest, "main:refs/heads/main")
+		c2, c3 := finishHistory(t, repo)
+		sys := filepath.Join(tmp, "gitconfig-system")
+		mustWrite(t, sys, "[url \""+dest+"\"]\n\tinsteadOf = example-dest:\n")
+		t.Setenv("GIT_CONFIG_SYSTEM", sys)
+		runGit(t, repo, "remote", "add", "dest", "example-dest:")
+		withStdin(t, "refs/heads/main "+c3+" refs/heads/main "+strings.Repeat("0", 40)+"\n")
+		out.Reset()
+		errOut.Reset()
+		rc := cli.Run([]string{"guard", "--push", "dest", repo}, out, errOut, now)
+		if rc != 1 || !strings.Contains(out.String(), c2[:7]+":sec.txt") {
+			t.Fatalf("guard --push exited %d, want 1 with C2's secret (destination read via system config): %s%s",
+				rc, out.String(), errOut.String())
+		}
+	})
 }
 
 // TestPushForceWithAbsentOldCommit: a force-push whose advertised old

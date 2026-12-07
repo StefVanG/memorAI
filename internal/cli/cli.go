@@ -2973,9 +2973,12 @@ func runGuardPush(repo, remote string, terms []string, stdin io.Reader, stdout, 
 				}
 			}
 		}
+		// "^sha" per bound, not "--not sha" each: rev-list's --not
+		// toggles, so a second "--not" would turn the next bound
+		// back into a positive rev and rescan its history.
 		revs := []string{localSHA}
 		for _, b := range bounds {
-			revs = append(revs, "--not", b)
+			revs = append(revs, "^"+b)
 		}
 		findings, err := guard.CheckRange(repo, revs, terms)
 		if err != nil {

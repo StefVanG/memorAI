@@ -8,7 +8,9 @@ package guard
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,7 +51,9 @@ const zeroBlob = "0000000000000000000000000000000000000000"
 // MinTermLen chars are skipped). A file's or directory's NAME is
 // scanned as well — a term in a path is a finding on its own,
 // reported with Line 0 (there is no line in a name). Binary files
-// are skipped. Findings are sorted by file, line, kind and text.
+// are skipped; a submodule checkout is not read (only its path), a
+// symlink is scanned as its target text (what git stores), never
+// followed, and a tracked file deleted in the worktree is skipped. Findings are sorted by file, line, kind and text.
 // Only the tracked content is scanned: untracked and
 // modified-but-unstaged files are not in the list, and a dirty
 // worktree is not an error.
@@ -62,9 +66,34 @@ func Check(repo string, terms []string) ([]Finding, error) {
 	var out []Finding
 	for _, name := range names {
 		out = append(out, pathFinding(name, name, lower, orig)...)
-		data, err := os.ReadFile(filepath.Join(repo, name))
+		full := filepath.Join(repo, name)
+		info, err := os.Lstat(full)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // deleted in the worktree, not yet staged
+		}
 		if err != nil {
 			return nil, fmt.Errorf("memorai: guard: %w", err)
+		}
+		var data []byte
+		switch {
+		case info.IsDir():
+			// A submodule gitlink: another repository's checkout,
+			// guarded on its own — only its path is scanned here.
+			continue
+		case info.Mode()&fs.ModeSymlink != 0:
+			// What git stores for a symlink is its target text;
+			// following it would read (or fail on) something that
+			// is not part of this repository.
+			target, err := os.Readlink(full)
+			if err != nil {
+				return nil, fmt.Errorf("memorai: guard: %w", err)
+			}
+			data = []byte(target)
+		default:
+			data, err = os.ReadFile(full)
+			if err != nil {
+				return nil, fmt.Errorf("memorai: guard: %w", err)
+			}
 		}
 		if isBinary(data) {
 			continue
@@ -321,7 +350,7 @@ func Toplevel(dir string) (string, error) {
 // remote's pushurl when it has one, its fetch URL otherwise; when
 // remote is not a configured remote name, it is used as a URL as-is.
 func PushURL(repo, remote string) (string, error) {
-	out, err := gitOutput(repo, "remote", "get-url", "--push", remote)
+	out, err := gitDestOutput(repo, "remote", "get-url", "--push", remote)
 	if err != nil {
 		return remote, nil
 	}
@@ -337,7 +366,7 @@ func PushURL(repo, remote string) (string, error) {
 // state of the push destination, not the local tracking refs (which
 // may be stale, or reflect a different URL than the pushurl).
 func RemoteShas(repo, url string) ([]string, error) {
-	out, err := gitOutput(repo, "ls-remote", "--", url)
+	out, err := gitDestOutput(repo, "ls-remote", "--", url)
 	if err != nil {
 		return nil, err
 	}
@@ -382,6 +411,21 @@ func gitOutput(dir string, args ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("memorai: guard: git %s: %v (is %s a git repository?)",
 			strings.Join(args, " "), err, dir)
+	}
+	return string(out), nil
+}
+
+// gitDestOutput runs git in dir WITH the system config and returns
+// its stdout. It is for the calls that resolve or contact the push
+// destination: the push itself reads the system config, so the guard
+// must too — on macOS the credential helper (osxkeychain) and any
+// url.insteadOf rewrite can live there, and without them ls-remote
+// cannot read a private remote and the guard would refuse every push.
+func gitDestOutput(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("memorai: guard: git %s: %v", strings.Join(args, " "), err)
 	}
 	return string(out), nil
 }

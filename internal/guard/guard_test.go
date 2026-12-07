@@ -370,3 +370,54 @@ func TestCheckRangeExcludesAncestorCommits(t *testing.T) {
 	}
 	findDiff(t, got, nil)
 }
+
+// TestGuardWorktreeNonRegularEntries: the worktree scan handles what a
+// tracked path can be besides a file. A submodule checkout (a
+// directory) is not read; a symlink is scanned as its target text,
+// never followed (here to a directory, and to a file outside the repo
+// that carries the term); a tracked file deleted in the worktree is
+// skipped. None of these is an error.
+func TestGuardWorktreeNonRegularEntries(t *testing.T) {
+	setTestIdentity(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	outside := filepath.Join(root, "outside.txt")
+	if err := os.WriteFile(outside, []byte("the BlueOrchid plan\n"), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	runGit(t, sub, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(sub, "inner.txt"), []byte("inner\n"), 0o644); err != nil {
+		t.Fatalf("write inner: %v", err)
+	}
+	runGit(t, sub, "add", "-A")
+	runGit(t, sub, "commit", "-m", "sub")
+	subSHA := strings.Fields(mustGit(t, sub, "rev-parse", "HEAD"))[0]
+	runGit(t, repo, "init", "-b", "main")
+	for name, content := range map[string]string{"notes.txt": "clean\n", "gone.txt": "clean too\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "link-file")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := os.Symlink(sub, filepath.Join(repo, "link-dir")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	runGit(t, repo, "add", "notes.txt", "gone.txt", "link-file", "link-dir")
+	runGit(t, repo, "update-index", "--add", "--cacheinfo", "160000,"+subSHA+",sub")
+	runGit(t, repo, "commit", "-m", "initial")
+	if err := os.Remove(filepath.Join(repo, "gone.txt")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	got, err := guard.Check(repo, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.Check: %v", err)
+	}
+	findDiff(t, got, nil)
+}
