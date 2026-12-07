@@ -1,0 +1,17 @@
+# Security
+
+## Reporting a vulnerability
+
+Please report privately through GitHub: the repository's **Security** tab → **Report a vulnerability**. Do not open a public issue for a vulnerability.
+
+## What memorAI protects, and how
+
+- **The data home** (`~/.memorai` or `$MEMORAI_HOME`) is created `0700`, its files `0600`, and must sit outside every git work tree. memorAI never writes outside it.
+- **Secrets** matching known patterns (API keys, tokens, private keys, credentials in URLs, high-entropy values in assignments) are refused at write time and shown as `[hidden]` on every output, MCP replies included. Detection is pattern-based: it catches known shapes, not every possible secret.
+- **Backups** are age-encrypted with a passphrase; there is no recovery without it.
+- **The network:** no listener, no telemetry. The only outbound requests are to a model endpoint or agent CLI you configure yourself for optional mining, and only secret-cleaned text is sent.
+
+## Known limits (by design)
+
+- The identity of an agent is the name its MCP client declares. It is recorded, not authenticated: a trust assumption for cooperating local agents. Any process running as you can also open the database file directly.
+- `memorai guard` and the pre-push hook are an additional check before publishing, not a guarantee.

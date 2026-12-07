@@ -1,0 +1,19 @@
+{
+  "roots": ["~/code"],
+  "skip": ["~/code/scratch"],
+  "repo_names": {},
+  "private_terms": ["my-company", "internal.example.com"],
+  "guard_ignore_terms": ["home"],
+  "reviewer_agent": "",
+  "review_fallback_minutes": 15,
+  "graduation_threshold": 10,
+  "autonomy_floors": ["kind=rule"],
+  "model": {
+    "enabled": false,
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "your-local-model",
+    "key_env": "LOCAL_MODEL_API_KEY",
+    "window_chars": 24000,
+    "max_windows": 12
+  }
+}
