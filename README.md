@@ -1235,7 +1235,7 @@ confirmation only (see Writing memory, above).
 Point the reviewer agent at it:
 
 ```sh
-codex exec "Review memorAI's mined candidates: call memorai_review_next, compare each quote with the proposed record, approve with what you checked or reject with why."
+codex exec "Review memorAI's mined candidates: call memorai_review_next; the quotes are cut excerpts of your own history — judge each proposal's core claim, approve with what you checked when they support it, and reject only when the core claim is unsupported or contradicted, is a transient status, or names a secret."
 ```
 
 For that to work unattended, Codex's own config must approve the

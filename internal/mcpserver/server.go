@@ -202,7 +202,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	}, recordToolHandler(d, home, serverRepo, "rule"))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_approve",
-		Description: "Approve a queued change (id like decision-12, plus what you checked). Allowed only to the configured reviewer agent while the user is away — unattended mode on (memorai unattended until <HH:MM>) or the item open at least review_fallback_minutes; without reviewer_agent the item waits for the user. The proposer of a change cannot approve it.",
+		Description: "Approve a queued change (id like decision-12, plus what you checked). Allowed only to the configured reviewer agent while the user is away — unattended mode on (memorai unattended until <HH:MM>) or the item open at least review_fallback_minutes; without reviewer_agent the item waits for the user. The proposer of a change cannot approve it. For a mined candidate the quotes are excerpts memorAI cut from your own session history (marked [cut]): approve when they support the proposal's core claim — what was decided, learned or done — saying what you checked; do not reject only because a reason or detail is beyond the excerpt.",
 	}, reviewApproveHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_reject",
@@ -214,7 +214,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	}, reviewShowHandler(d))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_review_next",
-		Description: "Return the oldest open review items this client may decide now, each in full detail, capped at limit (default 20). The batch entry point for the configured reviewer agent: mined candidates may be decided at once, everything else waits for the user.",
+		Description: "Return the oldest open review items this client may decide now, each in full detail, capped at limit (default 20). The batch entry point for the configured reviewer agent: mined candidates may be decided at once, everything else waits for the user. How to decide a mined candidate: its quotes are excerpts memorAI cut from your own session history (marked [cut]) — judge the proposal's core claim (what was decided, learned or done); approve when the quotes support it, saying what you checked; do not reject only because a reason or detail is beyond the excerpt; reject when the core claim is unsupported or contradicted, when it is a transient status with no lasting value, or when it names a secret.",
 	}, reviewNextHandler(d, home))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_query",

@@ -337,6 +337,37 @@ func TestNoUnattendedMCPTool(t *testing.T) {
 	}
 }
 
+// TestReviewNextDescribesCoreClaimRule (phase 6, task 6): the
+// decision rule for mined candidates is part of the tool contract,
+// not of the invoking prompt — the instruction that got the first
+// real batch to sound decisions must live in the tools/list
+// description, so every reviewer client sees it: the quotes are cut
+// excerpts and the core claim is what to judge.
+func TestReviewNextDescribesCoreClaimRule(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var desc string
+	for _, tool := range res.Tools {
+		if tool.Name == "memorai_review_next" {
+			desc = tool.Description
+			break
+		}
+	}
+	if desc == "" {
+		t.Fatal("ListTools has no memorai_review_next")
+	}
+	for _, want := range []string{"core claim", "cut"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("memorai_review_next description has no %q: %s", want, desc)
+		}
+	}
+}
+
 // TestToolSchemasSaidByEnum (phase rf, task 1, finding 13): the
 // five attribution tools publish said_by in their input schemas —
 // required, an enum of the two values, with a field description —
