@@ -906,7 +906,7 @@ func TestGuardPushScansPushedCommits(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	rc := cli.Run([]string{"guard", "--push", repo}, &out, &errOut, now)
+	rc := cli.Run([]string{"guard", "--push", "origin", repo}, &out, &errOut, now)
 	if rc != 1 {
 		t.Fatalf("guard --push exited %d, want 1 (findings): %s%s", rc, out.String(), errOut.String())
 	}
@@ -928,11 +928,133 @@ func TestGuardPushScansPushedCommits(t *testing.T) {
 	withStdin(t, "refs/heads/main "+cleanSHA+" refs/heads/main "+zero+"\n")
 	out.Reset()
 	errOut.Reset()
-	if rc := cli.Run([]string{"guard", "--push", clean}, &out, &errOut, now); rc != 0 {
+	if rc := cli.Run([]string{"guard", "--push", "origin", clean}, &out, &errOut, now); rc != 0 {
 		t.Fatalf("guard --push on a clean range exited %d: %s%s", rc, out.String(), errOut.String())
 	}
 	if !strings.Contains(out.String(), "no findings") {
 		t.Fatalf("clean guard --push = %q, want no findings", out.String())
+	}
+}
+
+// TestPushRangeUsesRemoteSHA: a non-zero remote sha means the ref
+// exists on the destination, and the guard scans exactly
+// <remote sha>..<local sha> — a secret in an older commit the
+// destination already has is not reported, while a secret in a commit
+// that is only on another remote is: the push sends it to the
+// destination.
+func TestPushRangeUsesRemoteSHA(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "clean\n"})
+	pem := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	tok := "token: abcdef" + "123456"
+
+	// C1: a secret, pushed to origin (the destination).
+	mustWrite(t, filepath.Join(repo, "sec1.txt"), tok+"\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "c1")
+	c1 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	tmp := t.TempDir()
+	runGit(t, tmp, "init", "--bare", "origin.git")
+	runGit(t, repo, "remote", "add", "origin", filepath.Join(tmp, "origin.git"))
+	runGit(t, repo, "push", "origin", "main")
+
+	// P: a second secret, pushed only to priv.
+	mustWrite(t, filepath.Join(repo, "sec2.txt"), pem+"\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "p")
+	p := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	runGit(t, tmp, "init", "--bare", "priv.git")
+	runGit(t, repo, "remote", "add", "priv", filepath.Join(tmp, "priv.git"))
+	runGit(t, repo, "push", "priv", "main")
+
+	// C2: a clean change on top, still local only.
+	mustWrite(t, filepath.Join(repo, "notes.txt"), "cleaner\n")
+	runGit(t, repo, "commit", "-am", "c2")
+	c2 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+
+	// Pushing to origin (whose main is c1): the range c1..c2 is
+	// {p, c2} — p's secret is reported, c1's is not.
+	withStdin(t, "refs/heads/main "+c2+" refs/heads/main "+c1+"\n")
+	out.Reset()
+	errOut.Reset()
+	rc := cli.Run([]string{"guard", "--push", "origin", repo}, &out, &errOut, now)
+	if rc != 1 {
+		t.Fatalf("guard --push exited %d, want 1 (p's secret): %s%s", rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if strings.Contains(s, tok) || strings.Contains(s, pem) {
+		t.Fatalf("guard --push printed the secret text: %s", s)
+	}
+	if !strings.Contains(s, p[:7]+":sec2.txt") {
+		t.Fatalf("guard --push did not report the commit the destination lacks: %s", s)
+	}
+	if strings.Contains(s, c1[:7]+":") {
+		t.Fatalf("guard --push reported a commit the destination already has: %s", s)
+	}
+	if strings.Contains(s, c2[:7]+":") {
+		t.Fatalf("guard --push reported a clean commit in the range: %s", s)
+	}
+}
+
+// TestPushNewBranchScansWhatRemoteLacks: an all-zero remote sha (a
+// new ref on the destination) scans <local sha> minus what that
+// destination already has — not minus every remote's refs: a commit
+// that is only on another remote is scanned, because the push sends
+// it to the destination.
+func TestPushNewBranchScansWhatRemoteLacks(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	repo := filepath.Join(t.TempDir(), "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "clean\n"})
+	pem := "-----BEGIN " + "RSA PRIVATE KEY-----"
+
+	// P1: a secret, pushed only to priv.
+	mustWrite(t, filepath.Join(repo, "sec.txt"), pem+"\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "p1")
+	p1 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	tmp := t.TempDir()
+	runGit(t, tmp, "init", "--bare", "priv.git")
+	runGit(t, tmp, "init", "--bare", "pub.git")
+	runGit(t, repo, "remote", "add", "priv", filepath.Join(tmp, "priv.git"))
+	runGit(t, repo, "remote", "add", "pub", filepath.Join(tmp, "pub.git"))
+	runGit(t, repo, "push", "priv", "main")
+	// pub stays empty: the feature ref is new there.
+
+	// F1: a clean change on top of p1, on branch feature.
+	runGit(t, repo, "checkout", "-b", "feature")
+	mustWrite(t, filepath.Join(repo, "notes.txt"), "cleaner\n")
+	runGit(t, repo, "commit", "-am", "f1")
+	f1 := strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+
+	zero := strings.Repeat("0", 40)
+	withStdin(t, "refs/heads/feature "+f1+" refs/heads/feature "+zero+"\n")
+	out.Reset()
+	errOut.Reset()
+	rc := cli.Run([]string{"guard", "--push", "pub", repo}, &out, &errOut, now)
+	if rc != 1 {
+		t.Fatalf("guard --push exited %d, want 1 (p1's secret): %s%s", rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	if strings.Contains(s, pem) {
+		t.Fatalf("guard --push printed the secret text: %s", s)
+	}
+	if !strings.Contains(s, p1[:7]+":sec.txt") {
+		t.Fatalf("guard --push skipped a commit the destination lacks (it is only on another remote): %s", s)
 	}
 }
 

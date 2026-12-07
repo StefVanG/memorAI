@@ -70,16 +70,20 @@ func Check(repo string, terms []string) ([]Finding, error) {
 }
 
 // CheckRange scans the commits a push would add: every commit of
-// `git rev-list <revs...>` (callers pass e.g. "<local-sha> --not
-// --remotes"), its message and every blob it adds or changes. Unlike
-// Check, which reads the worktree, this reads the objects that the
-// pushed refs name, so a secret removed only in an uncommitted worktree
-// edit is still found. Findings carry File "<short-sha>:<path>" for a
-// blob line (short-sha = the first 7 hash chars) and
-// "<short-sha>:message" for a commit-message line; Line is 1-based
-// within the blob or message. Binary blobs (a NUL in the first 8 KiB)
-// are skipped. As with Check, findings carry the rule name or the
-// term — never the secret text.
+// `git rev-list <revs...>` (callers pass the range the destination
+// remote lacks, e.g. "<remote-sha>..<local-sha>" or "<local-sha>
+// --not --remotes=<remote>"), its message and every blob it adds or
+// changes. A merge commit is scanned with the combined diff: the
+// files that differ from every parent, so the lines the conflict
+// resolution itself introduces are covered (a merge with no flag
+// shows as empty). Unlike Check, which reads the worktree, this reads
+// the objects that the pushed refs name, so a secret removed only in
+// an uncommitted worktree edit is still found. Findings carry File
+// "<short-sha>:<path>" for a blob line (short-sha = the first 7 hash
+// chars) and "<short-sha>:message" for a commit-message line; Line is
+// 1-based within the blob or message. Binary blobs (a NUL in the
+// first 8 KiB) are skipped. As with Check, findings carry the rule
+// name or the term — never the secret text.
 func CheckRange(repo string, revs []string, terms []string) ([]Finding, error) {
 	lower, orig := prepareTerms(terms)
 	outStr, err := gitOutput(repo, append([]string{"rev-list"}, revs...)...)
@@ -96,19 +100,24 @@ func CheckRange(repo string, revs []string, terms []string) ([]Finding, error) {
 		}
 		out = append(out, scanLines([]byte(msg), label+":message", lower, orig)...)
 		// The blobs the commit adds or changes. diff-tree -z emits
-		// NUL-separated records: "<:oldmode> <newmode> <old> <new>
-		// <num>" then the path. --root covers the initial commit.
-		tree, err := gitOutput(repo, "diff-tree", "-r", "--no-commit-id", "--root", "-z", sha)
+		// NUL-separated records then the path. A normal commit's
+		// record is "<:oldmode> <newmode> <old> <new> <status>";
+		// --cc makes a merge commit list the files that differ from
+		// every parent — the lines the resolution itself adds — and
+		// those records carry one sha per parent before the result,
+		// so the new blob is the second-to-last field either way.
+		// --root covers the initial commit.
+		tree, err := gitOutput(repo, "diff-tree", "-r", "--no-commit-id", "--root", "-z", "--cc", "--raw", sha)
 		if err != nil {
 			return nil, err
 		}
 		recs := strings.Split(tree, "\x00")
 		for i := 0; i+1 < len(recs); i += 2 {
 			meta := strings.Fields(recs[i])
-			if len(meta) < 4 {
+			if len(meta) < 5 {
 				continue
 			}
-			newBlob := meta[3]
+			newBlob := meta[len(meta)-2]
 			if newBlob == zeroBlob {
 				continue // deletion: nothing to scan in this commit
 			}

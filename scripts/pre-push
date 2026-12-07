@@ -16,9 +16,13 @@
 #
 # If memorai is not on PATH the push is refused, not skipped: a guard
 # that cannot run must not be silently bypassed.
+#
+# The hook receives the destination remote's name as $1 (its URL as
+# $2): the guard needs the name to scan exactly what that remote
+# lacks, not what any remote has.
 if ! command -v memorai >/dev/null 2>&1; then
 	echo "pre-push: memorai is not on PATH; install it and re-run the push" >&2
 	echo "pre-push: (a missing guard must not silently allow the push)" >&2
 	exit 1
 fi
-exec memorai guard --push "$(git rev-parse --show-toplevel)"
+exec memorai guard --push "$1" "$(git rev-parse --show-toplevel)"

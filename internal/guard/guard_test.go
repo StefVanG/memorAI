@@ -217,6 +217,54 @@ func TestCheckRangeFindsCommitMessageSecret(t *testing.T) {
 	findDiff(t, got, want)
 }
 
+// TestPushMergeResolution: a line the merge's conflict resolution
+// introduces (in neither parent's tree) is part of what a push would
+// transfer — the range scan must report it, with the merge's sha as
+// the file label.
+func TestPushMergeResolution(t *testing.T) {
+	setTestIdentity(t)
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	writeFile := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, "f.txt"), []byte(content), 0o644); err != nil {
+			t.Fatalf("write f.txt: %v", err)
+		}
+	}
+	writeFile("base\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "base")
+	base := strings.Fields(mustGit(t, repo, "rev-parse", "HEAD"))[0]
+
+	runGit(t, repo, "checkout", "-b", "a")
+	writeFile("base\nalpha\n")
+	runGit(t, repo, "commit", "-am", "a1")
+	runGit(t, repo, "checkout", "-b", "b", base)
+	writeFile("base\nbeta\n")
+	runGit(t, repo, "commit", "-am", "b1")
+	runGit(t, repo, "checkout", "a")
+	// The merge conflicts; the resolution keeps both lines and adds
+	// a secret line that is in neither parent.
+	cmd := exec.Command("git", append([]string{"-C", repo}, "merge", "--no-edit", "b")...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("merge of b into a did not conflict: %s", out)
+	}
+	writeFile("base\nalpha\nbeta\n" + pemLine() + "\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "merge b into a")
+	merge := strings.Fields(mustGit(t, repo, "rev-parse", "HEAD"))[0]
+
+	got, err := guard.CheckRange(repo, []string{merge}, []string{"BlueOrchid"})
+	if err != nil {
+		t.Fatalf("guard.CheckRange: %v", err)
+	}
+	want := []guard.Finding{
+		{File: shortSHA(merge) + ":f.txt", Line: 4, Kind: "secret", Text: "pem_private_key"},
+	}
+	findDiff(t, got, want)
+}
+
 // TestCheckRangeExcludesAncestorCommits: a commit already on a remote
 // is not in the pushed range — with the ancestor excluded, a clean
 // range yields no findings, while the full range would carry the term.

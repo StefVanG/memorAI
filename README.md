@@ -1311,9 +1311,14 @@ equal to a word in the config's `guard_ignore_terms` is dropped
 (case-insensitive) — a public word the store happens to hold; a
 `private_terms` entry is never dropped. `scripts/pre-push` wraps the
 guard in push mode:
-at push time it scans the commits the push would upload — their
-messages and file contents, not just the worktree — so a secret
-anywhere in the pushed history is refused. Install it per repo; first
+at push time it scans exactly the commits the destination remote
+lacks — for a ref it already has, the commits between its sha and
+yours; for a new ref, everything your ref has that the destination
+does not, even commits already on another remote. It reads their
+messages and the file contents the commits add, including the lines
+a merge's conflict resolution introduces, not the worktree — so a
+secret anywhere in what the push would upload is refused. Install it
+per repo; first
 check that the repo has no pre-push hook, and if it does, call
 memorai from that hook instead of replacing it:
 

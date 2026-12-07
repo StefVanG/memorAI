@@ -2768,18 +2768,35 @@ func setupModelBlockPrint(m store.ModelConfig) string {
 // "guard ." and "guard <abs path>" must agree.
 //
 // With --push the scan covers what the push transfers instead of the
-// worktree: stdin carries git's pre-push lines
+// worktree: the first positional is the destination remote's name
+// (the pre-push hook's $1), and stdin carries git's pre-push lines
 // ("<local ref> <local sha> <remote ref> <remote sha>" per ref
-// update), deletions (local sha all zeros) are skipped, and every
-// other line scans "<local sha> --not --remotes" — exactly the
-// commits and messages the push would add, so a secret removed only
-// in the worktree still blocks the push.
+// update). Deletions (local sha all zeros) are skipped. A non-zero
+// remote sha means the ref exists on the destination: the scan covers
+// "<remote sha>..<local sha>". An all-zero one means the ref is new:
+// the scan covers "<local sha> --not --remotes=<remote>" — the
+// destination's own refs are excluded, commits that are only on
+// another remote are not, because the push sends them to the
+// destination. So every line scans exactly the commits and messages
+// the push would add, and a secret removed only in the worktree still
+// blocks the push.
 func runGuard(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("guard", stderr)
 	push := fs.Bool("push", false, "scan the commits being pushed (reads the pre-push stdin)")
 	pos, err := parseArgs(fs, rest)
-	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai guard [--push] <repo>")
+	// --push takes the destination remote's name so the scan can
+	// cover exactly what that remote lacks.
+	remote := ""
+	repoArg := ""
+	if *push {
+		if err != nil || len(pos) != 2 {
+			return usageErr(stderr, "usage: memorai guard --push <remote> <repo>")
+		}
+		remote, repoArg = pos[0], pos[1]
+	} else if err != nil || len(pos) != 1 {
+		return usageErr(stderr, "usage: memorai guard [--push <remote>] <repo>")
+	} else {
+		repoArg = pos[0]
 	}
 	home := store.Home()
 	d, err := openDB(home)
@@ -2795,7 +2812,7 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 	// before the own-name check: "guard ." run from inside a repo
 	// must skip the repo's own name the same way "guard <abs>" does,
 	// and the scan below runs on the resolved path.
-	repo, err := filepath.Abs(pos[0])
+	repo, err := filepath.Abs(repoArg)
 	if err != nil {
 		return fail(err, stderr)
 	}
@@ -2843,7 +2860,7 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 		terms = kept
 	}
 	if *push {
-		return runGuardPush(repo, terms, os.Stdin, stdout, stderr)
+		return runGuardPush(repo, remote, terms, os.Stdin, stdout, stderr)
 	}
 	findings, err := guard.Check(repo, terms)
 	if err != nil {
@@ -2865,10 +2882,18 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 const zeroSHA = "0000000000000000000000000000000000000000"
 
 // runGuardPush is the --push mode of guard: it reads the pre-push
-// stdin from stdin and scans, per line, the commits the push would
-// add. A malformed line is an error (the push is refused), never
-// skipped: a guard that cannot verify a line must not allow it.
-func runGuardPush(repo string, terms []string, stdin io.Reader, stdout, stderr io.Writer) int {
+// stdin from stdin and scans, per ref update, exactly the commits
+// the destination remote lacks. A line is "<local ref> <local sha>
+// <remote ref> <remote sha>"; deletions (local sha all zeros) are
+// skipped. A non-zero remote sha means the ref exists on the
+// destination and the range is "<remote sha>..<local sha>"; an
+// all-zero one means the ref is new and the range is "<local sha>
+// --not --remotes=<remote>", where remote is the destination's name
+// — the destination's own refs are excluded, commits that are only
+// on another remote are not: the push sends them to the destination.
+// A malformed line is an error (the push is refused), never skipped:
+// a guard that cannot verify a line must not allow it.
+func runGuardPush(repo, remote string, terms []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var all []guard.Finding
 	scanner := bufio.NewScanner(stdin)
 	for scanner.Scan() {
@@ -2884,7 +2909,16 @@ func runGuardPush(repo string, terms []string, stdin io.Reader, stdout, stderr i
 		if localSHA == zeroSHA {
 			continue // ref deletion: nothing to push
 		}
-		findings, err := guard.CheckRange(repo, []string{localSHA, "--not", "--remotes"}, terms)
+		remoteSHA := fields[3]
+		var revs []string
+		if remoteSHA == zeroSHA {
+			// New ref on the destination: everything it lacks,
+			// including commits that are only on other remotes.
+			revs = []string{localSHA, "--not", "--remotes=" + remote}
+		} else {
+			revs = []string{remoteSHA + ".." + localSHA}
+		}
+		findings, err := guard.CheckRange(repo, revs, terms)
 		if err != nil {
 			return fail(err, stderr)
 		}
