@@ -1002,6 +1002,7 @@ serialised as always. It is never pushed.
 | `cooldown_days` | How long a ledger bucket stays at the ask level after an undo of one of its approved changes — any undo, whatever the decider: it resets the bucket and starts the cooldown, approvals made during it never count, even once mature, and the undo does not erase the bucket's history (default 7; 0 means no cooldown — approvals count from the reset at once; a negative value is a config error). |
 | `autonomy_floors` | The ledger buckets that never reach auto: each entry is `field=value`, field one of the seven bucket fields (`op`, `kind`, `source`, `scope`, `repo_class`, `sensitivity`, `proposer`); a bucket matching any entry is held at ask. The built-in floors (deletions, model output, mined items, undo lessons, protected paths, unknown repo roles, unknown labels) need no entry. An entry without a `=value`, with an empty value or with a field outside the seven is a config error, named by index (default: `kind=rule` — a rule is never auto-approved; a list that is absent or `null` keeps the default). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
+| `guard_ignore_terms` | The public words the guard's derived terms (fact values, tracked repo base names) must not become: a derived term equal to one of them (case-insensitive) is dropped. A word `private_terms` names is never dropped, whatever this list says. Default: empty. |
 | `history` | The agent-history roots `history survey` and `backfill` read: a list of `{ "adapter", "root" }`. Default: `claude-code` at `~/.claude/projects`, `codex` at `~/.codex/sessions` and `~/.codex/archived_sessions`, `qwen-code` at `~/.qwen/projects`. `~` allowed; the adapter must be one of `claude-code`, `codex`, `qwen-code`. |
 | `mining_markers` | The marker phrases per kind (`rule`, `decision`, `correction`, `note`) the backfill matches in your user turns — a map of kind to a list of phrases. A kind you list replaces that kind's built-in phrases (the defaults, above); a kind you don't list keeps its built-ins. An unknown kind or an empty phrase is refused at config read. |
 | `mining_max_turn_chars` | The longest user turn the extractor reads; a longer turn is probably pasted and is skipped (`long_turn`, default 2000; 0 keeps the default). |
@@ -1305,7 +1306,11 @@ rule name only — never the secret text) and `file:line: <term>` for
 private terms, and exits 1 on any finding. It scans tracked files
 only, skips binary files, and looks for every fact value, every
 tracked repo's base name and the config's `private_terms` (terms under
-4 chars are ignored). `scripts/pre-push` wraps the guard in push mode:
+4 chars are ignored). A derived term (a fact value, a repo name)
+equal to a word in the config's `guard_ignore_terms` is dropped
+(case-insensitive) — a public word the store happens to hold; a
+`private_terms` entry is never dropped. `scripts/pre-push` wraps the
+guard in push mode:
 at push time it scans the commits the push would upload — their
 messages and file contents, not just the worktree — so a secret
 anywhere in the pushed history is refused. Install it per repo; first

@@ -195,6 +195,55 @@ func TestLoadConfigRejectsRemovedKey(t *testing.T) {
 	}
 }
 
+// TestConfigGuardIgnoreTerms: guard_ignore_terms is a list of strings
+// that is empty when absent, and an empty string entry or a
+// non-string is refused at config read (the same strictness as
+// private_terms).
+func TestConfigGuardIgnoreTerms(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+	}
+	// Absent: empty.
+	cfg, err := LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.GuardIgnoreTerms) != 0 {
+		t.Errorf("GuardIgnoreTerms = %v, want empty when the key is absent", cfg.GuardIgnoreTerms)
+	}
+	// A well-formed list loads.
+	write(`{"guard_ignore_terms": ["home"]}`)
+	cfg, err = LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.GuardIgnoreTerms) != 1 || cfg.GuardIgnoreTerms[0] != "home" {
+		t.Errorf("GuardIgnoreTerms = %v, want [home]", cfg.GuardIgnoreTerms)
+	}
+	// An empty string entry or a non-string is refused at config read.
+	for name, body := range map[string]string{
+		"empty entry": `{"guard_ignore_terms": ["home", ""]}`,
+		"non-string":  `{"guard_ignore_terms": ["home", 1]}`,
+	} {
+		write(body)
+		_, err := LoadConfig(home)
+		if err == nil {
+			t.Errorf("%s: LoadConfig accepted the list", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "guard_ignore_terms") {
+			t.Errorf("%s: error %q does not name guard_ignore_terms", name, err)
+		}
+	}
+}
+
 // TestLedgerConfigKeys: the phase-4 ledger keys (clean_window_days,
 // cooldown_days, autonomy_floors) carry their defaults (7, 7,
 // ["kind=rule"]) when absent, accept a well-formed autonomy_floors

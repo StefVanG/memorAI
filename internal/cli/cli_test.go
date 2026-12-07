@@ -1002,6 +1002,136 @@ func TestGuardSkipsOwnRepoName(t *testing.T) {
 	}
 }
 
+// TestGuardDotEqualsAbsPath: "guard ." run from inside a repo and
+// "guard <abs path>" give identical findings: the repo argument is
+// resolved to an absolute, symlink-free path before the own-name
+// check, so the repo's own name is skipped either way.
+func TestGuardDotEqualsAbsPath(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	// The repo's directory is named like its registered name: the
+	// name is a term (a private term and the repo's name) and the
+	// repo must not flag its own mentions. "carmine" is a foreign
+	// term that both runs must report, so the findings are not empty.
+	repo := filepath.Join(root, "blueorchid")
+	newRepo(t, repo, map[string]string{"notes.txt": "blueorchid and carmine ship tomorrow\n"})
+
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	cfg.PrivateTerms = []string{"blueorchid", "carmine"}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+	abs, err := filepath.Abs(repo)
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	rcAbs := cli.Run([]string{"guard", abs}, &out, &errOut, now)
+	absOut := out.String()
+
+	// "guard ." from inside the repo: the same findings.
+	t.Chdir(repo)
+	out.Reset()
+	errOut.Reset()
+	rcDot := cli.Run([]string{"guard", "."}, &out, &errOut, now)
+	dotOut := out.String()
+
+	if rcAbs != rcDot {
+		t.Fatalf("guard %s exited %d, guard . exited %d:\n%s\n%s", abs, rcAbs, rcDot, absOut, dotOut)
+	}
+	if absOut != dotOut {
+		t.Fatalf("guard %s and guard . disagree:\nabs: %s\ndot: %s", abs, absOut, dotOut)
+	}
+	if rcAbs != 1 {
+		t.Fatalf("guard exited %d, want 1 (the foreign term carmine): %s%s", rcAbs, absOut, errOut.String())
+	}
+	if !strings.Contains(absOut, "carmine") {
+		t.Fatalf("guard did not flag the foreign term: %s", absOut)
+	}
+	for _, s := range []string{absOut, dotOut} {
+		if strings.Contains(s, "blueorchid") {
+			t.Fatalf("guard reported the repo's own name: %s", s)
+		}
+	}
+}
+
+// TestGuardIgnoreTerms: a word in guard_ignore_terms is not reported
+// even when it is a fact value or a repo name (a public word the
+// store happens to hold); the same word in private_terms is always
+// reported — an explicit private term wins.
+func TestGuardIgnoreTerms(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "app")
+	newRepo(t, repo, map[string]string{"notes.txt": "home for the weekend\n"})
+	// A second registered repo: its name is a derived term, ignored
+	// like the fact value below.
+	other := filepath.Join(root, "carmine")
+	newRepo(t, other, map[string]string{"notes.txt": "carmine only\n"})
+
+	// A fact whose value is the ignored word.
+	if rc := cli.Run([]string{"fact", "set", "site.city", "home",
+		"--kind", "service", "--origin", "stated", "--evidence", "stated by the user"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("fact set exited %d: %s", rc, errOut.String())
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Roots = []string{root}
+	cfg.GuardIgnoreTerms = []string{"home", "carmine"}
+	writeConfigFile(t, home, cfg)
+	if rc := cli.Run([]string{"repos", "scan"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repos scan exited %d: %s", rc, errOut.String())
+	}
+
+	// The fact value and the repo name are both ignored: no findings.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", repo}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("guard with the ignore terms exited %d, want 0: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "no findings") {
+		t.Fatalf("guard with the ignore terms = %q, want no findings", out.String())
+	}
+
+	// The same word in private_terms: an explicit private term wins.
+	cfg.PrivateTerms = []string{"home"}
+	writeConfigFile(t, home, cfg)
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"guard", repo}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("guard with the private term exited %d, want 1: %s%s", rc, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "home") {
+		t.Fatalf("guard did not flag the private term: %s", out.String())
+	}
+	if strings.Contains(out.String(), "carmine") {
+		t.Fatalf("guard still reported the ignored repo name: %s", out.String())
+	}
+}
+
 // copyTree copies the file tree at src to dst (test setup only).
 func copyTree(t *testing.T, src, dst string) {
 	t.Helper()

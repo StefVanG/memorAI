@@ -2757,10 +2757,15 @@ func setupModelBlockPrint(m store.ModelConfig) string {
 // not the rest of the line. Exit 1 on findings, 0 when clean. The
 // terms are the configured private_terms, every fact value and every
 // tracked repo's logical name: the strings that identify this
-// installation. Terms under 4 chars are skipped by the scan itself.
-// The guarded repo's own base name is skipped as a term (case-
-// insensitive): guarding a repo must not flag every mention of its
-// own name, however that name got into the term list.
+// installation. A derived term (a fact value, a repo name) equal to
+// a word in guard_ignore_terms is dropped (case-insensitive) — a
+// public word the store happens to hold; private_terms are never
+// dropped. Terms under 4 chars are skipped by the scan itself. The
+// guarded repo's own base name is skipped as a term (case-
+// insensitive), after the argument is resolved to an absolute,
+// symlink-free path: guarding a repo must not flag every mention of
+// its own name, however that name got into the term list, and
+// "guard ." and "guard <abs path>" must agree.
 //
 // With --push the scan covers what the push transfers instead of the
 // worktree: stdin carries git's pre-push lines
@@ -2786,12 +2791,35 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
+	// The repo argument resolved to an absolute, symlink-free path
+	// before the own-name check: "guard ." run from inside a repo
+	// must skip the repo's own name the same way "guard <abs>" does,
+	// and the scan below runs on the resolved path.
+	repo, err := filepath.Abs(pos[0])
+	if err != nil {
+		return fail(err, stderr)
+	}
+	repo, err = filepath.EvalSymlinks(repo)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	// A derived term (a fact value, a repo name) equal to a word in
+	// guard_ignore_terms (case-insensitive) is dropped: a public
+	// word the store happens to hold. private_terms are never
+	// dropped, whatever the ignore list says.
+	ignored := make(map[string]bool, len(cfg.GuardIgnoreTerms))
+	for _, term := range cfg.GuardIgnoreTerms {
+		ignored[strings.ToLower(term)] = true
+	}
 	terms := append([]string{}, cfg.PrivateTerms...)
 	fls, err := facts.List(d)
 	if err != nil {
 		return fail(err, stderr)
 	}
 	for _, f := range fls {
+		if ignored[strings.ToLower(f.Value)] {
+			continue
+		}
 		terms = append(terms, f.Value)
 	}
 	rs, err := repos.Load(d)
@@ -2799,9 +2827,12 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	for _, r := range rs {
+		if ignored[strings.ToLower(r.Name)] {
+			continue
+		}
 		terms = append(terms, r.Name)
 	}
-	own := strings.ToLower(filepath.Base(pos[0]))
+	own := strings.ToLower(filepath.Base(repo))
 	if own != "" && own != "." {
 		kept := terms[:0]
 		for _, term := range terms {
@@ -2812,9 +2843,9 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 		terms = kept
 	}
 	if *push {
-		return runGuardPush(pos[0], terms, os.Stdin, stdout, stderr)
+		return runGuardPush(repo, terms, os.Stdin, stdout, stderr)
 	}
-	findings, err := guard.Check(pos[0], terms)
+	findings, err := guard.Check(repo, terms)
 	if err != nil {
 		return fail(err, stderr)
 	}

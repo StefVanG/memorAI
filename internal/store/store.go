@@ -33,11 +33,17 @@ type Config struct {
 	// Skip is the list of folders repos scan must not enter: a
 	// folder and everything below it (whole path components: skipping
 	// /a/b keeps /a/bc in scope). The default is empty.
-	Skip                []string      `json:"skip"`
-	LiveConfigDirs      []string      `json:"live_config_dirs"`
-	GraduationThreshold int           `json:"graduation_threshold"`
-	PrivateTerms        []string      `json:"private_terms"`
-	History             []HistoryRoot `json:"history"`
+	Skip                []string `json:"skip"`
+	LiveConfigDirs      []string `json:"live_config_dirs"`
+	GraduationThreshold int      `json:"graduation_threshold"`
+	PrivateTerms        []string `json:"private_terms"`
+	// GuardIgnoreTerms are the public words the guard's derived
+	// terms (fact values, tracked repo names) must not become: a
+	// derived term equal to one of them (case-insensitive) is
+	// dropped. A word private_terms names is never dropped, whatever
+	// this list says (phase 6, task 1). The default is empty.
+	GuardIgnoreTerms []string      `json:"guard_ignore_terms"`
+	History          []HistoryRoot `json:"history"`
 	// ReviewerAgent is the MCP client name that may decide review
 	// items as a backup while the user is away (unattended mode or
 	// the fallback age); empty (the default) means only the user,
@@ -339,6 +345,7 @@ var configKeys = map[string]bool{
 	"live_config_dirs":        true,
 	"graduation_threshold":    true,
 	"private_terms":           true,
+	"guard_ignore_terms":      true,
 	"history":                 true,
 	"reviewer_agent":          true,
 	"review_fallback_minutes": true,
@@ -881,6 +888,15 @@ func parseConfig(data []byte) (Config, error) {
 	for _, prefix := range cfg.MiningSkipPrefixes {
 		if prefix == "" {
 			return cfg, fmt.Errorf("memorai: config.json: mining_skip_prefixes carries an empty prefix")
+		}
+	}
+	// guard_ignore_terms (phase 6, task 1): the list's strictness
+	// matches private_terms — the strict decode above refuses a
+	// non-string entry, and an empty entry is refused here: an empty
+	// word would ignore nothing and only obscure the config.
+	for _, term := range cfg.GuardIgnoreTerms {
+		if term == "" {
+			return cfg, fmt.Errorf("memorai: config.json: guard_ignore_terms carries an empty term")
 		}
 	}
 	// pass2_agent_markers (phase 3, task 2): the matching is
