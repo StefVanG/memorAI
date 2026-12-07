@@ -33,7 +33,7 @@ What it is not: not a team or cloud service (one person, one machine — portabl
 With Go 1.27 or newer:
 
 ```sh
-git clone https://github.com/StefVanG/memorai && cd memorai
+git clone https://github.com/StefVanG/memorAI && cd memorAI
 go build -o memorai ./cmd/memorai
 mv memorai ~/.local/bin/     # anywhere on your PATH
 ```

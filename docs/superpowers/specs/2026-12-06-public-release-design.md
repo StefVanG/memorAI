@@ -9,8 +9,8 @@ Publish memorAI as a public AGPL repository a stranger can clone, build, underst
 ## Already decided (owner, 2026-11-30 and 2026-12-06)
 
 - Applicant/author shown as `StefVanG`; license AGPL-3.0 (already in the repo).
-- The current private repo `StefVanG/memorAI` is renamed `memorai-dev` and stays private; a new public `StefVanG/memorai` is created (funding-audit Q3 a).
-- Full history kept, with the private agent-tooling folders removed from every commit by `git filter-repo` (Q4 a).
+- This repository (`StefVanG/memorAI`) becomes public itself: no new repository and no private archive (owner, 2026-12-07). The agent-tooling folders were never committed; the full history is kept and cleaned once with `git filter-repo` (private names and literal test secrets replaced), replacing the current history with one force-push while the repository is still private, then the visibility switch.
+- The author name stays the owner's real name (owner, 2026-12-07).
 - The README has a section "why memorAI when there are plenty of free, open-source LLM memory projects?", built from the funding audit's comparison, every memorAI claim checked against the code and every other project's facts re-verified at publication (decision `public-readme-why-memorai`).
 - No grant application now (NLnet GenAI policy); nothing in this phase is shaped for a grant.
 
@@ -50,7 +50,7 @@ Publish memorAI as a public AGPL repository a stranger can clone, build, underst
 | 7 | Clean-clone test script, run locally | executor agent, verified by the planner agent |
 | 8 | Independent review of steps 2–7 | reviewer agent |
 | 9 | Filtered history in a separate clone under `/tmp`; guard over every commit; list of retained files, commit and tag messages for the owner | planner agent |
-| 10 | Owner go → rename private repo, create public repo, push, tag | planner agent, one go per action |
+| 10 | Owner go → force-push the cleaned history (repository still private), switch it to public, tag `v0.1.0`, enable private vulnerability reporting | planner agent, one go per action |
 
 ## Owner's answers (2026-12-07)
 
