@@ -2794,6 +2794,7 @@ func setupModelBlockPrint(m store.ModelConfig) string {
 func runGuard(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("guard", stderr)
 	push := fs.Bool("push", false, "scan the commits being pushed (reads the pre-push stdin)")
+	destURL := fs.String("url", "", "with --push: the URL git is pushing to (the pre-push hook's $2)")
 	pos, err := parseArgs(fs, rest)
 	// --push takes the destination remote's name so the scan can
 	// cover exactly what that remote lacks.
@@ -2801,7 +2802,7 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 	repoArg := ""
 	if *push {
 		if err != nil || len(pos) != 2 {
-			return usageErr(stderr, "usage: memorai guard --push <remote> <repo>")
+			return usageErr(stderr, "usage: memorai guard --push [--url <url>] <remote> <repo>")
 		}
 		remote, repoArg = pos[0], pos[1]
 	} else if err != nil || len(pos) != 1 {
@@ -2881,7 +2882,7 @@ func runGuard(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, guard.ShortTermWarning(term))
 	}
 	if *push {
-		return runGuardPush(repo, remote, terms, os.Stdin, stdout, stderr)
+		return runGuardPush(repo, remote, *destURL, terms, os.Stdin, stdout, stderr)
 	}
 	findings, err := guard.Check(repo, terms)
 	if err != nil {
@@ -2908,25 +2909,29 @@ const zeroSHA = "0000000000000000000000000000000000000000"
 // of the pushed files, directories and refs, and any annotated tag's
 // annotation. A line is "<local ref> <local sha> <remote ref>
 // <remote sha>"; deletions (local sha all zeros) are skipped. The
-// destination's state is read once from its push URL (git
-// ls-remote), not from the local tracking refs: those may be stale,
-// or reflect a different URL than the pushurl. A non-zero remote sha
-// that is present in the local object store bounds the exact range
-// "<remote sha>..<local sha>"; otherwise — a ref new on the
-// destination, or an advertised sha the local store does not have
-// (a force-push of foreign history) — the scan covers "<local sha>
-// --not <sha>" for every destination sha that IS present locally. A
-// destination sha that is not local is never used to exclude: the
-// scan may rescan, it never skips, and it does not fail on it. A
+// destination's state is read once with git ls-remote on the URL git
+// is pushing to (--url, the hook's $2; without it, the remote's push
+// URL), not from the local tracking refs: those may be stale, or
+// reflect a different URL than the pushurl. The scan covers
+// "<local sha> ^<sha>..." for every destination sha present in the
+// local object store. A destination sha that is not local is never
+// used to exclude: the scan may rescan, it never skips, and it does
+// not fail on it. The destination ref's name is scanned (the local
+// ref's name is not published); a deleted path is not. A
 // malformed line is an error (the push is refused), never skipped: a
 // guard that cannot verify a line must not allow it.
-func runGuardPush(repo, remote string, terms []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	// The destination's real state, read once: the object ids its
-	// push URL advertises (every ref). The local tracking refs are
-	// not consulted.
-	pushURL, err := guard.PushURL(repo, remote)
-	if err != nil {
-		return fail(err, stderr)
+func runGuardPush(repo, remote, destURL string, terms []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	// The URL git is really pushing to, when the hook passes it
+	// ($2): with several pushurls git runs the hook once per URL,
+	// and the URL it passes is already resolved — re-deriving it
+	// from the remote's name could pick another endpoint.
+	pushURL := destURL
+	if pushURL == "" {
+		var err error
+		pushURL, err = guard.PushURL(repo, remote)
+		if err != nil {
+			return fail(err, stderr)
+		}
 	}
 	destShas, err := guard.RemoteShas(repo, pushURL)
 	if err != nil {
@@ -2943,34 +2948,23 @@ func runGuardPush(repo, remote string, terms []string, stdin io.Reader, stdout, 
 		if len(fields) < 4 {
 			return fail(fmt.Errorf("guard --push: malformed pre-push line %q", line), stderr)
 		}
-		localRef, localSHA, remoteSHA := fields[0], fields[1], fields[3]
+		localSHA, remoteRef := fields[1], fields[2]
 		if localSHA == zeroSHA {
 			continue // ref deletion: nothing to push
 		}
-		// The names the push publishes: the ref the destination
-		// will carry (both spellings when they differ).
-		refs := []string{localRef}
-		if fields[2] != localRef {
-			refs = append(refs, fields[2])
-		}
-		for _, ref := range refs {
-			all = append(all, guard.Scan(ref, "ref:"+ref, terms)...)
-		}
-		// The range bounds: the destination shas this push must
-		// not rescan. An advertised old sha present locally is the
-		// exact one; otherwise every destination sha that is
-		// present locally (a new ref, or an old sha the local
-		// object store never had). A sha that is not local cannot
-		// bound a rev-list range and is excluded from the bounds —
+		// The name the push publishes: the destination ref. The
+		// local ref's name stays local.
+		all = append(all, guard.Scan(remoteRef, "ref:"+remoteRef, terms)...)
+		// The range bounds: every destination sha present in the
+		// local object store (the advertised old sha of this ref
+		// is among them) — history reachable from any destination
+		// ref is already there and is not rescanned. A sha that is
+		// not local cannot bound a rev-list range and is left out:
 		// the scan is conservative, it never skips.
 		var bounds []string
-		if remoteSHA != zeroSHA && guard.ObjectPresent(repo, remoteSHA) {
-			bounds = []string{remoteSHA}
-		} else {
-			for _, sha := range destShas {
-				if guard.ObjectPresent(repo, sha) {
-					bounds = append(bounds, sha)
-				}
+		for _, sha := range destShas {
+			if guard.ObjectPresent(repo, sha) {
+				bounds = append(bounds, sha)
 			}
 		}
 		// "^sha" per bound, not "--not sha" each: rev-list's --not

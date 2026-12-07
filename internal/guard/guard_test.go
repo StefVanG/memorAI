@@ -421,3 +421,18 @@ func TestGuardWorktreeNonRegularEntries(t *testing.T) {
 	}
 	findDiff(t, got, nil)
 }
+
+// TestRemoteShasErrorOmitsURL: a failed destination lookup must not
+// echo the URL, which may embed a credential.
+func TestRemoteShasErrorOmitsURL(t *testing.T) {
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	marker := "credpart" + "9f3k"
+	_, err := guard.RemoteShas(repo, filepath.Join(t.TempDir(), marker, "missing.git"))
+	if err == nil {
+		t.Fatal("RemoteShas on a missing destination: want an error")
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("the error echoes the destination URL: %v", err)
+	}
+}

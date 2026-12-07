@@ -166,8 +166,9 @@ func CheckRange(repo string, revs []string, terms []string) ([]Finding, error) {
 			}
 			newBlob := meta[len(meta)-2]
 			if newBlob == zeroBlob {
-				out = append(out, pathFinding(path, label+":"+path, lower, orig)...)
-				continue // deletion: nothing to scan in this commit
+				// A deletion publishes nothing: removing a
+				// private-named path must not be refused.
+				continue
 			}
 			out = append(out, pathFinding(path, label+":"+path, lower, orig)...)
 			data, err := catObject(repo, "blob", newBlob)
@@ -425,7 +426,9 @@ func gitDestOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("memorai: guard: git %s: %v", strings.Join(args, " "), err)
+		// Only the subcommand is named: the arguments carry the
+		// destination URL, which may embed a credential.
+		return "", fmt.Errorf("memorai: guard: git %s on the push destination failed: %v", args[0], err)
 	}
 	return string(out), nil
 }

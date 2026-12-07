@@ -36,7 +36,11 @@ trap 'rm -rf "$TMP"' EXIT
 # config (a caller's credential helper or safe.directory would leak
 # into the result) and a HOME under the temp dir, so the walk behaves
 # the same on every machine. Needs git >= 2.32 (GIT_CONFIG_GLOBAL,
-# GIT_CONFIG_NOSYSTEM).
+# GIT_CONFIG_NOSYSTEM). The config isolation is exported for the
+# whole walk, so the git that memorai itself runs (the guard step)
+# gets it too, and inherited command-line overrides are dropped.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 mkdir -p "$TMP/git-home"
 gitci() {
   HOME="$TMP/git-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git "$@"

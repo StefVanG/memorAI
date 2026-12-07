@@ -1182,10 +1182,11 @@ evidence, and the current version it would replace — read-only, open
 to any client, redacted; it is how a decider sees what they approve.
 `memorai_review_next` is the reviewer agent's batch entry point:
 the oldest open items the client may decide now, each in full
-detail, capped at `limit` (default 20) — a mined candidate (a
-proposal of memorAI's machine proposers) or an item in a bucket that
-earned trial or auto may be decided at once (a mined rule included:
-its quote is your own history); other items wait for you unless you
+detail, capped at `limit` (default 20) — a proposal of memorAI's
+machine proposers (session mining, the model, the probe, the image
+parser, undo) or an item in a bucket that earned trial or auto may
+be decided at once (a mined rule included: its quote is your own
+history); other items wait for you unless you
 are away (unattended mode on) or the item is open at least
 `review_fallback_minutes`; the reviewer's own proposals and a rule
 you stated over MCP (`said_by "user"`) never come to the reviewer —
@@ -1194,7 +1195,7 @@ above).
 Point the reviewer agent at it:
 
 ```sh
-codex exec "Review memorAI's mined candidates: call memorai_review_next; skip any item that is not a mined candidate; for the mined ones the quotes are cut excerpts of your own history — judge each proposal's core claim, approve with what you checked when they support it, and reject only when the core claim is unsupported or contradicted, is a transient status, or names a secret."
+codex exec "Review memorAI's queue: call memorai_review_next and judge each item against its own evidence. When the evidence is a session excerpt (marked [cut]), the quotes are cut from your own history — judge the proposal's core claim and do not reject only because a detail is beyond the excerpt. Approve with what you checked when the evidence supports the claim; reject only when the claim is unsupported or contradicted, is a transient status, or names a secret."
 ```
 
 For that to work unattended, Codex's own config must approve the
@@ -1278,17 +1279,17 @@ scanned as well: a private term in a path is a finding on its own.
 `scripts/pre-push` wraps the
 guard in push mode:
 at push time it reads the destination's real state (git ls-remote on
-the remote's push URL, not the local tracking refs) and scans
-exactly what the push transfers — for a ref the destination already
-has, the commits between its sha and yours; for a new ref,
-everything your ref has that the destination does not, even commits
-already on another remote; a destination sha the local object store
-does not have (a force-push of foreign history) never bounds the
-range — the scan is conservative, it may rescan, it never skips. It
-reads commit messages, the file contents the commits add (including
-the lines a merge's conflict resolution introduces), the names of
-pushed files, directories and refs, and an annotated tag's
-annotation — a tag on a commit the destination already has transfers
+the exact URL git is pushing to, which the hook receives as `$2` and
+passes with `--url`; not the local tracking refs) and scans exactly
+what the push transfers — everything your ref has that no
+destination ref already has, even commits already on another
+remote; a destination sha the local object store does not have (a
+force-push of foreign history) never bounds the range — the scan is
+conservative, it may rescan, it never skips. It reads commit
+messages, the file contents the commits add (including the lines a
+merge's conflict resolution introduces), the names of the files and
+directories they add or change (not the ones they delete), the
+destination ref's name, and an annotated tag's annotation — a tag on a commit the destination already has transfers
 no commits, but its annotation still goes up. Not the worktree — so
 a secret anywhere in what the push would upload is refused. Install
 it per repo; first

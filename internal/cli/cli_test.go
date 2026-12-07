@@ -1733,7 +1733,7 @@ func TestPushPathAndRefNames(t *testing.T) {
 	dest := filepath.Join(tmp, "dest.git")
 	runGit(t, tmp, "init", "--bare", "dest.git")
 	runGit(t, repo, "remote", "add", "dest", dest)
-	runGit(t, repo, "push", "dest", "main:refs/heads/main") // the destination has C1
+	runGit(t, repo, "push", "dest", c1+":refs/heads/main") // the destination has C1 only
 
 	cfg, err := store.LoadConfig(home)
 	if err != nil {
@@ -4219,4 +4219,127 @@ func TestSummaryDoneAloneRedactsTarget(t *testing.T) {
 	if want := "[hidden]-" + strconv.FormatInt(it.ID, 10) + " (new) -> the redacted target note"; !strings.Contains(s, want) {
 		t.Fatalf("the Done alone line does not redact the target:\n%s", s)
 	}
+}
+
+// TestPushCodexRereview pins the push-mode fixes of the phase-6
+// re-review: the hook's URL is the destination, every destination
+// ref bounds the range, the local ref name and deleted paths are not
+// published.
+func TestPushCodexRereview(t *testing.T) {
+	zero := strings.Repeat("0", 40)
+	tok := "token: abcdef" + "123456"
+	setup := func(t *testing.T) (repo string, now time.Time, out, errOut *bytes.Buffer) {
+		t.Helper()
+		setTestIdentity(t)
+		now = time.Now()
+		home := t.TempDir()
+		t.Setenv("MEMORAI_HOME", home)
+		out, errOut = &bytes.Buffer{}, &bytes.Buffer{}
+		if rc := cli.Run([]string{"init"}, out, errOut, now); rc != 0 {
+			t.Fatalf("init exited %d: %s", rc, errOut.String())
+		}
+		cfg, err := store.LoadConfig(home)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfg.PrivateTerms = []string{"blueorchid"}
+		writeConfigFile(t, home, cfg)
+		repo = filepath.Join(t.TempDir(), "app")
+		newRepo(t, repo, map[string]string{"notes.txt": "clean base\n"})
+		return repo, now, out, errOut
+	}
+	head := func(t *testing.T, repo string) string {
+		t.Helper()
+		return strings.Fields(runGitOut(t, repo, "rev-parse", "HEAD"))[0]
+	}
+	bare := func(t *testing.T, name string) string {
+		t.Helper()
+		tmp := t.TempDir()
+		runGit(t, tmp, "init", "--bare", name)
+		return filepath.Join(tmp, name)
+	}
+	guardPush := func(t *testing.T, args []string, stdin string, now time.Time, out, errOut *bytes.Buffer) int {
+		t.Helper()
+		withStdin(t, stdin)
+		out.Reset()
+		errOut.Reset()
+		return cli.Run(append([]string{"guard", "--push"}, args...), out, errOut, now)
+	}
+
+	t.Run("url from the hook is the destination", func(t *testing.T) {
+		repo, now, out, errOut := setup(t)
+		c1 := head(t, repo)
+		mustWrite(t, filepath.Join(repo, "sec.txt"), "the port is "+tok+"\n")
+		runGit(t, repo, "add", "-A")
+		runGit(t, repo, "commit", "-m", "c2")
+		c2 := head(t, repo)
+		// Mirror A (the remote's URL) has everything; mirror B, the
+		// URL git is pushing to in this hook run, has only C1.
+		a, b := bare(t, "a.git"), bare(t, "b.git")
+		runGit(t, repo, "push", a, c2+":refs/heads/main")
+		runGit(t, repo, "push", b, c1+":refs/heads/main")
+		runGit(t, repo, "remote", "add", "dest", a)
+		rc := guardPush(t, []string{"--url", b, "dest", repo},
+			"refs/heads/main "+c2+" refs/heads/main "+c1+"\n", now, out, errOut)
+		if rc != 1 || !strings.Contains(out.String(), c2[:7]+":sec.txt") {
+			t.Fatalf("guard --push --url exited %d, want 1 with C2's secret (mirror B lacks it): %s%s",
+				rc, out.String(), errOut.String())
+		}
+	})
+
+	t.Run("existing ref bounded by every destination ref", func(t *testing.T) {
+		repo, now, out, errOut := setup(t)
+		c1 := head(t, repo)
+		// The destination's topic branch already carries a secret
+		// commit; main is fast-forwarded onto it plus a clean one.
+		runGit(t, repo, "checkout", "-q", "-b", "topic")
+		mustWrite(t, filepath.Join(repo, "sec.txt"), "the port is "+tok+"\n")
+		runGit(t, repo, "add", "-A")
+		runGit(t, repo, "commit", "-m", "secret on topic")
+		topic := head(t, repo)
+		dest := bare(t, "dest.git")
+		runGit(t, repo, "remote", "add", "dest", dest)
+		runGit(t, repo, "push", dest, c1+":refs/heads/main", topic+":refs/heads/topic")
+		mustWrite(t, filepath.Join(repo, "notes.txt"), "clean again\n")
+		runGit(t, repo, "commit", "-am", "clean")
+		tip := head(t, repo)
+		rc := guardPush(t, []string{"dest", repo},
+			"refs/heads/main "+tip+" refs/heads/main "+c1+"\n", now, out, errOut)
+		if rc != 0 {
+			t.Fatalf("guard --push exited %d, want 0 (the secret commit is already on the destination's topic): %s%s",
+				rc, out.String(), errOut.String())
+		}
+	})
+
+	t.Run("local ref name is not published", func(t *testing.T) {
+		repo, now, out, errOut := setup(t)
+		dest := bare(t, "dest.git")
+		runGit(t, repo, "remote", "add", "dest", dest)
+		runGit(t, repo, "branch", "blueorchid-wip")
+		rc := guardPush(t, []string{"dest", repo},
+			"refs/heads/blueorchid-wip "+head(t, repo)+" refs/heads/public "+zero+"\n", now, out, errOut)
+		if rc != 0 {
+			t.Fatalf("guard --push exited %d, want 0 (only the destination ref name is published): %s%s",
+				rc, out.String(), errOut.String())
+		}
+	})
+
+	t.Run("deleting a private-named path is allowed", func(t *testing.T) {
+		repo, now, out, errOut := setup(t)
+		mustWrite(t, filepath.Join(repo, "blueorchid.txt"), "clean\n")
+		runGit(t, repo, "add", "-A")
+		runGit(t, repo, "commit", "-m", "add")
+		before := head(t, repo)
+		dest := bare(t, "dest.git")
+		runGit(t, repo, "remote", "add", "dest", dest)
+		runGit(t, repo, "push", dest, before+":refs/heads/main")
+		runGit(t, repo, "rm", "-q", "blueorchid.txt")
+		runGit(t, repo, "commit", "-m", "remove")
+		rc := guardPush(t, []string{"dest", repo},
+			"refs/heads/main "+head(t, repo)+" refs/heads/main "+before+"\n", now, out, errOut)
+		if rc != 0 {
+			t.Fatalf("guard --push exited %d, want 0 (a deletion publishes nothing): %s%s",
+				rc, out.String(), errOut.String())
+		}
+	})
 }
