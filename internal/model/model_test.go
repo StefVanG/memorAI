@@ -27,7 +27,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -758,7 +757,7 @@ func TestKeyCommandGroupKill(t *testing.T) {
 	if aerr != nil {
 		t.Fatalf("parse the child pid: %v", aerr)
 	}
-	if kerr := syscall.Kill(pid, 0); kerr == nil {
+	if procAlive(t, pid) {
 		t.Errorf("the child (pid %d) is still alive after the group kill", pid)
 	}
 	if got := atomic.LoadInt32(&hits); got != 0 {

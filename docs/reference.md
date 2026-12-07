@@ -1180,17 +1180,21 @@ takes and returns the same rendered answer.
 prints a queued change in full — every field of the proposal, its
 evidence, and the current version it would replace — read-only, open
 to any client, redacted; it is how a decider sees what they approve.
-`memorai_review_next` is the reviewer agent's batch entry point for
-the mined candidates: the oldest open items the client may decide
-now, each in full detail, capped at `limit` (default 20) — a mined
-candidate may be decided at once (a mined rule included: its quote is
-your own history), everything else waits for you — except a rule you
-stated over MCP (`said_by "user"`): it waits for your own
-confirmation only (see Writing memory, above).
+`memorai_review_next` is the reviewer agent's batch entry point:
+the oldest open items the client may decide now, each in full
+detail, capped at `limit` (default 20) — a mined candidate (a
+proposal of memorAI's machine proposers) or an item in a bucket that
+earned trial or auto may be decided at once (a mined rule included:
+its quote is your own history); other items wait for you unless you
+are away (unattended mode on) or the item is open at least
+`review_fallback_minutes`; the reviewer's own proposals and a rule
+you stated over MCP (`said_by "user"`) never come to the reviewer —
+the rule waits for your own confirmation only (see Writing memory,
+above).
 Point the reviewer agent at it:
 
 ```sh
-codex exec "Review memorAI's mined candidates: call memorai_review_next; the quotes are cut excerpts of your own history — judge each proposal's core claim, approve with what you checked when they support it, and reject only when the core claim is unsupported or contradicted, is a transient status, or names a secret."
+codex exec "Review memorAI's mined candidates: call memorai_review_next; skip any item that is not a mined candidate; for the mined ones the quotes are cut excerpts of your own history — judge each proposal's core claim, approve with what you checked when they support it, and reject only when the core claim is unsupported or contradicted, is a transient status, or names a secret."
 ```
 
 For that to work unattended, Codex's own config must approve the

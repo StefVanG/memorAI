@@ -368,6 +368,49 @@ func TestReviewNextDescribesCoreClaimRule(t *testing.T) {
 	}
 }
 
+// TestReviewDescriptionsStateRealEligibility (phase 6, task 8,
+// Codex #7): the tools/list descriptions of memorai_review_next and
+// memorai_review_approve state the eligibility the decision rule
+// actually implements (review.MayDecide) and carry the same
+// rejection criteria: mined candidates and items in a trial or auto
+// bucket at once, other items while the user is away or after the
+// configured wait, the reviewer's own proposals and a rule the user
+// stated never — the core-claim rule scoped to items whose evidence
+// is a session excerpt, the rest judged against their own evidence.
+func TestReviewDescriptionsStateRealEligibility(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	descs := map[string]string{}
+	for _, tool := range res.Tools {
+		if tool.Name == "memorai_review_next" || tool.Name == "memorai_review_approve" {
+			descs[tool.Name] = tool.Description
+		}
+	}
+	for _, name := range []string{"memorai_review_next", "memorai_review_approve"} {
+		desc, ok := descs[name]
+		if !ok {
+			t.Fatalf("ListTools has no %s", name)
+		}
+		for _, want := range []string{
+			"core claim", "cut",
+			"trial or auto",
+			"unattended", "review_fallback_minutes",
+			"own proposals", "user stated",
+			"flagged", "own evidence",
+			"unsupported or contradicted", "transient", "secret",
+		} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("%s description has no %q:\n%s", name, want, desc)
+			}
+		}
+	}
+}
+
 // TestToolSchemasSaidByEnum (phase rf, task 1, finding 13): the
 // five attribution tools publish said_by in their input schemas —
 // required, an enum of the two values, with a field description —

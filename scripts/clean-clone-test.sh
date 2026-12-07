@@ -26,12 +26,22 @@ die() { printf 'clean-clone: %s\n' "$*" >&2; exit 1; }
 [ "$#" -eq 1 ] || die "usage: $0 <local repo path>"
 REPO=$1
 [ -d "$REPO" ] || die "not a directory: $REPO"
-git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repo: $REPO"
 command -v git >/dev/null 2>&1 || die "git is not on PATH"
 command -v go  >/dev/null 2>&1 || die "go is not on PATH"
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/memorai-clean-clone.XXXXXX") || die "mktemp failed"
 trap 'rm -rf "$TMP"' EXIT
+
+# Every git call runs hermetic (Codex #6): no global or system git
+# config (a caller's credential helper or safe.directory would leak
+# into the result) and a HOME under the temp dir, so the walk behaves
+# the same on every machine. Needs git >= 2.32 (GIT_CONFIG_GLOBAL,
+# GIT_CONFIG_NOSYSTEM).
+mkdir -p "$TMP/git-home"
+gitci() {
+  HOME="$TMP/git-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git "$@"
+}
+gitci -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repo: $REPO"
 
 # A MEMORAI_HOME the caller passed in must sit under the temp dir —
 # which nothing can, so far: anything else is a real home this test
@@ -46,7 +56,7 @@ fi
 printf 'clean-clone: temp dir %s\n' "$TMP"
 
 CLONE=$TMP/clone
-git clone --quiet "$REPO" "$CLONE" || die "git clone of $REPO failed"
+gitci clone --quiet "$REPO" "$CLONE" || die "git clone of $REPO failed"
 
 BIN=$TMP/memorai
 (cd "$CLONE" && go build -o "$BIN" ./cmd/memorai) || die "go build ./cmd/memorai failed in the clone"
@@ -58,11 +68,18 @@ MEM1=$TMP/home
 ROOTS=$TMP/roots
 mkdir -p "$MEM1" "$ROOTS"
 [ -f "$CLONE/docs/example-config.json" ] || die "the clone has no docs/example-config.json"
-sed "s|\"roots\"[[:space:]]*:[[:space:]]*\[[^]]*\]|\"roots\": [\"$ROOTS\"]|" \
+# The example config's sample private_terms are removed from the scan
+# config: they flag the example config itself, and the guard step
+# below must exit 0 (Codex #6).
+sed -e "s|\"roots\"[[:space:]]*:[[:space:]]*\[[^]]*\]|\"roots\": [\"$ROOTS\"]|" \
+    -e '/"private_terms"[[:space:]]*:/d' \
   "$CLONE/docs/example-config.json" > "$MEM1/config.json" \
   || die "writing the temp config failed"
 grep -Fq "\"roots\": [\"$ROOTS\"]" "$MEM1/config.json" \
   || die "the temp config does not point roots at $ROOTS"
+if grep -Fq '"private_terms"' "$MEM1/config.json"; then
+  die "the temp config still carries the example private_terms"
+fi
 
 export MEMORAI_HOME=$MEM1
 # Non-interactive passphrase for backup and restore: with stdin not a
@@ -103,6 +120,9 @@ grep -Fq "stored: rule cc.rule" "$O/rule" || die "rule: unexpected output"
 # the EOF.
 FIFO=$TMP/mcp-in
 mkfifo "$FIFO"
+# The polling loop below reads this file: create it before the first
+# read — the server's own redirect races the first poll (Codex #6).
+: > "$O/mcp"
 exec 9<>"$FIFO"
 printf '== mcp (memorai_rule, said_by agent)\n'
 ( cd "$CLONE" && exec 9>&- && exec "$BIN" mcp <"$FIFO" >"$O/mcp" 2>&1 ) &
@@ -163,18 +183,16 @@ fi
 grep -Fq "a synthetic note for the clean-clone walk" "$O/restored" \
   || die "restore: the note is missing from the restored store"
 
-# The guard on the clone's tracked content. The pass criterion: no
-# finding anywhere, or findings confined to docs/example-config.json
-# — the example config's own example private terms flag themselves,
-# and a private term is never suppressed (not even by
-# guard_ignore_terms). Any other line is a finding in the public tree
-# or an error, and fails the test.
+# The guard on the clone's tracked content: the scan config carries
+# no private_terms (the example's were removed above), so the pass
+# criterion is exit 0 — a secret pattern or a term anywhere in the
+# public tree fails the test (Codex #6).
 printf '== guard\n'
-(cd "$CLONE" && "$BIN" guard "$CLONE" </dev/null >"$O/guard" 2>&1) || true
-EXTRA=$(grep -v '^docs/example-config.json:' "$O/guard" | grep -v '^guard: no findings$' || true)
-if [ -n "$EXTRA" ]; then
-  printf '%s\n' "$EXTRA" >&2
-  die "guard: findings in the clone outside docs/example-config.json"
+if ! (cd "$CLONE" && "$BIN" guard "$CLONE" </dev/null >"$O/guard" 2>&1); then
+  cat "$O/guard" >&2
+  die "guard: non-zero exit"
 fi
+grep -Fq "guard: no findings" "$O/guard" \
+  || die "guard: expected no findings"
 
 printf 'CLEAN CLONE OK\n'

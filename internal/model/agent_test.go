@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -421,6 +422,65 @@ func TestAgentCodexErrorItemIsNotATool(t *testing.T) {
 	}
 }
 
+// procAlive reports whether pid is a live process (phase 6, task 8,
+// Codex #5): a zombie — exited but not yet reaped — still answers
+// kill(pid, 0) but is not alive, and the group-kill checks must not
+// count it. /bin/ps by absolute path: some of these tests point the
+// process PATH at the fake CLI and nothing else.
+func procAlive(t *testing.T, pid int) bool {
+	t.Helper()
+	if err := syscall.Kill(pid, 0); err != nil {
+		return false
+	}
+	out, err := exec.Command("/bin/ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	st := strings.TrimSpace(string(out))
+	return len(st) > 0 && st[0] != 'Z'
+}
+
+// TestProcAliveIgnoresZombies (phase 6, task 8, Codex #5): the trap
+// the raw kill(pid, 0) liveness check falls into — an exited child
+// that is not yet reaped still answers it.
+func TestProcAliveIgnoresZombies(t *testing.T) {
+	// /bin/sh by absolute path: the test binary's PATH is whatever
+	// the runner gave it; /bin/true does not exist on macOS.
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the child: %v", err)
+	}
+	pid := cmd.Process.Pid
+	// Let it exit; without a Wait the child stays a zombie in this
+	// process's table.
+	zombified := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command("/bin/ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+		if err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "Z") {
+			zombified = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !zombified {
+		cmd.Wait()
+		t.Fatalf("the child did not become a zombie within 5 s")
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("kill(pid, 0) = %v; the zombie must still answer the raw kill", err)
+	}
+	if procAlive(t, pid) {
+		t.Errorf("procAlive = true for a zombie; a zombie is not alive")
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("reap the zombie: %v", err)
+	}
+	if procAlive(t, pid) {
+		t.Errorf("procAlive = true after the reap; the process is gone")
+	}
+}
+
 // TestAgentTimeoutKillsGroup (phase 5b, task 2, review focus 2): a
 // hung CLI whose children ignore the kill — at the timeout the whole
 // process group dies (the grandchild sleep included) and the run
@@ -461,7 +521,7 @@ func TestAgentTimeoutKillsGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse the grandchild pid: %v", err)
 	}
-	if err := syscall.Kill(pid, 0); err == nil {
+	if procAlive(t, pid) {
 		t.Errorf("the grandchild (pid %d) is still alive after the timeout kill", pid)
 	}
 }

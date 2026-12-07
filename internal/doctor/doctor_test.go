@@ -749,7 +749,7 @@ func TestDoctorNoFalsePositivesOnLegitText(t *testing.T) {
 	defer d.Close()
 
 	plantRecord(t, home, "ok-1", "commit 6d1c958dc054e357e90d603856a9db50204531ce was fine")
-	plantRecord(t, home, "ok-2", "see /Users/x/Documents/Foundation/StefVanG/memorAI/internal/history/history.go")
+	plantRecord(t, home, "ok-2", "see /home/u/projects/app/internal/history/history.go")
 	plantRecord(t, home, "ok-3", "always keep the tests green before a release")
 
 	rep, err := doctor.Run(d, home, store.Config{}, time.Now())

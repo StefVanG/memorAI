@@ -274,7 +274,7 @@ func TestCleanDockerEnvValueStartingWithBracket(t *testing.T) {
 func TestCleanKeepsIdentifiersAndPaths(t *testing.T) {
 	cases := []string{
 		"run TestRestoreRefusesDeclaredSizeLargerThanData again",
-		"see /Users/xyzabc/Documents/Foundation/StefVanG/memorAI/ for it",
+		"see /home/u/projects/app/ for it",
 		"open /Users/x/Foundation/org/executor/docs/specs/2026-11-02-memorai-open-brief.md now",
 		"the key lives in github.com/StefVanG/memorai/internal/store today",
 		"it should pass TestLoadConfigReviewFallbackMinutesDefault now",
@@ -300,7 +300,7 @@ func TestCleanKeepsLegitTokens(t *testing.T) {
 	var dsum = sha256.Sum256(nil)
 	digest := hex.EncodeToString(dsum[:])
 	uuid := "550e8400-e29b-41d4-a716-446655440000"
-	path := "/Users/x/Documents/Foundation/StefVanG/memorAI/internal/history/history.go"
+	path := "/home/u/projects/app/internal/history/history.go"
 	url := "https://github.com/org/repo"
 
 	text := "commit " + commit + " and digest " + digest +

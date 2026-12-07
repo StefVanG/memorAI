@@ -7,6 +7,7 @@ package probe
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,6 +27,36 @@ func fixtureScript(t *testing.T, dir, name, body string) string {
 		t.Fatalf("write %s: %v", name, err)
 	}
 	return p
+}
+
+// procAlive reports whether pid is a live process (phase 6, task 8,
+// Codex #5): a zombie — exited but not yet reaped — still answers
+// kill(pid, 0) but is not alive, and the checks must not count it.
+func procAlive(t *testing.T, pid int) bool {
+	t.Helper()
+	if err := syscall.Kill(pid, 0); err != nil {
+		return false
+	}
+	out, err := exec.Command("/bin/ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	st := strings.TrimSpace(string(out))
+	return len(st) > 0 && st[0] != 'Z'
+}
+
+// pgidOf returns pid's process group (ps -o pgid=).
+func pgidOf(t *testing.T, pid int) int {
+	t.Helper()
+	out, err := exec.Command("/bin/ps", "-o", "pgid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		t.Fatalf("ps -o pgid= -p %d: %v", pid, err)
+	}
+	pgid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("parse the pgid of pid %d: %v", pid, err)
+	}
+	return pgid
 }
 
 // TestProbeRunsOnlyConfigured: Run executes exactly the config's
@@ -103,18 +134,32 @@ func TestProbeTimeoutAndCap(t *testing.T) {
 	}
 }
 
-// TestProbeDetachedChildDoesNotHang (Codex fix A.5): a probe script
-// that starts a child in its own process group (set -m) must not
-// hold the wait past the deadline: the deadline's group-kill misses
-// the detached child, which keeps the output pipes open — without a
-// bounded pipe wait (WaitDelay) Run would block until the child
-// dies. The run returns at its deadline plus the bound, with the
-// timeout error.
+// TestProbeDetachedChildDoesNotHang (Codex fix A.5, phase 6 task 8
+// #5): a probe script that starts a child in its own process group
+// must not hold the wait past the deadline: the deadline's group-kill
+// misses the detached child, which keeps the output pipes open —
+// without a bounded pipe wait (WaitDelay) Run would block until the
+// child dies. The run returns at its deadline plus the bound, with
+// the timeout error. The child must really be in its own process
+// group (asserted, Codex #5): set -m alone is a no-op in a
+// non-interactive script under dash, so the fixture uses setsid where
+// it exists (Linux — a background job in the script is not a group
+// leader, so setsid does not fork and $! is the child's pid) and
+// set -m where it does not (macOS).
 func TestProbeDetachedChildDoesNotHang(t *testing.T) {
 	dir := t.TempDir()
 	pidfile := filepath.Join(dir, "child.pid")
+	selffile := filepath.Join(dir, "script.pid")
 	script := fixtureScript(t, dir, "detach.sh",
-		"set -m\nsleep 30 &\necho $! > "+pidfile+"\necho \"fixture 9.9.9\"\n")
+		"echo $$ > "+selffile+"\n"+
+			"if command -v setsid >/dev/null 2>&1; then\n"+
+			"  setsid sleep 30 &\n"+
+			"else\n"+
+			"  set -m\n"+
+			"  sleep 30 &\n"+
+			"fi\n"+
+			"echo $! > "+pidfile+"\n"+
+			"echo \"fixture 9.9.9\"\n")
 	// The detached child outlives the run; kill it on the way out.
 	t.Cleanup(func() {
 		if b, err := os.ReadFile(pidfile); err == nil {
@@ -132,6 +177,33 @@ func TestProbeDetachedChildDoesNotHang(t *testing.T) {
 	}
 	if elapsed > 4*time.Second {
 		t.Fatalf("Run took %s; a detached child must not hold the wait past the deadline + the bound", elapsed)
+	}
+	// The child must really have been in its own process group: only
+	// then did the deadline's group-kill miss it, it held the output
+	// pipes open, and the bounded pipe wait (WaitDelay) is what got
+	// Run back — a child in the script's group would have been killed
+	// with it and this test would prove nothing (Codex #5).
+	cb, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatalf("read the child pid: %v", err)
+	}
+	child, err := strconv.Atoi(strings.TrimSpace(string(cb)))
+	if err != nil {
+		t.Fatalf("parse the child pid: %v", err)
+	}
+	sb, err := os.ReadFile(selffile)
+	if err != nil {
+		t.Fatalf("read the script pid: %v", err)
+	}
+	self, err := strconv.Atoi(strings.TrimSpace(string(sb)))
+	if err != nil {
+		t.Fatalf("parse the script pid: %v", err)
+	}
+	if pgid := pgidOf(t, child); pgid == self {
+		t.Errorf("the detached child (pid %d) is in the script's process group (%d); the group-kill would have reached it", child, self)
+	}
+	if !procAlive(t, child) {
+		t.Errorf("the detached child (pid %d) is not alive after the run; it held the pipes open and the bounded pipe wait must have been exercised", child)
 	}
 }
 
