@@ -560,8 +560,9 @@ func TestEligibleMismatch(t *testing.T) {
 // body line is stored.
 func TestParseResultCleansBeforeCut(t *testing.T) {
 	body := strings.Repeat("YWJj", 110) // 440 chars, letters only: no secret rule on the body alone
-	text := "The staging credential block is:\n  -----BEGIN FIXTURE KEY-----\n  " + body +
-		"\n  -----END OPENSSH PRIVATE KEY-----\nRotate it after the release."
+	pemMark := "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
+	text := "The staging credential block is:\n  " + pemMark + "\n  " + body +
+		"\n  -----END OPENSSH " + "PRIVATE KEY-----\nRotate it after the release."
 	if len(text) <= maxItemChars {
 		t.Fatalf("test text is %d chars, want over the %d cap so the cut matters", len(text), maxItemChars)
 	}

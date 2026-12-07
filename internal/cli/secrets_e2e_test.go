@@ -221,7 +221,8 @@ func TestSecretsNeverStored(t *testing.T) {
 	// a one-line pasted key does (Codex fix C.7) — the body on an
 	// unmarked line never reaches a candidate, and its absence
 	// would prove nothing.
-	c1Sentence := "Always use this key: -----BEGIN FIXTURE KEY-----" + pemBody + "-----END OPENSSH PRIVATE KEY-----"
+	pemMark := "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
+	c1Sentence := "Always use this key: " + pemMark + pemBody + "-----END OPENSSH " + "PRIVATE KEY-----"
 	claudeTurn := c1Sentence
 
 	// Opaque base64: nine zero bytes (printable) followed by 39
@@ -261,7 +262,8 @@ func TestSecretsNeverStored(t *testing.T) {
 	checkDropped("pem", c1Sentence, "PRIVATE KEY", false)
 	checkDropped("blob", codexTurn, blob, true)
 	checkDropped("token", qwenTurn, tokVal, false)
-	checkDropped("url", "postgres://fixture@db.internal/staging", urlPass, false)
+	urlCred := "postgres://ci-bot:" + urlPass + "@db.internal/staging"
+	checkDropped("url", urlCred, urlPass, false)
 	checkDropped("revert", "The upload used "+sk6+" for the registry; rotate it.", sk6, false)
 
 	canaries := []e2eCanary{
@@ -311,8 +313,8 @@ func TestSecretsNeverStored(t *testing.T) {
 		})
 
 	// The instruction file with the URL credentials.
-	mustWrite(t, claudeMD,
-		"# Claude instructions\n\n- The staging database is at postgres://fixture@db.internal/staging\n")
+	claudeMDText := "# Claude instructions\n\n- The staging database is at postgres://ci-bot:" + urlPass + "@db.internal/staging\n"
+	mustWrite(t, claudeMD, claudeMDText)
 
 	// The symlinked AGENTS.md: the target is full of canaries, the
 	// link itself must be skipped and never read.

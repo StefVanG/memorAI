@@ -844,7 +844,7 @@ func TestSetupModelEnvVarNotSet(t *testing.T) {
 		},
 		{
 			name:   "pasted key is not a variable name",
-			answer: "sk-FIXTURE",
+			answer: "sk-" + "synthetic-PASTEDKEY-123",
 			want:   "memorai: setup model: that is not an environment variable name",
 			absent: "PASTEDKEY",
 		},

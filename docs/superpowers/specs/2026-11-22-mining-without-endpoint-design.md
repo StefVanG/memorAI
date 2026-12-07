@@ -57,7 +57,7 @@ The model block gains two optional fields, `agent` and `key_command`:
 |---|---|---|
 | Claude Code 2.1.330 | `claude -p --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --no-session-persistence --disable-slash-commands --settings '{"disableAllHooks":true}' --output-format json`, prompt on stdin | `NO_TOOLS`, 1 turn; no transcript written (an empty project folder is left) |
 | Codex 0.171.0 | `codex exec --ephemeral --skip-git-repo-check --ignore-user-config --sandbox read-only --disable shell_tool --disable unified_exec --disable browser_use --disable apps -o <file> -`, prompt on stdin | `NO_TOOLS`, canary not read, no session file. **Without the `--disable` flags, read-only mode still read the canary**: read-only blocks writes, not reads |
-| Qwen Code 0.28.3 | candidates: `--max-tool-calls 0`, `--chat-recording false`, `--approval-mode plan`, `-o json`, prompt on stdin | **not yet run** (it uses the local server executor is on); must pass before it ships |
+| Qwen Code 0.28.3 | candidates: `--max-tool-calls 0`, `--chat-recording false`, `--approval-mode plan`, `-o json`, prompt on stdin | **not yet run** (it uses the local server the executor agent is on); must pass before it ships |
 
 `claude --bare` is not usable: it never reads the subscription login (help text: "OAuth and keychain are never read").
 
@@ -93,7 +93,7 @@ Tests use fake CLIs (scripts in a temp folder) and synthetic chats only.
 4. **No re-mining**: a session file whose working folder is memorAI's run folder is skipped by pass 1.
 5. **Config**: `base_url` with `agent`, and `key_env` with `key_command`, are refused at read; `key_command` failure is the fixed error and its output appears nowhere.
 6. **Setup**: with a fake server on loopback, setup picks it; with none and a fake logged-in CLI, setup picks the CLI; the written config round-trips.
-7. **Real runs** (Claude, the orchestrator): one synthetic chat through each real CLI end to end, transcript count before/after unchanged; Qwen Code only while executor is idle; `key_command` with the macOS keychain on the owner's endpoint.
+7. **Real runs** (the orchestrator agent): one synthetic chat through each real CLI end to end, transcript count before/after unchanged; Qwen Code only while the executor agent is idle; `key_command` with the macOS keychain on the owner's endpoint.
 
 ## 7. Left to the builder
 

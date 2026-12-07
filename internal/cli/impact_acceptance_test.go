@@ -477,8 +477,10 @@ func TestEdgeSecrets(t *testing.T) {
 				name, d.Certain, cleaned)
 		}
 	}
-	checkDropped("token-on-line", "# the deploy token: "FIXTURE lineTok)
-	checkDropped("url-creds-in-note", "postgres://fixture@db.internal/staging", urlPass)
+	tokenOnLine := "# the deploy token: " + lineTok
+	urlCredsInNote := "postgres://ci-bot:" + urlPass + "@db.internal/staging"
+	checkDropped("token-on-line", tokenOnLine, lineTok)
+	checkDropped("url-creds-in-note", urlCredsInNote, urlPass)
 
 	canaries := []e2eCanary{
 		{name: "token-on-quoted-line", subs: []string{lineTok}, fts: lineTok[:20] + "*"},

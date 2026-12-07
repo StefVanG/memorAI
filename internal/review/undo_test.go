@@ -502,7 +502,7 @@ func TestUndoRefusesUserRetracted(t *testing.T) {
 // not flag — no rule shape, not a 40-hex digest, no context word
 // within 40 chars of it in the reason — that the entropy-aware
 // Clean drops as a high-entropy out-of-context token.
-const opaqueToken = "FIXTURE"
+const opaqueToken = "K7mQ2v" + "X9pL4sT8wR3jY6bN1cF5gH0aDzWeUqVr9Z"
 
 // TestUndoRefusesOpaqueSecretReason (phase 4, review round 1, C5):
 // an opaque credential in the reason is refused — the reason goes

@@ -67,7 +67,7 @@ var markerOrder = []string{"rule", "decision", "correction", "note"}
 // roleLabels are the line prefixes of quoted conversations: a line
 // starting with one is the user quoting a speaker, not saying.
 var roleLabels = []string{
-	"user:", "assistant:", "claude:", "codex:", "executor:", "human:", "ai:", "system:",
+	"user:", "assistant:", "claude:", "codex:", "human:", "ai:", "system:",
 }
 
 // logPrefixes are the line prefixes of quoted logs: a level word

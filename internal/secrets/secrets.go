@@ -122,9 +122,9 @@ type Dropped struct {
 const droppedSpan = "[dropped]"
 
 // doctorScrubMarker is the span the doctor's scrub writes over a
-// removed secret: FIXTURE secrets must not import doctor
-// (doctor imports secrets), so the literal lives here too — keep the
-// two in sync if doctor changes it.
+// removed secret (see doctor.scrubMarker). secrets must not import
+// doctor (doctor imports secrets), so the literal lives here too —
+// keep the two in sync if doctor changes it.
 const doctorScrubMarker = "[removed by doctor]"
 
 type span struct {

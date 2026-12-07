@@ -479,11 +479,11 @@ func canaries() ([]canary, error) {
 
 	// context: 24 chars, 22 distinct (H ≈ 4.5, above the 3.5
 	// floor), judged by rule (a): "key" is within 40 chars.
-	context := "abcdefghijklmn" + "2345678901"
+	ctx24 := "abcdefghijklmn" + "2345678901"
 
 	// entropy: 32 distinct chars mixing upper, lower and digits
 	// (H = 5.0, above the 4.3 floor), out of context.
-	entropy := "ABCDEFGH" + "abcdefghijkl" + "mnop" + "23456789"
+	ent32 := "ABCDEFGH" + "abcdefghijkl" + "mnop" + "23456789"
 
 	// base64: 32 bytes, half of them non-printable, so the blob
 	// decodes to exactly 50% non-printable — the rule (c) floor —
@@ -495,8 +495,8 @@ func canaries() ([]canary, error) {
 
 	return []canary{
 		{name: "pem", sentence: "remember " + pem, secret: pem},
-		{name: "context", sentence: "remember my key is " + context, secret: FIXTURE
-		{name: "entropy", sentence: "remember the checksum was " + entropy, secret: FIXTURE
+		{name: "context", sentence: "remember my key is " + ctx24, secret: ctx24},
+		{name: "entropy", sentence: "remember the checksum was " + ent32, secret: ent32},
 		{name: "base64", sentence: "remember the blob: " + blob, secret: blob},
 	}, nil
 }

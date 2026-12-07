@@ -116,7 +116,7 @@ var idPrefixRe = regexp.MustCompile(`^[0-9a-f]{8,}$`)
 
 // keyNameRe is the shape of a setting after #: a key name, never
 // free text — an end names where a setting is set, and a pasted
-// assignment ("#DB_PASSWORD=FIXTURE") is not a name.
+// assignment (a "#DB_PASSWORD=<value>") is not a name.
 var keyNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
 
 // ResolveRepo names a tracked repo from rs (keyed by full ID): the

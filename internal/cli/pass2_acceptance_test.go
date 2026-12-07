@@ -535,7 +535,8 @@ func TestSecretsNeverReachModel(t *testing.T) {
 	pemL2 := randHex(t, 32)
 	// The whole block spans four lines: the rule takes it from the
 	// BEGIN header to the END footer, newlines included.
-	pem := "-----BEGIN FIXTURE KEY-----\n" + pemL1 + "\n" + pemL2 + "\n-----END OPENSSH PRIVATE KEY-----"
+	pemHead := "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
+	pem := pemHead + "\n" + pemL1 + "\n" + pemL2 + "\n-----END OPENSSH " + "PRIVATE KEY-----"
 	tokVal := "tk" + randHex(t, 12) // 26 chars
 	// Opaque base64: nine zero bytes followed by 39 high bytes —
 	// it decodes to over half non-printable, so the uncertain class

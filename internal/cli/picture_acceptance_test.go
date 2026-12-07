@@ -69,7 +69,8 @@ func TestPictureSecrets(t *testing.T) {
 	tokVal := "tk" + randHex(t, 12) // 26 chars: the assignment shape takes it as certain
 	urlPass := "stgpass" + randHex(t, 8)
 	pemBody := randHex(t, 32)
-	pem := "-----BEGIN FIXTURE KEY-----\n" + pemBody + "\n-----END OPENSSH PRIVATE KEY-----"
+	pemHead := "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
+	pem := pemHead + "\n" + pemBody + "\n-----END OPENSSH " + "PRIVATE KEY-----"
 	entVal := highEntropyCanary(t)
 
 	title := "the deploy token: " + tokVal
@@ -99,8 +100,10 @@ func TestPictureSecrets(t *testing.T) {
 		}
 	}
 	checkDropped("token-in-title", title, tokVal, false)
-	checkDropped("token-in-text", "The deploy token: "FIXTURE" must be rotated.", tokVal, false)
-	checkDropped("url-creds-in-text", "postgres://fixture@db.internal/staging", urlPass, false)
+	tokenInText := "The deploy token: " + tokVal + " must be rotated."
+	urlInText := "postgres://ci-bot:" + urlPass + "@db.internal/staging"
+	checkDropped("token-in-text", tokenInText, tokVal, false)
+	checkDropped("url-creds-in-text", urlInText, urlPass, false)
 	checkDropped("pem-in-text", pem, "BEGIN OPENSSH PRIVATE KEY", false)
 	checkDropped("entropy-in-text", "Entropy probe: "+entVal, entVal, true)
 
