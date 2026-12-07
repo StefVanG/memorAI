@@ -19,8 +19,8 @@ Most open-source agent memories store what a model *says*: an LLM extracts "fact
 
 What only memorAI does, among them:
 
-1. **Nothing is stored on an agent's word.** An agent's own idea waits in a review queue for you — or, while you are away, for the one reviewer agent you named, never on its own proposals. A rule an agent says *you* stated waits for your own confirmation. Every decision taken for you is listed in `memorai summary` and can be undone.
-2. **Evidence is memorAI's own observation.** A cited line is quoted by memorAI itself (secret-cleaned) with a fingerprint of the file, and re-checked when you read it: `ok`, `stale`, `unresolved` or `source-gone`. Freshness and truth are kept apart.
+1. **An agent's idea becomes memory only through a decision.** It waits in a review queue for you — or, while you are away, for the one reviewer agent you named, never on its own proposals — unless its category has earned autonomy (point 5), in which case it is applied and reported as done alone. A rule an agent says *you* stated always waits for your own confirmation. `memorai summary` reports what was decided for you, and `memorai undo` reverses an approval as long as its change is still the current one.
+2. **Evidence is memorAI's own observation.** A line cited from a repo file is quoted by memorAI itself (secret-cleaned) with a fingerprint of the file, and re-checked when you read it: `ok`, `stale`, `unresolved` or `source-gone`. A line cited from a chat session keeps memorAI's own quote of that session, never the agent's words. Freshness and truth are kept apart.
 3. **Drift detection.** Bind a fact to its copies in files; `memorai check` prints every copy that disagrees, with `repo:file:line`.
 4. **Supersede, never delete.** Every change is a new version with an audit event in the same transaction: what it was before, why it changed, who decided.
 5. **Earned autonomy.** A category of changes moves from "ask" to "the reviewer decides" to "applied alone" only after enough clean, aged approvals; deletions and protected files always ask, and rules ask by default.
@@ -30,12 +30,12 @@ What it is not: not a team or cloud service (one person, one machine — portabl
 
 ## Install
 
-With Go 1.27 or newer:
+With Go 1.27.3 or newer:
 
 ```sh
 git clone https://github.com/StefVanG/memorAI && cd memorAI
 go build -o memorai ./cmd/memorai
-mv memorai ~/.local/bin/     # anywhere on your PATH
+mkdir -p ~/.local/bin && mv memorai ~/.local/bin/     # anywhere on your PATH
 ```
 
 ## Quick start
@@ -69,15 +69,15 @@ memorai undo decision-40 --reason "wrong repo"
 memorai impact Dockerfile         # before a change: what it affects and inherits, and the lessons about it
 ```
 
-An example configuration with every key explained is in [`docs/example-config.json`](docs/example-config.json); the full command and configuration reference is [`docs/reference.md`](docs/reference.md).
+An example configuration is in [`docs/example-config.json`](docs/example-config.json); keys it leaves out keep their defaults. Every command and configuration key is described in [`docs/reference.md`](docs/reference.md).
 
 ## Optional: mine your chat histories
 
-`memorai backfill` reads your Claude Code, Codex and Qwen Code histories (read-only) into reviewed candidates. With a model configured — a local OpenAI-compatible server, or the agent CLI you are already logged into — `memorai mine` sends each session's secret-cleaned windows to it, one request at a time, and turns the answers into candidates: a session summary plus the decisions, lessons and notes it found, each with memorAI's own quote of the cited lines. Nothing is stored before a decision. See [`docs/reference.md`](docs/reference.md#model-optional).
+`memorai backfill` reads your Claude Code, Codex and Qwen Code histories (read-only) into review candidates and registers their sessions. Then, with a model configured — a local OpenAI-compatible server, or the agent CLI you are already logged into — `memorai mine` sends each session's secret-cleaned windows to it, one request at a time, and turns the answers into candidates: a session summary plus the decisions, lessons and notes it found, each with memorAI's own quote of the cited lines. Candidates wait in the review queue; nothing becomes memory without a decision. See [`docs/reference.md`](docs/reference.md#model-optional).
 
 ## Backup and other machines
 
-`memorai backup <file>` writes an age-encrypted bundle of the whole data home; `memorai restore <file>` installs it on another machine and re-resolves repos and evidence against the new paths. There is no recovery without the passphrase.
+`memorai backup <file>` writes an age-encrypted bundle of the store and its configuration; `memorai restore <file>` installs it on another machine and re-resolves repos and evidence against the new paths. There is no recovery without the passphrase.
 
 ## Before you publish a repo
 

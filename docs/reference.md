@@ -582,8 +582,12 @@ memorai restore --check
   data home. A home that already has a store is refused without
   `--force`; with it, the old store is first checkpointed (its WAL
   folded into the main file) and moved to `replaced-<UTC
-  timestamp>/` in the home — kept, never deleted. Close every agent
-  session that has the store open first. The home's `config.json`
+  timestamp>/` in the home — kept, never deleted. Every process that
+  opens the store holds a shared lock on `store.lock` in the data
+  home (`backup` included); a restore takes it exclusively before it
+  looks at the home, so it refuses while an agent's MCP server or
+  another memorai command has the store open: close those sessions
+  first. The home's `config.json`
   wins over the bundle's, and the report lists the differing keys.
   After the install the repos of the config roots are re-scanned and
   saved by identity at their new paths, and every stored evidence is
