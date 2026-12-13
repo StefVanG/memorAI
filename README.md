@@ -114,13 +114,16 @@ memorai init --roots ~/code,~/work # the same without asking (non-interactive): 
 
 The config stays a plain file a power user may edit: `~/.memorai/config.json`.
 
-Connect your agents. `memorai setup <agent>` prints the registration command and a startup snippet for the agent's instruction file; it never writes anything:
+Connect your agents. `memorai connect` detects which of Claude Code, Codex and Qwen Code are installed, shows exactly what it would change — the MCP registration and the session-start hook in each tool's config — and writes only after you confirm:
 
 ```sh
-memorai setup claude-code
-memorai setup codex
-memorai setup qwen-code
+memorai connect            # preview; on a terminal it asks, otherwise rerun with --yes
+memorai connect --yes      # apply: register the MCP server, install the session-start hook
+memorai connect --status   # the two checks: connected (reaches memorAI), receiving (a session got the rules)
+memorai connect --undo     # remove only memorAI's entries; your later edits stay
 ```
+
+memorAI writes outside its data home only when you confirm a `memorai connect`, plus the backup file you name: agent tool configs and a tool's global instruction file, never into your repos. Every file connect edits is backed up in the data home before the edit. `memorai setup <agent>` still prints the registration and the startup snippet for a manual setup; it never writes anything.
 
 From then on every session starts with the current rules, decisions and lessons for that repo, and the agents can record what you tell them.
 

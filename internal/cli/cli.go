@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/backup"
+	"github.com/StefVanG/memorai/internal/connect"
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/doctor"
 	"github.com/StefVanG/memorai/internal/edges"
@@ -46,6 +47,7 @@ import (
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
+	"github.com/StefVanG/memorai/internal/sightings"
 	"github.com/StefVanG/memorai/internal/store"
 	"golang.org/x/term"
 )
@@ -121,6 +123,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runMCP(rest, stdout, stderr)
 	case "setup":
 		return runSetup(rest, stdout, stderr)
+	case "connect":
+		return runConnect(rest, os.Stdin, stdout, stderr, now)
 	case "guard":
 		return runGuard(rest, stdout, stderr)
 	case "history":
@@ -279,6 +283,7 @@ Usage:
   memorai mcp
   memorai setup <agent>
   memorai setup model [--yes] [--model NAME] [--replace]
+  memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
   memorai guard <repo>
   memorai history survey
   memorai backfill [--max N]
@@ -2561,6 +2566,251 @@ func runSetup(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "\n%s\n", agent.reviewHint)
 	}
 	return 0
+}
+
+// --- connect ---
+
+// connectBuildEnv builds the connect environment: the user home for
+// the agent config paths, the data home for the backups, the running
+// binary for the registrations, and the real tool CLIs. A package
+// var so the tests run hermetically.
+var connectBuildEnv = func() (connect.Env, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return connect.Env{}, fmt.Errorf("find the user home: %v", err)
+	}
+	bin, err := executablePath()
+	if err != nil {
+		return connect.Env{}, err
+	}
+	return connect.Env{
+		Home:     home,
+		DataHome: store.Home(),
+		Bin:      bin,
+		LookPath: exec.LookPath,
+		Run:      runToolCommand,
+	}, nil
+}
+
+// connectTTY reports whether stdin is an interactive terminal: only
+// then does connect prompt for confirmation. A package var so the
+// tests pin the non-TTY path regardless of the caller's terminal.
+var connectTTY = func(stdin io.Reader) bool {
+	f, ok := stdin.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+// runToolCommand runs one agent tool CLI call — an mcp add/remove or
+// an mcp get/list query — and returns its combined output. The
+// timeout is generous: a cold Node CLI takes a few seconds.
+func runToolCommand(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("timed out after 60s: %s", strings.TrimSpace(string(out)))
+	}
+	return out, err
+}
+
+// runConnect connects the agent tools memorAI serves
+// (docs/superpowers/specs/2026-12-13-v1-design.md, goal 3): it
+// detects which supported tools are installed, shows the exact
+// changes each connection would make, applies them only after the
+// user confirms — with backups and a manifest in the data home — and
+// prints each tool's trust step, the one step only the user can
+// take. --undo removes memorAI's own entries; --status reports the
+// two checks from the sightings. This is the one command that writes
+// outside the data home, and only after confirmation.
+func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now time.Time) int {
+	fs := newFlagSet("connect", stderr)
+	yes := fs.Bool("yes", false, "apply the planned changes without asking")
+	undo := fs.Bool("undo", false, "remove memorAI's own entries for the named tools")
+	status := fs.Bool("status", false, "report each tool's connection status")
+	pos, err := parseArgs(fs, rest)
+	if err != nil {
+		return usageErr(stderr, "usage: memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]")
+	}
+	if *status && (*undo || *yes) {
+		return usageErr(stderr, "connect --status takes no tools and no --yes or --undo")
+	}
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	env, err := connectBuildEnv()
+	if err != nil {
+		return fail(err, stderr)
+	}
+	tools, err := connectTools(pos, env)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	if len(tools) == 0 {
+		if len(pos) == 0 {
+			fmt.Fprintln(stdout, "no supported agent tools found on PATH (claude, codex or qwen)")
+			return 1
+		}
+		return fail(fmt.Errorf("none of the requested tools are installed: %s", strings.Join(pos, ", ")), stderr)
+	}
+	// A named tool the user asked for must be on PATH: the plan
+	// could not tell the difference between "not registered" and
+	// "not installed".
+	for _, t := range tools {
+		if len(pos) > 0 {
+			if _, err := env.LookPath(t.Binary); err != nil {
+				return fail(fmt.Errorf("connect %s: %s not found on PATH", t.ID, t.Binary), stderr)
+			}
+		}
+	}
+	if *status {
+		return connectStatus(d, tools, stdout, stderr)
+	}
+	if *undo {
+		return connectUndo(env, tools, stdout, stderr)
+	}
+	// The plan, tool by tool: what connect would change.
+	type toolPlan struct {
+		tool connect.Tool
+		acts []connect.Action
+	}
+	var plans []toolPlan
+	any := false
+	for _, t := range tools {
+		acts, err := connect.Plan(env, t)
+		if err != nil {
+			fmt.Fprintf(stderr, "memorai: %s: %s\n", t.ID, unprefixed(err))
+			continue
+		}
+		if len(acts) == 0 {
+			fmt.Fprintf(stdout, "%s: already connected\n", t.ID)
+			continue
+		}
+		any = true
+		fmt.Fprintf(stdout, "%s:\n", t.ID)
+		for _, a := range acts {
+			fmt.Fprintf(stdout, "  %s\n", a.Describe)
+		}
+		plans = append(plans, toolPlan{tool: t, acts: acts})
+	}
+	if !any {
+		fmt.Fprintln(stdout, "already connected: nothing to do")
+		return 0
+	}
+	apply := *yes
+	if !apply {
+		if !connectTTY(stdin) {
+			// A script or a piped run cannot confirm: the plan is
+			// the answer, nothing is changed.
+			fmt.Fprintln(stdout, "nothing changed (run again with --yes to apply)")
+			return 0
+		}
+		fmt.Fprint(stdout, "Apply these changes? [y/N] ")
+		r := bufio.NewReader(stdin)
+		line, _ := r.ReadString('\n')
+		answer := strings.ToLower(strings.TrimSpace(line))
+		if answer != "y" && answer != "yes" {
+			fmt.Fprintln(stdout, "nothing changed (run again with --yes to apply)")
+			return 0
+		}
+	}
+	rc := 0
+	for _, p := range plans {
+		if err := connect.Apply(env, p.acts, now); err != nil {
+			fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(err))
+			rc = 1
+			continue // one tool's refusal does not stop the rest
+		}
+		fmt.Fprintf(stdout, "%s: connected\n", p.tool.ID)
+		if p.tool.TrustStep != "" {
+			fmt.Fprintf(stdout, "%s: %s\n", p.tool.ID, p.tool.TrustStep)
+		}
+	}
+	return rc
+}
+
+// connectTools resolves the requested tool ids to their specs; with
+// no ids it is the detection: the supported tools on PATH.
+func connectTools(pos []string, env connect.Env) ([]connect.Tool, error) {
+	known := connect.Tools()
+	if len(pos) == 0 {
+		return connect.Detect(env), nil
+	}
+	var out []connect.Tool
+	seen := map[string]bool{}
+	for _, p := range pos {
+		var found *connect.Tool
+		for i := range known {
+			if known[i].ID == p {
+				found = &known[i]
+				break
+			}
+		}
+		if found == nil {
+			return nil, fmt.Errorf("unknown tool %q (want claude-code, codex or qwen-code)", p)
+		}
+		if !seen[found.ID] {
+			seen[found.ID] = true
+			out = append(out, *found)
+		}
+	}
+	return out, nil
+}
+
+// connectStatus prints one line per tool: the two checks from the
+// sightings, the repo by its logical name.
+func connectStatus(d *db.DB, tools []connect.Tool, stdout, stderr io.Writer) int {
+	sts, err := connect.StatusOf(d, tools)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	// The repo ids become their logical names; a lookup failure
+	// keeps the raw id.
+	byID, _ := repos.Load(d)
+	for i := range sts {
+		fmt.Fprintf(stdout, "%-11s  %s · %s\n", sts[i].Tool,
+			statusCheck("connected", sts[i].Connected, byID),
+			statusCheck("receiving", sts[i].Receiving, byID))
+	}
+	return 0
+}
+
+// statusCheck is one check of a status line: the time and the repo a
+// sighting recorded, or the waiting line when it has not happened
+// yet.
+func statusCheck(label string, s *sightings.Sighting, byID map[string]repos.Repo) string {
+	if s == nil {
+		return label + ": waiting for first session"
+	}
+	where := "(global)"
+	if s.Repo != "global" {
+		name := s.Repo
+		if r, ok := byID[s.Repo]; ok {
+			name = r.Name
+		}
+		where = "(repo " + name + ")"
+	}
+	return fmt.Sprintf("%s ✓ %s %s", label, s.At.Format("2006-01-02 15:04"), where)
+}
+
+// connectUndo removes memorAI's own entries for each tool, printing
+// what was removed.
+func connectUndo(env connect.Env, tools []connect.Tool, stdout, stderr io.Writer) int {
+	rc := 0
+	for _, t := range tools {
+		lines, err := connect.Undo(env, t.ID)
+		for _, l := range lines {
+			fmt.Fprintln(stdout, l)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(err))
+			rc = 1
+		}
+	}
+	return rc
 }
 
 // --- setup model ---

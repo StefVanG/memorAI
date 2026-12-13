@@ -1,0 +1,114 @@
+// tools.go: the three tool specs connect supports, from the v1
+// survey (.ai/survey-v1.md, checked against each tool's docs and a
+// real install): the MCP registration commands, the session-start
+// hook files, the client names that identify the tools' sessions,
+// and the one trust step only the user can take.
+package connect
+
+import (
+	"os"
+	"path/filepath"
+)
+
+// serverName is the MCP server name memorAI registers under in each
+// tool.
+const serverName = "memorai"
+
+// toolSpecs is the list behind Tools(): claude-code, codex and
+// qwen-code, with the ids memorai setup uses.
+var toolSpecs = []Tool{
+	{
+		ID:                  "claude-code",
+		Binary:              "claude",
+		ClientNames:         []string{"claude-code"},
+		InjectsInstructions: true,
+		Actions: func(env Env) ([]Action, error) {
+			// The user config dir: $CLAUDE_CONFIG_DIR when set,
+			// else ~/.claude (the survey's path, resolved from the
+			// env's home so the tests stay in temp dirs).
+			dir := agentConfigDir(env, "CLAUDE_CONFIG_DIR", ".claude")
+			return []Action{
+				commandAction("claude-code",
+					"register memorai with claude: claude mcp add -s user memorai -- "+env.Bin+" mcp",
+					[]string{"claude", "mcp", "add", "-s", "user", serverName, "--", env.Bin, "mcp"},
+					[]string{"claude", "mcp", "remove", serverName, "-s", "user"}),
+				hookAction("claude-code", filepath.Join(dir, "settings.json"), "startup", "claude-code", env),
+			}, nil
+		},
+	},
+	{
+		ID:          "codex",
+		Binary:      "codex",
+		ClientNames: []string{"codex-mcp-client"},
+		TrustStep:   "open Codex and approve the memorai hook in /hooks (Codex skips new hooks until you do)",
+		Actions: func(env Env) ([]Action, error) {
+			// The config dir: $CODEX_HOME when set, else ~/.codex.
+			// The MCP entry goes through codex mcp add (TOML); the
+			// hooks file is JSON.
+			dir := agentConfigDir(env, "CODEX_HOME", ".codex")
+			return []Action{
+				commandAction("codex",
+					"register memorai with codex: codex mcp add memorai -- "+env.Bin+" mcp",
+					[]string{"codex", "mcp", "add", serverName, "--", env.Bin, "mcp"},
+					[]string{"codex", "mcp", "remove", serverName}),
+				hookAction("codex", filepath.Join(dir, "hooks.json"), "startup|resume", "codex", env),
+			}, nil
+		},
+	},
+	{
+		ID:                  "qwen-code",
+		Binary:              "qwen",
+		ClientNames:         []string{"qwen-cli-mcp-client-memorai"},
+		InjectsInstructions: true,
+		TrustStep:           "Qwen Code loads MCP servers only in folders you trust",
+		Actions: func(env Env) ([]Action, error) {
+			// The config dir: $QWEN_HOME when set, else ~/.qwen.
+			dir := agentConfigDir(env, "QWEN_HOME", ".qwen")
+			return []Action{
+				commandAction("qwen-code",
+					"register memorai with qwen: qwen mcp add memorai "+env.Bin+" mcp",
+					[]string{"qwen", "mcp", "add", serverName, env.Bin, "mcp"},
+					[]string{"qwen", "mcp", "remove", serverName}),
+				hookAction("qwen-code", filepath.Join(dir, "settings.json"), "startup", "qwen-code", env),
+			}, nil
+		},
+	},
+}
+
+// agentConfigDir resolves a tool's config directory from the env's
+// user home and the tool's own override variable, so the real run
+// and the tests both live in their own folders and never touch the
+// machine's real home.
+func agentConfigDir(env Env, override, base string) string {
+	if o := os.Getenv(override); o != "" {
+		return o
+	}
+	return filepath.Join(env.Home, base)
+}
+
+// commandAction is the MCP registration of one tool: the add call
+// and its reversal.
+func commandAction(tool, describe string, add, remove []string) Action {
+	return Action{
+		Tool:     tool,
+		Describe: describe,
+		Command:  add,
+		UndoCmd:  remove,
+	}
+}
+
+// hookAction is the session-start hook entry of one tool's config
+// file: <bin> session-start --client <client>, so the hook records a
+// receiving sighting under the client that identifies the tool.
+func hookAction(tool, file, matcher, client string, env Env) Action {
+	patch, unpatch := sessionStartPatch(file, matcher,
+		env.Bin+" session-start --client "+client,
+		"session-start --client "+client)
+	return Action{
+		Tool:     tool,
+		Describe: "add SessionStart hook to " + file,
+		File:     file,
+		Patch:    patch,
+		Unpatch:  unpatch,
+	}
+}

@@ -4,12 +4,16 @@ The complete reference: every command, the configuration keys, the approval mode
 
 ## Principles
 
-- **Read-only over the world.** memorAI never writes, commits or
-  pushes anything outside its data home — not a repo, not an agent
-  config file. A changed fact is stored, and its stale copies or
-  possible conflicts are *reported* with the exact location; only a
-  verified value marks a copy stale, an unverified one lists the
-  conflict with both sources. You or your agent fix them.
+- **Read-only over the world, with one confirmed exception.**
+  memorAI never writes, commits or pushes anything outside its data
+  home — not a repo, not an agent config file — except when you
+  confirm a `memorai connect`: it edits the agent tool configs and a
+  tool's global instruction file, shows every change before asking,
+  and backs up each file in the data home first. A changed fact is
+  stored, and its stale copies or possible conflicts are *reported*
+  with the exact location; only a verified value marks a copy stale,
+  an unverified one lists the conflict with both sources. You or your
+  agent fix them.
 - **Supersede, never delete.** A changed fact is a new row; the old
   row is kept as `superseded`. Every change and its audit event commit
   in one transaction.
@@ -143,6 +147,7 @@ memorai unattended [until <HH:MM> | off]
 memorai session-start
 memorai mcp
 memorai setup <agent>
+memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
 memorai guard <repo>
 memorai history survey
 memorai backfill [--max N]
@@ -1251,7 +1256,9 @@ first message.
 the registration for that agent — the `mcp add` command with the
 absolute path of the running binary, symlinks resolved — and the
 startup snippet for its global instruction file; it prints, never
-writes. For example, for Qwen Code:
+writes (for a manual setup — `memorai connect`, below, does the
+same with a preview, confirmation, backup and undo). For example,
+for Qwen Code:
 
 ```sh
 qwen mcp add -s user memorai /path/to/memorai mcp
@@ -1264,7 +1271,80 @@ directory's scopes (the current rules, decisions and lessons, what
 the reviewer agent decided for you, the two pending counts), then
 the drift count, in at most 40 lines. It never fails a session: any
 error is one line on stdout and the exit code stays 0, so register
-it as a session-start hook as plain stdout.
+it as a session-start hook as plain stdout. The `--client <name>`
+flag records a receiving sighting for that client and the working
+directory's repo; `memorai connect` registers the hook with the
+right client for each tool, so the sighting says which agent's
+session received the rules.
+
+## Connect
+
+`memorai connect` wires memorAI into the agent tools you run — the
+one command that writes outside the data home, and only after
+confirmation:
+
+```sh
+memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
+```
+
+Without tool names it detects which of the three supported tools are
+installed (their CLI on PATH). For each tool it plans the changes:
+
+- the MCP registration, through the tool's own CLI: `claude mcp add
+  -s user memorai -- <bin> mcp`, `codex mcp add memorai -- <bin>
+  mcp` or `qwen mcp add memorai <bin> mcp` (`<bin>` is the running
+  memorai binary, symlinks resolved);
+- a session-start hook in the tool's config file —
+  `~/.claude/settings.json`, `~/.codex/hooks.json` or
+  `~/.qwen/settings.json`, each under its own override
+  `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME` or `$QWEN_HOME` when set: a
+  `hooks.SessionStart` entry running `<bin> session-start --client
+  <tool>`, so every session of that tool records a receiving
+  sighting.
+
+It shows the planned actions first. On a terminal it asks
+`Apply these changes? [y/N]`; without a terminal and without
+`--yes` it prints the plan and `nothing changed (run again with
+--yes to apply)`, and exits 0. After confirmation it applies tool by
+tool: a file that is not valid JSON or is a symlink is refused with
+the reason and left untouched, and the remaining tools still run.
+Before editing a file it backs it up in
+`$MEMORAI_HOME/connect-backups/<tool>/<utc timestamp>/` and writes a
+manifest of what it applied, after every action — so a partially
+applied run is still undoable. A second run plans nothing and
+prints `already connected`: no duplicate hook or registration.
+
+A hook from before connect (a `memorai session-start` command
+without `--client`) counts as present: connect replaces it with the
+`--client` form in place, never adds a second entry.
+
+`memorai connect --undo` removes only memorAI's own entries: it
+runs each registration's undo command and unpatches each file —
+keys and hooks the user or the tool added after the connect stay.
+It works from the latest manifest, so it undoes the last connect of
+a tool, not the history.
+
+`memorai connect --status` reports the two checks per tool, from
+the sightings memorAI records locally at the moment they happen
+(never a model call):
+
+```
+claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting for first session
+```
+
+- **connected**: the tool reached memorAI's MCP server (its
+  initialize client name) or its hook ran (`--client`).
+- **receiving**: a session of that tool, in a registered repo,
+  received that repo's rules at start — the session-start hook, or
+  the MCP startup call. For a tool whose client puts the MCP server
+  instructions into the model context (Claude Code, Qwen Code), the
+  connected sighting also counts: the initialize reply already
+  carried the repo's rules.
+
+Until the first such session the check prints `waiting for first
+session`. connect never writes another tool's trust or consent
+state; after applying it prints the one step only the user can take
+(Codex: approve the hook in `/hooks`; Qwen Code: trust the folder).
 
 ## Publishing guard
 
