@@ -2670,7 +2670,7 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 		return connectStatus(d, tools, stdout, stderr)
 	}
 	if *undo {
-		return connectUndo(env, tools, stdout, stderr)
+		return connectUndo(env, tools, stdout, stderr, now)
 	}
 	// The plan, tool by tool: what connect would change.
 	type toolPlan struct {
@@ -2797,11 +2797,12 @@ func statusCheck(label string, s *sightings.Sighting, byID map[string]repos.Repo
 }
 
 // connectUndo removes memorAI's own entries for each tool, printing
-// what was removed.
-func connectUndo(env connect.Env, tools []connect.Tool, stdout, stderr io.Writer) int {
+// what was removed. The run's now names the undo's backup folder, so
+// a same-second connect and undo never collide.
+func connectUndo(env connect.Env, tools []connect.Tool, stdout, stderr io.Writer, now time.Time) int {
 	rc := 0
 	for _, t := range tools {
-		lines, err := connect.Undo(env, t.ID)
+		lines, err := connect.Undo(env, t.ID, now)
 		for _, l := range lines {
 			fmt.Fprintln(stdout, l)
 		}

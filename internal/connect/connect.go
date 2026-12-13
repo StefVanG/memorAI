@@ -39,17 +39,22 @@ type Env struct {
 
 // Action is one unit of a connection: either a tool CLI call (the
 // MCP registration — Command — and its reversal UndoCmd) or a file
-// patch (File, with Patch adding memorAI's entry and Unpatch
-// removing it). A Patch must be idempotent: applying it to a file
-// that already carries the entry leaves the file unchanged.
+// patch (File, with Patch adding memorAI's entry, Unpatch removing it
+// and Restore putting back a hook it upgraded). A Patch must be
+// idempotent: applying it to a file that already carries the entry
+// leaves the file unchanged. HookCommand names the session-start
+// command a file action installs; Apply uses it to record the older
+// command it upgraded, so undo can restore it.
 type Action struct {
-	Tool     string
-	Describe string // one line shown to the user before confirmation
-	Command  []string
-	File     string
-	Patch    func(old []byte) (new []byte, err error)
-	Unpatch  func(cur []byte) (new []byte, err error)
-	UndoCmd  []string
+	Tool        string
+	Describe    string // one line shown to the user before confirmation
+	Command     []string
+	File        string
+	Patch       func(old []byte) (new []byte, err error)
+	Unpatch     func(cur []byte) (new []byte, err error)
+	Restore     func(cur []byte, old string) (new []byte, err error)
+	HookCommand string
+	UndoCmd     []string
 }
 
 // Tool is one supported agent tool: how to find it on PATH (Binary),
@@ -156,13 +161,17 @@ func Apply(env Env, acts []Action, now time.Time) error {
 		return nil
 	}
 	tool := acts[0].Tool
-	dir := filepath.Join(env.DataHome, "connect-backups", tool,
-		now.UTC().Format(backupTimeFormat))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	base := filepath.Join(env.DataHome, "connect-backups", tool)
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return fmt.Errorf("%s: %v", tool, err)
+	}
+	dir, err := newBackupDir(base, now.UTC().Format(backupTimeFormat))
+	if err != nil {
 		return fmt.Errorf("%s: %v", tool, err)
 	}
 	var applied []manifestAction
 	for _, a := range acts {
+		replaced := ""
 		if a.File != "" {
 			cur, err := readExistingFile(a.File)
 			if err != nil {
@@ -172,6 +181,12 @@ func Apply(env Env, acts []Action, now time.Time) error {
 				if err := writeAtomic(filepath.Join(dir, filepath.Base(a.File)), cur, 0o600); err != nil {
 					return applyErr(tool, applied, len(acts), err)
 				}
+			}
+			// Detect the upgrade before patching: the older memorAI
+			// command the patch will replace in place, so undo can
+			// restore it.
+			if a.HookCommand != "" {
+				replaced = upgradedCommand(cur, a.HookCommand)
 			}
 			neu, err := a.Patch(cur)
 			if err != nil {
@@ -198,6 +213,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 			Command:  a.Command,
 			UndoCmd:  a.UndoCmd,
 			File:     a.File,
+			Replaced: replaced,
 		})
 		if err := writeAtomic(filepath.Join(dir, "manifest.json"),
 			manifestJSON(tool, now, applied), 0o600); err != nil {
@@ -217,12 +233,19 @@ func applyErr(tool string, applied []manifestAction, total int, err error) error
 
 // Undo reverses the latest connect of toolID from its manifest: each
 // file patch is undone with the tool's Unpatch (memorAI's own entry
-// only; later edits by the user or the tool stay), each registration
-// with its undo command. Files are backed up before the undo edit,
-// like the connect itself. It returns one line per action describing
-// what was removed, and the first error when any action did not go
-// through.
-func Undo(env Env, toolID string) ([]string, error) {
+// only; later edits by the user or the tool stay) — or, when connect
+// upgraded an older memorAI hook, with Restore, which puts that old
+// command back in place of the --client one — and each registration
+// with its undo command. A registration the tool no longer has is
+// reported already removed, not run and not failed, so a repeat undo
+// is a no-op. Files are backed up before the undo edit, like the
+// connect itself, into a folder that never reuses the connect's own
+// (newBackupDir). On a clean undo the manifest is renamed to
+// manifest.undone.json, so the next --undo says nothing to undo; a
+// failed one keeps manifest.json so the user can retry. It returns one
+// line per action describing what was removed, and the first error
+// when any action did not go through.
+func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 	base := filepath.Join(env.DataHome, "connect-backups", toolID)
 	entries, err := os.ReadDir(base)
 	if err != nil {
@@ -233,7 +256,8 @@ func Undo(env Env, toolID string) ([]string, error) {
 	}
 	// Folder names are UTC timestamps and ReadDir sorts them: the
 	// last one with a manifest is the newest connect. Undo's own
-	// backup folders carry no manifest and are skipped.
+	// backup folders and undone connects (manifest.undone.json)
+	// carry no manifest.json and are skipped.
 	var latest string
 	for _, e := range entries {
 		if e.IsDir() {
@@ -266,6 +290,7 @@ func Undo(env Env, toolID string) ([]string, error) {
 	var lines []string
 	var firstErr error
 	backupDir := ""
+	stamp := now.UTC().Format(backupTimeFormat)
 	fail := func(line string, err error) {
 		lines = append(lines, line)
 		if firstErr == nil {
@@ -290,8 +315,8 @@ func Undo(env Env, toolID string) ([]string, error) {
 				continue
 			}
 			if backupDir == "" {
-				backupDir = filepath.Join(base, time.Now().UTC().Format(backupTimeFormat))
-				if err := os.MkdirAll(backupDir, 0o700); err != nil {
+				backupDir, err = newBackupDir(base, stamp)
+				if err != nil {
 					fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
 					continue
 				}
@@ -300,7 +325,14 @@ func Undo(env Env, toolID string) ([]string, error) {
 				fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
 				continue
 			}
-			neu, err := a.Unpatch(cur)
+			// A hook connect upgraded is restored to its old command,
+			// not deleted; a fresh entry is removed.
+			var neu []byte
+			if ma.Replaced != "" && a.Restore != nil {
+				neu, err = a.Restore(cur, ma.Replaced)
+			} else {
+				neu, err = a.Unpatch(cur)
+			}
 			if err != nil {
 				fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
 				continue
@@ -317,6 +349,18 @@ func Undo(env Env, toolID string) ([]string, error) {
 			continue
 		}
 		if ma.Command != nil && ma.UndoCmd != nil {
+			// The tool's own CLI is the source of truth: when the
+			// registration is already gone, the remove is a no-op, not
+			// a failure.
+			reg, err := registrationQuery(env, tool)
+			if err != nil {
+				fail(fmt.Sprintf("%s: not removed: %v", ma.Describe, err), err)
+				continue
+			}
+			if !reg {
+				lines = append(lines, ma.Describe+": already removed")
+				continue
+			}
 			out, err := env.Run(ma.UndoCmd[0], ma.UndoCmd[1:]...)
 			if err != nil {
 				fail(fmt.Sprintf("%s: not removed: %s failed: %v: %s", ma.Describe,
@@ -324,6 +368,14 @@ func Undo(env Env, toolID string) ([]string, error) {
 				continue
 			}
 			lines = append(lines, ma.Describe+": removed")
+		}
+	}
+	// A clean undo marks the connect done; a failed one keeps the
+	// manifest so the user can retry.
+	if firstErr == nil {
+		if err := os.Rename(filepath.Join(base, latest, "manifest.json"),
+			filepath.Join(base, latest, "manifest.undone.json")); err != nil {
+			return lines, fmt.Errorf("%s: %v", toolID, err)
 		}
 	}
 	return lines, firstErr
@@ -394,12 +446,40 @@ func StatusOf(d *db.DB, tools []Tool) ([]Status, error) {
 // the folders sort chronologically.
 const backupTimeFormat = "20060102T150405Z0700"
 
+// newBackupDir creates a unique backup folder under base for the given
+// UTC stamp: it takes stamp, then stamp-2 … stamp-9, so a connect and
+// an undo in the same second — or two connects in one second — never
+// write into the same folder and clobber each other's backups. It
+// fails once all nine names are taken. It uses Mkdir, not MkdirAll:
+// base must already exist, and a stray parent would hide that.
+func newBackupDir(base, stamp string) (string, error) {
+	for i := 1; i <= 9; i++ {
+		name := stamp
+		if i > 1 {
+			name = fmt.Sprintf("%s-%d", stamp, i)
+		}
+		dir := filepath.Join(base, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", err
+		}
+		return dir, nil
+	}
+	return "", fmt.Errorf("backup folder %s already exists in all nine forms", stamp)
+}
+
 // manifestAction is one applied action in the connect manifest.
+// Replaced records the older memorAI hook command a file action
+// upgraded in place, so undo restores it instead of deleting it; it is
+// empty when the action added a fresh entry.
 type manifestAction struct {
 	Describe string   `json:"describe"`
 	Command  []string `json:"command,omitempty"`
 	UndoCmd  []string `json:"undo_command,omitempty"`
 	File     string   `json:"file,omitempty"`
+	Replaced string   `json:"replaced,omitempty"`
 }
 
 // manifestJSON is the manifest of one connect run, written after
@@ -478,19 +558,20 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(name, path)
 }
 
-// jsonDoc decodes a tool settings file into a generic document. A
-// missing file (nil) is an empty document: connect creates the file.
-// Anything that is not a JSON object is refused: a file that is not
-// valid JSON is never written.
-func jsonDoc(old []byte) (map[string]any, error) {
+// jsonDoc decodes a tool settings file into an order-preserving
+// document. A missing or empty file (nil) is an empty document:
+// connect creates the file. Anything that is not a JSON object is
+// refused: a file that is not valid JSON is never written.
+func jsonDoc(old []byte) (*jobj, error) {
 	if len(bytes.TrimSpace(old)) == 0 {
-		return map[string]any{}, nil
+		return &jobj{}, nil
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(old, &doc); err != nil {
+	v, err := parseJSON(old)
+	if err != nil {
 		return nil, fmt.Errorf("invalid JSON (%v)", err)
 	}
-	if doc == nil {
+	doc, ok := v.(*jobj)
+	if !ok {
 		return nil, fmt.Errorf("the top level is not a JSON object")
 	}
 	return doc, nil
@@ -507,26 +588,32 @@ func memoraiHook(command string) bool {
 // memorAI hook (present) or an older memorAI hook form (oldForm):
 // the plan replaces the old form as one action and never adds a
 // second entry.
-func hookState(doc map[string]any, newCommand string) (present, oldForm bool) {
-	hooks, _ := doc["hooks"].(map[string]any)
-	if hooks == nil {
+func hookState(doc *jobj, newCommand string) (present, oldForm bool) {
+	hooksObj, _ := doc.get("hooks").(*jobj)
+	if hooksObj == nil {
 		return false, false
 	}
-	list, _ := hooks["SessionStart"].([]any)
-	for _, e := range list {
-		entry, ok := e.(map[string]any)
+	listArr, _ := hooksObj.get("SessionStart").(*jarr)
+	if listArr == nil {
+		return false, false
+	}
+	for _, e := range listArr.items {
+		entry, ok := e.(*jobj)
 		if !ok {
 			continue
 		}
-		inner, _ := entry["hooks"].([]any)
-		for _, h := range inner {
-			hook, ok := h.(map[string]any)
+		innerArr, _ := entry.get("hooks").(*jarr)
+		if innerArr == nil {
+			continue
+		}
+		for _, h := range innerArr.items {
+			hook, ok := h.(*jobj)
 			if !ok {
 				continue
 			}
-			cmd, _ := hook["command"].(string)
-			if memoraiHook(cmd) {
-				if cmd == newCommand {
+			cmd, _ := hook.get("command").(jstr)
+			if memoraiHook(cmd.s) {
+				if cmd.s == newCommand {
 					present = true
 				} else {
 					oldForm = true
@@ -537,122 +624,230 @@ func hookState(doc map[string]any, newCommand string) (present, oldForm bool) {
 	return present, oldForm
 }
 
-// sessionStartPatch builds the Patch/Unpatch pair for one tool's
-// session-start hook file. The hook is one entry of the file's
+// oldMemoraiCommand returns the command of an older memorAI hook the
+// document carries (one that names memorai session-start but is not
+// the current command), or "" when it does not: the patch upgrades it
+// in place, and undo must restore exactly that command.
+func oldMemoraiCommand(doc *jobj, command string) string {
+	hooksObj, _ := doc.get("hooks").(*jobj)
+	if hooksObj == nil {
+		return ""
+	}
+	listArr, _ := hooksObj.get("SessionStart").(*jarr)
+	if listArr == nil {
+		return ""
+	}
+	for _, e := range listArr.items {
+		entry, ok := e.(*jobj)
+		if !ok {
+			continue
+		}
+		innerArr, _ := entry.get("hooks").(*jarr)
+		if innerArr == nil {
+			continue
+		}
+		for _, h := range innerArr.items {
+			hook, ok := h.(*jobj)
+			if !ok {
+				continue
+			}
+			cmd, _ := hook.get("command").(jstr)
+			if memoraiHook(cmd.s) && cmd.s != command {
+				return cmd.s
+			}
+		}
+	}
+	return ""
+}
+
+// upgradedCommand reports the older memorAI session-start command cur
+// carries, which the patch will upgrade in place, or "" when cur
+// does not carry one (the patch adds a fresh entry).
+func upgradedCommand(cur []byte, command string) string {
+	doc, err := jsonDoc(cur)
+	if err != nil {
+		return ""
+	}
+	return oldMemoraiCommand(doc, command)
+}
+
+// sessionStartPatch builds the Patch/Unpatch/Restore triple for one
+// tool's session-start hook file. The hook is one entry of the file's
 // hooks.SessionStart list. Patch adds the entry — or, when the file
 // carries an older memorAI hook form, replaces its command in place,
 // keeping the entry's matcher and any other commands — and is
-// idempotent. Unpatch removes only the entries whose command carries
+// idempotent. Unpatch removes only the hooks whose command carries
 // the tool's --client suffix, and nothing else; an emptied entry or
-// list is dropped. The JSON is decoded into a generic document, only
-// hooks.SessionStart is touched, and it is re-encoded with two-space
-// indent: the key order may change, the backup holds the original.
+// list is dropped. Restore puts back an old command in place of the
+// --client one, for a hook connect upgraded. Only hooks.SessionStart
+// is touched, and the edit is order-preserving: a file in the tools'
+// two-space form changes only inside that list, byte for byte — key
+// order, number text, string text and the trailing newline stay.
 func sessionStartPatch(file, matcher, command, clientSuffix string) (
 	patch func(old []byte) ([]byte, error),
 	unpatch func(cur []byte) ([]byte, error),
+	restore func(cur []byte, old string) ([]byte, error),
 ) {
+	// sessionStartList finds (creating them, appended at the end of
+	// their parent) the file's hooks object and its SessionStart
+	// array, so the callers edit the real nodes in place.
+	sessionStartList := func(doc *jobj) *jarr {
+		hooksObj, _ := doc.get("hooks").(*jobj)
+		if hooksObj == nil {
+			hooksObj = &jobj{}
+			doc.set("hooks", hooksObj)
+		}
+		listArr, _ := hooksObj.get("SessionStart").(*jarr)
+		if listArr == nil {
+			listArr = &jarr{}
+			hooksObj.set("SessionStart", listArr)
+		}
+		return listArr
+	}
 	patch = func(old []byte) ([]byte, error) {
 		doc, err := jsonDoc(old)
 		if err != nil {
 			return nil, fmt.Errorf("not edited: %s: %v", file, err)
 		}
-		hooks, _ := doc["hooks"].(map[string]any)
-		if hooks == nil {
-			hooks = map[string]any{}
-			doc["hooks"] = hooks
-		}
-		list, _ := hooks["SessionStart"].([]any)
+		list := sessionStartList(doc)
 		present := false
-		for _, e := range list {
-			entry, ok := e.(map[string]any)
+		for _, e := range list.items {
+			entry, ok := e.(*jobj)
 			if !ok {
 				continue
 			}
-			inner, _ := entry["hooks"].([]any)
-			for _, h := range inner {
-				hook, ok := h.(map[string]any)
+			innerArr, _ := entry.get("hooks").(*jarr)
+			if innerArr == nil {
+				continue
+			}
+			for _, h := range innerArr.items {
+				hook, ok := h.(*jobj)
 				if !ok {
 					continue
 				}
-				cmd, _ := hook["command"].(string)
-				if memoraiHook(cmd) {
-					if cmd != command {
-						hook["command"] = command
+				cmd, _ := hook.get("command").(jstr)
+				if memoraiHook(cmd.s) {
+					if cmd.s != command {
+						hook.set("command", jstr{s: command})
 					}
 					present = true
 				}
 			}
 		}
 		if !present {
-			list = append(list, map[string]any{
-				"matcher": matcher,
-				"hooks": []any{
-					map[string]any{"type": "command", "command": command},
-				},
-			})
+			// A fresh entry: matcher first, then hooks; the hook is
+			// type first, then command.
+			list.items = append(list.items, &jobj{pairs: []jkv{
+				{key: "matcher", v: jstr{s: matcher}},
+				{key: "hooks", v: &jarr{items: []jval{
+					&jobj{pairs: []jkv{
+						{key: "type", v: jstr{s: "command"}},
+						{key: "command", v: jstr{s: command}},
+					}},
+				}}},
+			}})
 		}
-		hooks["SessionStart"] = list
-		return encodeDoc(file, doc)
+		return encodeOrdered(file, doc, old)
 	}
 	unpatch = func(cur []byte) ([]byte, error) {
 		doc, err := jsonDoc(cur)
 		if err != nil {
 			return nil, fmt.Errorf("not edited: %s: %v", file, err)
 		}
-		hooks, _ := doc["hooks"].(map[string]any)
-		if hooks == nil {
-			return encodeDoc(file, doc)
+		hooksObj, _ := doc.get("hooks").(*jobj)
+		if hooksObj == nil {
+			return encodeOrdered(file, doc, cur)
 		}
-		list, ok := hooks["SessionStart"].([]any)
+		listArr, ok := hooksObj.get("SessionStart").(*jarr)
 		if !ok {
-			return encodeDoc(file, doc)
+			return encodeOrdered(file, doc, cur)
 		}
-		var kept []any
-		for _, e := range list {
-			entry, isEntry := e.(map[string]any)
+		var kept []jval
+		for _, e := range listArr.items {
+			entry, isEntry := e.(*jobj)
 			if !isEntry {
 				kept = append(kept, e)
 				continue
 			}
-			inner, _ := entry["hooks"].([]any)
-			var keptInner []any
-			for _, h := range inner {
-				hook, isHook := h.(map[string]any)
-				if isHook {
-					cmd, _ := hook["command"].(string)
-					if strings.Contains(cmd, clientSuffix) {
-						continue
+			innerArr, _ := entry.get("hooks").(*jarr)
+			var keptInner []jval
+			if innerArr != nil {
+				for _, h := range innerArr.items {
+					hook, isHook := h.(*jobj)
+					if isHook {
+						cmd, _ := hook.get("command").(jstr)
+						if strings.Contains(cmd.s, clientSuffix) {
+							continue
+						}
 					}
+					keptInner = append(keptInner, h)
 				}
-				keptInner = append(keptInner, h)
 			}
 			if len(keptInner) == 0 {
 				continue // an emptied entry is dropped
 			}
-			entry["hooks"] = keptInner
+			entry.set("hooks", &jarr{items: keptInner})
 			kept = append(kept, entry)
 		}
 		if len(kept) == 0 {
-			delete(hooks, "SessionStart")
+			hooksObj.remove("SessionStart")
 		} else {
-			hooks["SessionStart"] = kept
+			hooksObj.set("SessionStart", &jarr{items: kept})
 		}
-		if len(hooks) == 0 {
-			delete(doc, "hooks")
+		if hooksObj.empty() {
+			doc.remove("hooks")
 		}
-		return encodeDoc(file, doc)
+		return encodeOrdered(file, doc, cur)
 	}
-	return patch, unpatch
+	restore = func(cur []byte, old string) ([]byte, error) {
+		doc, err := jsonDoc(cur)
+		if err != nil {
+			return nil, fmt.Errorf("not edited: %s: %v", file, err)
+		}
+		hooksObj, _ := doc.get("hooks").(*jobj)
+		if hooksObj == nil {
+			return encodeOrdered(file, doc, cur)
+		}
+		listArr, _ := hooksObj.get("SessionStart").(*jarr)
+		if listArr == nil {
+			return encodeOrdered(file, doc, cur)
+		}
+		for _, e := range listArr.items {
+			entry, ok := e.(*jobj)
+			if !ok {
+				continue
+			}
+			innerArr, _ := entry.get("hooks").(*jarr)
+			if innerArr == nil {
+				continue
+			}
+			for _, h := range innerArr.items {
+				hook, ok := h.(*jobj)
+				if !ok {
+					continue
+				}
+				cmd, _ := hook.get("command").(jstr)
+				if cmd.s == command {
+					hook.set("command", jstr{s: old})
+				}
+			}
+		}
+		return encodeOrdered(file, doc, cur)
+	}
+	return patch, unpatch, restore
 }
 
-// encodeDoc re-encodes the document with two-space indent and a
-// trailing newline, the shape the tool configs use.
-func encodeDoc(file string, doc map[string]any) ([]byte, error) {
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("not edited: %s: %v", file, err)
+// encodeOrdered re-encodes the document in the tools' two-space form
+// and keeps the original's trailing newline: a newline is added only
+// when the original had one, or when the file is new (old is nil).
+func encodeOrdered(file string, doc *jobj, old []byte) ([]byte, error) {
+	var sb strings.Builder
+	doc.encode(&sb, 0)
+	out := []byte(sb.String())
+	if old == nil || bytes.HasSuffix(old, []byte("\n")) {
+		out = append(out, '\n')
 	}
-	return append(data, '\n'), nil
+	return out, nil
 }
 
 // InstructionBlock returns the Patch and Unpatch of the memorAI

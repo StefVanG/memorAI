@@ -101,14 +101,16 @@ func commandAction(tool, describe string, add, remove []string) Action {
 // file: <bin> session-start --client <client>, so the hook records a
 // receiving sighting under the client that identifies the tool.
 func hookAction(tool, file, matcher, client string, env Env) Action {
-	patch, unpatch := sessionStartPatch(file, matcher,
-		env.Bin+" session-start --client "+client,
-		"session-start --client "+client)
+	command := env.Bin + " session-start --client " + client
+	patch, unpatch, restore := sessionStartPatch(file, matcher,
+		command, "session-start --client "+client)
 	return Action{
-		Tool:     tool,
-		Describe: "add SessionStart hook to " + file,
-		File:     file,
-		Patch:    patch,
-		Unpatch:  unpatch,
+		Tool:        tool,
+		Describe:    "add SessionStart hook to " + file,
+		File:        file,
+		Patch:       patch,
+		Unpatch:     unpatch,
+		Restore:     restore,
+		HookCommand: command,
 	}
 }

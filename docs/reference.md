@@ -1312,7 +1312,11 @@ Before editing a file it backs it up in
 `$MEMORAI_HOME/connect-backups/<tool>/<utc timestamp>/` and writes a
 manifest of what it applied, after every action — so a partially
 applied run is still undoable. A second run plans nothing and
-prints `already connected`: no duplicate hook or registration.
+prints `already connected`: no duplicate hook or registration. The
+edit is order-preserving: a settings file keeps its key order, its
+number and string text and its trailing newline everywhere except
+inside `hooks.SessionStart` — a file in another indent style is
+re-indented to the two-space form, and the backup holds the original.
 
 A hook from before connect (a `memorai session-start` command
 without `--client`) counts as present: connect replaces it with the
@@ -1320,9 +1324,14 @@ without `--client`) counts as present: connect replaces it with the
 
 `memorai connect --undo` removes only memorAI's own entries: it
 runs each registration's undo command and unpatches each file —
-keys and hooks the user or the tool added after the connect stay.
-It works from the latest manifest, so it undoes the last connect of
-a tool, not the history.
+keys and hooks the user or the tool added after the connect stay. A
+hook connect upgraded (a pre-v1 `memorai session-start` without
+`--client`) is put back to its old command, not deleted. Undo is
+safe to repeat: a registration the tool no longer has is reported
+`already removed`, and a clean undo marks its manifest done, so the
+next `--undo` prints `nothing to undo` and exits 0; a failed undo
+keeps its manifest, so you can retry. It works from the latest
+manifest, so it undoes the last connect of a tool, not the history.
 
 `memorai connect --status` reports the two checks per tool, from
 the sightings memorAI records locally at the moment they happen

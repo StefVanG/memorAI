@@ -190,6 +190,36 @@ func hookCommands(t *testing.T, doc map[string]any) []string {
 	return out
 }
 
+// hookCommandsSoft is hookCommands without the fatal: it returns nil
+// when the document has no hooks at all, as after a clean undo drops
+// the key.
+func hookCommandsSoft(t *testing.T, doc map[string]any) []string {
+	t.Helper()
+	hooks, _ := doc["hooks"].(map[string]any)
+	if hooks == nil {
+		return nil
+	}
+	list, _ := hooks["SessionStart"].([]any)
+	var out []string
+	for _, e := range list {
+		entry, _ := e.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		inner, _ := entry["hooks"].([]any)
+		for _, h := range inner {
+			hook, _ := h.(map[string]any)
+			if hook == nil {
+				continue
+			}
+			if cmd, ok := hook["command"].(string); ok {
+				out = append(out, cmd)
+			}
+		}
+	}
+	return out
+}
+
 // backupDir is the newest connect-backups/<tool>/<ts>/ folder.
 func backupDir(t *testing.T, f *testEnv, tool string) string {
 	t.Helper()
@@ -373,7 +403,8 @@ func TestUndoKeepsLaterUserChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if err := connect.Apply(f.env(), acts, time.Now()); err != nil {
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
 
@@ -394,7 +425,7 @@ func TestUndoKeepsLaterUserChanges(t *testing.T) {
 	}
 	mustSeed(t, settings, string(neu)+"\n")
 
-	lines, err := connect.Undo(f.env(), "claude-code")
+	lines, err := connect.Undo(f.env(), "claude-code", now)
 	if err != nil {
 		t.Fatalf("Undo: %v (lines: %q)", err, lines)
 	}
@@ -583,5 +614,370 @@ func TestStatusFromSightings(t *testing.T) {
 	}
 	if sts[2].Receiving == nil || sts[2].Receiving.Repo != "r3" {
 		t.Errorf("qwen-code Receiving = %v, want the connected r3 sighting (instructions injected)", sts[2].Receiving)
+	}
+}
+
+// mustRead reads a file, failing the test on any error.
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return b
+}
+
+// manifestActionForTest is the manifest shape the tests read back,
+// including the replaced field that records an upgraded hook.
+type manifestActionForTest struct {
+	Describe string   `json:"describe"`
+	Command  []string `json:"command"`
+	UndoCmd  []string `json:"undo_command"`
+	File     string   `json:"file"`
+	Replaced string   `json:"replaced"`
+}
+
+// mustReadManifest reads the newest connect manifest's actions.
+func mustReadManifest(t *testing.T, f *testEnv, tool string) []manifestActionForTest {
+	t.Helper()
+	data := mustRead(t, filepath.Join(backupDir(t, f, tool), "manifest.json"))
+	var m struct {
+		Tool    string                  `json:"tool"`
+		Actions []manifestActionForTest `json:"actions"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("the manifest is not valid JSON: %v\n%s", err, data)
+	}
+	return m.Actions
+}
+
+// orderFixture is a settings file in the tools' two-space form: an
+// out-of-alphabetical key order, a number with a literal decimal
+// (1.0), an empty object, an empty array and a string carrying the
+// characters Go's HTML escaping would mangle (& and >).
+const orderFixture = `{
+  "zeta": {
+    "cmd": "a && b > c"
+  },
+  "price": 1.0,
+  "empty": {},
+  "list": [],
+  "alpha": true
+}
+`
+
+// TestPatchKeepsFileOrderAndText pins the order-preserving edit: a
+// file in the two-space form changes only inside hooks.SessionStart —
+// the key order, the number text (1.0 stays 1.0), the string text
+// (& and > are not HTML-escaped) and the trailing newline all come
+// back byte-identical.
+func TestPatchKeepsFileOrderAndText(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	mustSeed(t, settings, orderFixture)
+
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	got := mustRead(t, settings)
+	wantHook := f.bin + " session-start --client claude-code"
+	wantAfterApply := `{
+  "zeta": {
+    "cmd": "a && b > c"
+  },
+  "price": 1.0,
+  "empty": {},
+  "list": [],
+  "alpha": true,
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "` + wantHook + `"
+          }
+        ]
+      }
+    ]
+  }
+}
+`
+	if string(got) != wantAfterApply {
+		t.Errorf("Apply changed more than hooks.SessionStart:\n--- got ---\n%s\n--- want ---\n%s", got, wantAfterApply)
+	}
+
+	lines, err := connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("Undo: %v (lines: %q)", err, lines)
+	}
+	got = mustRead(t, settings)
+	if string(got) != orderFixture {
+		t.Errorf("Undo did not restore the file byte-for-byte:\n--- got ---\n%s\n--- want ---\n%s", got, orderFixture)
+	}
+}
+
+// TestPatchKeepsMissingTrailingNewline: a file without a trailing
+// newline stays without one after the edit and after the undo.
+func TestPatchKeepsMissingTrailingNewline(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	fixture := strings.TrimSuffix(orderFixture, "\n")
+	mustSeed(t, settings, fixture)
+
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	got := mustRead(t, settings)
+	if bytes.HasSuffix(got, []byte("\n")) {
+		t.Errorf("Apply added a trailing newline the original lacked:\n%s", got)
+	}
+	doc := mustParse(t, got)
+	cmds := hookCommands(t, doc)
+	wantHook := f.bin + " session-start --client claude-code"
+	if len(cmds) != 1 || cmds[0] != wantHook {
+		t.Errorf("the edit is not the hook: %q", cmds)
+	}
+
+	lines, err := connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("Undo: %v (lines: %q)", err, lines)
+	}
+	got = mustRead(t, settings)
+	if string(got) != fixture {
+		t.Errorf("Undo did not restore the bytes (the original had no trailing newline):\n--- got ---\n%q\n--- want ---\n%q", got, fixture)
+	}
+}
+
+// TestUndoRestoresUpgradedHook: connect upgrades a pre-v1 memorAI hook
+// (a session-start command without --client) in place; undo puts that
+// old command back where the --client command is, leaving the other
+// commands in the entry untouched and the file byte-identical.
+func TestUndoRestoresUpgradedHook(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	original := `{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/x/cc-status"
+          },
+          {
+            "type": "command",
+            "command": "/y/memorai session-start"
+          }
+        ]
+      }
+    ]
+  }
+}
+`
+	mustSeed(t, settings, original)
+
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	// The upgrade replaced the old command in place: one entry, the
+	// first command untouched, the second now the --client form.
+	got := mustRead(t, settings)
+	doc := mustParse(t, got)
+	cmds := hookCommands(t, doc)
+	wantHook := f.bin + " session-start --client claude-code"
+	if len(cmds) != 2 || cmds[0] != "/x/cc-status" || cmds[1] != wantHook {
+		t.Errorf("the upgrade is wrong: %q (want [/x/cc-status, %s])", cmds, wantHook)
+	}
+	if list := doc["hooks"].(map[string]any)["SessionStart"].([]any); len(list) != 1 {
+		t.Errorf("the upgrade left %d entries, want 1: %#v", len(list), list)
+	}
+	// The manifest's file action records the old command.
+	acts2 := mustReadManifest(t, f, "claude-code")
+	if len(acts2) != 2 {
+		t.Fatalf("the manifest lists %d actions, want 2: %#v", len(acts2), acts2)
+	}
+	if acts2[1].File != settings {
+		t.Fatalf("the manifest's second action is not the file action: %#v", acts2[1])
+	}
+	if acts2[1].Replaced != "/y/memorai session-start" {
+		t.Errorf("the manifest action replaced = %q, want %q", acts2[1].Replaced, "/y/memorai session-start")
+	}
+
+	lines, err := connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("Undo: %v (lines: %q)", err, lines)
+	}
+	got = mustRead(t, settings)
+	if string(got) != original {
+		t.Errorf("Undo did not restore the upgraded hook to the original bytes:\n--- got ---\n%s\n--- want ---\n%s", got, original)
+	}
+}
+
+// TestUndoTwiceIsNoop: a clean undo marks the manifest undone, so a
+// second --undo reports nothing to undo and runs no tool command.
+func TestUndoTwiceIsNoop(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	original := "{\n  \"alpha\": true\n}\n"
+	mustSeed(t, settings, original)
+
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	lines, err := connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("first Undo: %v (lines: %q)", err, lines)
+	}
+	if got := string(mustRead(t, settings)); got != original {
+		t.Errorf("the first Undo did not restore the file:\n--- got ---\n%s\n--- want ---\n%s", got, original)
+	}
+	// The connect's own folder (named by the connect stamp) carries the
+	// renamed manifest; the undo's backup is a different, suffixed folder.
+	stamp := now.UTC().Format("20060102T150405Z0700")
+	undone := filepath.Join(f.dataHome, "connect-backups", "claude-code", stamp, "manifest.undone.json")
+	if _, err := os.Stat(undone); err != nil {
+		t.Fatalf("the manifest was not marked undone: %v", err)
+	}
+	// The second undo: no error, one line, and no tool command run.
+	before := len(f.calls)
+	lines, err = connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("second Undo: %v (lines: %q)", err, lines)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "nothing to undo") {
+		t.Errorf("second Undo lines = %#v, want one line containing 'nothing to undo'", lines)
+	}
+	if after := f.calls[before:]; len(after) != 0 {
+		t.Errorf("second Undo ran %d tool commands, want none: %#v", len(after), after)
+	}
+}
+
+// TestUndoAlreadyRemovedRegistration: the user removed the MCP
+// registration themselves; the undo does not run the remove command
+// again — it reports the registration already removed and still
+// unpatches the hook file.
+func TestUndoAlreadyRemovedRegistration(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	mustSeed(t, settings, "{\n  \"alpha\": true\n}\n")
+
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	// The user removes the registration through their own CLI.
+	if _, err := f.run("claude", "mcp", "remove", "memorai", "-s", "user"); err != nil {
+		t.Fatalf("the user's remove: %v", err)
+	}
+
+	lines, err := connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("Undo: %v (lines: %q)", err, lines)
+	}
+	foundAlreadyRemoved := false
+	for _, l := range lines {
+		if strings.Contains(l, "already removed") {
+			foundAlreadyRemoved = true
+		}
+	}
+	if !foundAlreadyRemoved {
+		t.Errorf("Undo lines lack 'already removed': %#v", lines)
+	}
+	// The undo did not run the remove command: the only mcp calls are
+	// the registration query.
+	for _, c := range f.calls {
+		if strings.Join(c, "\x00") == strings.Join([]string{"claude", "mcp", "remove", "memorai", "-s", "user"}, "\x00") {
+			// The user's own remove (above) is the only remove call.
+		}
+	}
+	removes := 0
+	for _, c := range f.calls {
+		if len(c) >= 3 && c[1] == "mcp" && c[2] == "remove" {
+			removes++
+		}
+	}
+	if removes != 1 {
+		t.Errorf("Undo ran %d remove commands, want 1 (the user's own): calls %#v", removes, f.calls)
+	}
+	// The hook file is unpatched: a clean undo drops the hooks key.
+	doc := mustParse(t, mustRead(t, settings))
+	if cmds := hookCommandsSoft(t, doc); len(cmds) != 0 {
+		t.Errorf("the hook survived the undo: %q", cmds)
+	}
+}
+
+// TestConnectUndoSameSecond: a connect and an undo in the same second
+// write their backups to different folders — the connect keeps the
+// original bytes and the undo goes to <stamp>-2, so neither clobbers
+// the other.
+func TestConnectUndoSameSecond(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	original := "{\n  \"alpha\": true\n}\n"
+	mustSeed(t, settings, original)
+
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, err := connect.Undo(f.env(), "claude-code", now); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	base := filepath.Join(f.dataHome, "connect-backups", "claude-code")
+	stamp := now.UTC().Format("20060102T150405Z0700")
+	// The connect backup keeps the original bytes.
+	connectBackup := filepath.Join(base, stamp, "settings.json")
+	got, err := os.ReadFile(connectBackup)
+	if err != nil {
+		t.Fatalf("read the connect backup: %v", err)
+	}
+	if !bytes.Equal(got, []byte(original)) {
+		t.Errorf("the connect backup was clobbered by the undo:\n--- got ---\n%s\n--- want ---\n%s", got, original)
+	}
+	// The undo backup is in a different folder, and holds the patched
+	// file, not the original.
+	undoBackup := filepath.Join(base, stamp+"-2", "settings.json")
+	undoGot, err := os.ReadFile(undoBackup)
+	if err != nil {
+		t.Fatalf("the undo backup is not in %s-2: %v", stamp, err)
+	}
+	if bytes.Equal(undoGot, []byte(original)) {
+		t.Errorf("the undo backup equals the original; it should hold the patched file:\n%s", undoGot)
 	}
 }

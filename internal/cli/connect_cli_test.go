@@ -73,3 +73,82 @@ func TestCLIConnectNoTTYNoYes(t *testing.T) {
 		}
 	}
 }
+
+// TestCLIConnectUndoPlumbsNow: connect --undo drives the package Undo
+// with the run's now, so a same-second apply and undo never collide
+// and a repeat undo reports nothing to undo and exits 0.
+func TestCLIConnectUndoPlumbsNow(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	fhome := t.TempDir()
+	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME"} {
+		t.Setenv(k, "")
+	}
+	mcp := map[string]map[string]bool{}
+	run := func(name string, args ...string) ([]byte, error) {
+		if len(args) < 3 || args[0] != "mcp" {
+			return nil, errors.New("unexpected: " + name + " " + strings.Join(args, " "))
+		}
+		switch args[1] {
+		case "get":
+			if mcp[name] != nil && mcp[name]["memorai"] {
+				return []byte("memorai\n"), nil
+			}
+			return nil, errors.New("exit status 1")
+		case "add":
+			if mcp[name] == nil {
+				mcp[name] = map[string]bool{}
+			}
+			mcp[name]["memorai"] = true
+			return []byte("added"), nil
+		case "remove":
+			delete(mcp[name], "memorai")
+			return []byte("removed"), nil
+		case "list":
+			return []byte(""), nil
+		}
+		return nil, errors.New("unexpected mcp call: " + strings.Join(args, " "))
+	}
+	oldEnv, oldTTY := connectBuildEnv, connectTTY
+	connectBuildEnv = func() (connect.Env, error) {
+		return connect.Env{
+			Home:     fhome,
+			DataHome: home,
+			Bin:      "/opt/memorai",
+			LookPath: func(string) (string, error) { return "/usr/bin/tool", nil },
+			Run:      run,
+		}, nil
+	}
+	connectTTY = func(io.Reader) bool { return false }
+	defer func() { connectBuildEnv, connectTTY = oldEnv, oldTTY }()
+
+	// Apply all three tools in the same second.
+	out.Reset()
+	errOut.Reset()
+	if rc := Run([]string{"connect", "--yes"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("connect --yes exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(fhome, ".claude", "settings.json")); err != nil {
+		t.Fatalf("connect --yes did not write the claude settings: %v", err)
+	}
+	// First undo: succeeds.
+	out.Reset()
+	errOut.Reset()
+	if rc := Run([]string{"connect", "claude-code", "--undo"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("connect --undo exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	// Second undo: nothing to undo, exit 0.
+	out.Reset()
+	errOut.Reset()
+	if rc := Run([]string{"connect", "claude-code", "--undo"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("second connect --undo exited %d, want 0: %s%s", rc, out.String(), errOut.String())
+	}
+	if s := out.String(); !strings.Contains(s, "nothing to undo") {
+		t.Errorf("second undo output lacks 'nothing to undo':\n%s", s)
+	}
+}
