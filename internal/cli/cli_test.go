@@ -926,6 +926,41 @@ func TestInitRootsMissingFolder(t *testing.T) {
 	}
 }
 
+// TestInitRootsKeepsInitializedHome: the guided first run is for a
+// fresh home only. On an initialized home, init --roots is refused and
+// the roots the user already has stay exactly as they were (spec: an
+// already initialized home is unchanged).
+func TestInitRootsKeepsInitializedHome(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	first, second := t.TempDir(), t.TempDir()
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init", "--roots", first}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("first init --roots exited %d: %s", rc, errOut.String())
+	}
+	before, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	rc := cli.Run([]string{"init", "--roots", second}, &out, &errOut, now)
+	if rc == 0 {
+		t.Fatalf("init --roots on an initialized home exited 0: %s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "already initialized") {
+		t.Errorf("stderr does not say the home is already initialized: %q", errOut.String())
+	}
+	after, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("config.json changed on a refused init --roots:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
 // TestFactGetMissingPrintsErrorOnce: the error the store packages
 // return already carries the "memorai: " prefix, and the CLI prints
 // its own — the text must appear exactly once, never doubled.

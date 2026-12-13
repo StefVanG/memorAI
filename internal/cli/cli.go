@@ -311,6 +311,19 @@ func runInit(rest []string, stdout, stderr io.Writer) int {
 		return usageErr(stderr, "usage: memorai init [--roots <dir>[,<dir>...]]")
 	}
 	home := store.Home()
+	// The guided first run is for a fresh home only: on an initialized
+	// home the roots the user already has are never replaced (spec:
+	// an already initialized home is unchanged). --roots is refused;
+	// a plain init, on a terminal or not, stays today's silent no-op.
+	if store.RequireInitialized(home) == nil {
+		if *roots != "" {
+			return fail(errors.New("memorai: already initialized; your roots stay as they are (edit roots in config.json, then run memorai repos scan)"), stderr)
+		}
+		if err := store.Init(home); err != nil {
+			return fail(err, stderr)
+		}
+		return 0
+	}
 	if *roots != "" {
 		folders, ok := splitRoots(*roots)
 		if !ok {
