@@ -52,6 +52,37 @@ func TestRecordUpserts(t *testing.T) {
 	}
 }
 
+// TestRecordKeepsLatest: a sighting that arrives late — an older
+// timestamp recorded after a newer one, as two sessions racing to the
+// store can do — never moves the row back in time, including within
+// the same second (a sub-second stamp against a whole second).
+func TestRecordKeepsLatest(t *testing.T) {
+	cases := []struct {
+		name         string
+		newer, older time.Time
+	}{
+		{"minutes", time.Date(2026, 12, 13, 10, 1, 0, 0, time.UTC), time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)},
+		{"same second", time.Date(2026, 12, 13, 10, 0, 1, 500_000_000, time.UTC), time.Date(2026, 12, 13, 10, 0, 1, 0, time.UTC)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := openDB(t)
+			for _, at := range []time.Time{c.newer, c.older} {
+				if err := sightings.Record(d, "codex", sightings.Connected, "r1", at); err != nil {
+					t.Fatalf("Record at %s: %v", at, err)
+				}
+			}
+			all, err := sightings.List(d)
+			if err != nil || len(all) != 1 {
+				t.Fatalf("List = %#v, %v; want one row", all, err)
+			}
+			if !all[0].At.Equal(c.newer) {
+				t.Fatalf("At = %s, want %s (the newer sighting is kept)", all[0].At, c.newer)
+			}
+		})
+	}
+}
+
 // TestSightingRejectsUntrustedClient: a client name that looks like
 // a secret, is over 64 bytes, or carries a control character is not
 // stored, and Record returns nil — a sighting is an observation, not

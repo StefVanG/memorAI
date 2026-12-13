@@ -99,3 +99,30 @@ func TestSessionStartSightingFailureInvisible(t *testing.T) {
 			out2.String(), baseline.String())
 	}
 }
+
+// TestSessionStartFailureRecordsNoReceiving: when the session-start
+// report fails (here an unreadable config), the session received no
+// rules, so no receiving sighting is recorded; the hook still exits 0
+// and prints the error line.
+func TestSessionStartFailureRecordsNoReceiving(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("corrupt config.json: %v", err)
+	}
+	t.Chdir(repoPath)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start", "--client", "claude-code"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("session-start exited %d, want 0: %s%s", rc, out.String(), errOut.String())
+	}
+	if !bytes.Contains(out.Bytes(), []byte("memorai: ")) {
+		t.Fatalf("session-start printed %q, want the error line", out.String())
+	}
+	d := openDB(t, home)
+	all, err := sightings.List(d)
+	if err != nil {
+		t.Fatalf("sightings.List: %v", err)
+	}
+	if len(all) != 0 {
+		t.Fatalf("sightings = %#v, want none: a failed report delivered no rules", all)
+	}
+}

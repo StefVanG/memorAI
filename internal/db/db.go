@@ -375,7 +375,10 @@ func (d *DB) Write(ctx context.Context, fn func(tx *sql.Tx) ([]Event, error)) er
 }
 
 // WriteSighting upserts the sighting row (client, kind, repo) with
-// its at timestamp, overwriting the previous at in place. It is the
+// its at timestamp, overwriting the previous at in place only when
+// the new one is later: two sessions racing to the store must not
+// move the row back in time. at is compared as text, so callers pass
+// a fixed-width UTC stamp (sightings.Record does). It is the
 // only write outside Write's audit rule: a sighting is an
 // observation log, not memory, and auditing every session start
 // would grow the audit by one row per session. It may touch only
@@ -393,7 +396,8 @@ func (d *DB) WriteSighting(ctx context.Context, client, kind, repo, at string) e
 	}()
 	if _, err := tx.Exec(
 		`INSERT INTO sightings(client, kind, repo, at) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(client, kind, repo) DO UPDATE SET at=excluded.at`,
+		 ON CONFLICT(client, kind, repo) DO UPDATE SET at=excluded.at
+		 WHERE excluded.at > sightings.at`,
 		client, kind, repo, at); err != nil {
 		return fmt.Errorf("memorai: sighting: %w", err)
 	}

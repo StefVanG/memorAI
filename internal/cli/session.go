@@ -43,7 +43,14 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 	fs.SetOutput(io.Discard)
 	client := fs.String("client", "", "the agent client to record a receiving sighting for")
 	_ = fs.Parse(rest) // a wrong invocation still reports, not fails
-	if *client != "" {
+	err = SessionStart(d, store.Home(), stdout, now)
+	if err != nil {
+		fmt.Fprintf(stdout, "memorai: %s\n", unprefixed(err))
+	}
+	// The receiving sighting means the session got the rules: it is
+	// recorded only after the report was delivered, never for a
+	// failed one.
+	if *client != "" && err == nil {
 		// The working directory's repo, or global outside a
 		// repo (or when it cannot be resolved).
 		repo := "global"
@@ -57,9 +64,6 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 		// The error is dropped: a sighting must never fail the
 		// session.
 		_ = sightings.Record(d, *client, sightings.Receiving, repo, now)
-	}
-	if err := SessionStart(d, store.Home(), stdout, now); err != nil {
-		fmt.Fprintf(stdout, "memorai: %s\n", unprefixed(err))
 	}
 	return 0
 }

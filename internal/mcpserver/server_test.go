@@ -2123,31 +2123,59 @@ func TestMCPLegacyInitializeRecordsConnected(t *testing.T) {
 }
 
 // TestMCPSessionStartToolRecordsReceiving: a session that calls
-// memorai_session_start (or memorai_brief) is recorded as a
-// receiving sighting for the client and the repo — one row per
-// triple: the second call overwrites the same row, it does not
-// append.
+// memorai_session_start, or memorai_brief, is recorded as a receiving
+// sighting for the client and the repo. Each tool is checked on its
+// own, so one broken handler cannot hide behind the other; a second
+// call overwrites the same row, it does not append.
 func TestMCPSessionStartToolRecordsReceiving(t *testing.T) {
+	for _, tool := range []string{"memorai_session_start", "memorai_brief"} {
+		t.Run(tool, func(t *testing.T) {
+			home, repoPath, d := newEnv(t)
+			id := rootID(t, repoPath)
+			cs, ctx := connectAs(t, home, repoPath, "test-client", d)
+			for i := 0; i < 2; i++ {
+				if _, isErr := callTool(t, ctx, cs, tool, nil); isErr {
+					t.Fatalf("%s returned a tool error", tool)
+				}
+			}
+			all := waitForSightings(t, d, func(all []sightings.Sighting) bool { return len(all) == 2 })
+			var n int
+			for _, s := range all {
+				if s.Kind == sightings.Receiving {
+					n++
+					if s.Client != "test-client" || s.Repo != id {
+						t.Fatalf("receiving sighting = (%s, %s, %s), want (test-client, receiving, %s)", s.Client, s.Kind, s.Repo, id)
+					}
+				}
+			}
+			if n != 1 {
+				t.Fatalf("receiving sightings = %d among %#v, want 1", n, all)
+			}
+		})
+	}
+}
+
+// TestMCPFailedSessionStartRecordsNoReceiving: when the session-start
+// report fails (an unreadable config), the tool still answers without
+// an error, but no receiving sighting is recorded: no rules reached
+// the session.
+func TestMCPFailedSessionStartRecordsNoReceiving(t *testing.T) {
 	home, repoPath, d := newEnv(t)
-	id := rootID(t, repoPath)
 	cs, ctx := connectAs(t, home, repoPath, "test-client", d)
-	if _, isErr := callTool(t, ctx, cs, "memorai_session_start", nil); isErr {
-		t.Fatal("memorai_session_start returned a tool error")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("corrupt config.json: %v", err)
 	}
-	if _, isErr := callTool(t, ctx, cs, "memorai_brief", nil); isErr {
-		t.Fatal("memorai_brief returned a tool error")
+	text, isErr := callTool(t, ctx, cs, "memorai_session_start", nil)
+	if isErr || !strings.Contains(text, "memorai: ") {
+		t.Fatalf("memorai_session_start = %q (error %v), want the error line as text", text, isErr)
 	}
-	all := waitForSightings(t, d, func(all []sightings.Sighting) bool { return len(all) == 2 })
-	var found bool
+	all, err := sightings.List(d)
+	if err != nil {
+		t.Fatalf("sightings.List: %v", err)
+	}
 	for _, s := range all {
 		if s.Kind == sightings.Receiving {
-			found = true
-			if s.Client != "test-client" || s.Repo != id {
-				t.Fatalf("receiving sighting = (%s, %s, %s), want (test-client, receiving, %s)", s.Client, s.Kind, s.Repo, id)
-			}
+			t.Fatalf("receiving sighting %#v recorded for a failed report", s)
 		}
-	}
-	if !found {
-		t.Fatalf("no receiving sighting among %#v", all)
 	}
 }

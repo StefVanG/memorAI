@@ -322,16 +322,18 @@ func redactErrorText(text string) string {
 // sessionStartHandler reports exactly what the CLI's session-start
 // prints: no report means no output, and an error is the report — the
 // tool call never fails, so a broken hook can never break a session.
-// The session received the repo's rules: a receiving sighting is
-// recorded for the client, and its error is dropped for the same
-// reason.
+// Once the report is built the session received the repo's rules: a
+// receiving sighting is recorded for the client, and its error is
+// dropped for the same reason.
 func sessionStartHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-		_ = sightings.Record(d, clientName(req), sightings.Receiving, sightingRepo(serverRepo), time.Now())
 		var buf strings.Builder
 		if err := cli.SessionStart(d, home, &buf, time.Now()); err != nil {
 			return textResult(fmt.Sprintf("memorai: %v", err)), nil, nil
 		}
+		// Recorded only once the report is built: a failed one
+		// delivered no rules.
+		_ = sightings.Record(d, clientName(req), sightings.Receiving, sightingRepo(serverRepo), time.Now())
 		return textResult(buf.String()), nil, nil
 	}
 }
@@ -1046,17 +1048,19 @@ func queryHandler(d *db.DB, scopes []string, home string) mcp.ToolHandlerFor[que
 
 // briefHandler reports the brief for the server's read scope
 // (design §3): the current rules, decisions and lessons with their
-// citations and the pending count, bounded in bytes. The session
-// received the repo's rules: a receiving sighting is recorded for
-// the client, and its error is dropped — a sighting must never fail
-// the tool.
+// citations and the pending count, bounded in bytes. Once the brief
+// is built the session received the repo's rules: a receiving
+// sighting is recorded for the client, and its error is dropped — a
+// sighting must never fail the tool.
 func briefHandler(d *db.DB, scopes []string, serverRepo string) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-		_ = sightings.Record(d, clientName(req), sightings.Receiving, sightingRepo(serverRepo), time.Now())
 		b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, time.Now())
 		if err != nil {
 			return nil, nil, err
 		}
+		// Recorded only once the brief is built: a failed one
+		// delivered no rules.
+		_ = sightings.Record(d, clientName(req), sightings.Receiving, sightingRepo(serverRepo), time.Now())
 		if b == "" {
 			return textResult("no stored memory yet"), nil, nil
 		}
