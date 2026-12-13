@@ -106,10 +106,13 @@ mkdir -p ~/.local/bin && mv memorai ~/.local/bin/     # anywhere on your PATH
 ## Quick start
 
 ```sh
-memorai init                       # creates ~/.memorai (or $MEMORAI_HOME) with a default config.json
-$EDITOR ~/.memorai/config.json     # set "roots" to the folders holding your repos: ["~/code"]
-memorai repos scan                 # registers the repos it finds
+memorai init                       # creates ~/.memorai (or $MEMORAI_HOME) and asks which folders
+                                   # hold your repos; it shows the repos it finds and registers them
+memorai init --roots ~/code,~/work # the same without asking (non-interactive): stores the folders
+                                   # as the config's "roots" and registers the repos it finds
 ```
+
+The config stays a plain file a power user may edit: `~/.memorai/config.json`.
 
 Connect your agents. `memorai setup <agent>` prints the registration command and a startup snippet for the agent's instruction file; it never writes anything:
 

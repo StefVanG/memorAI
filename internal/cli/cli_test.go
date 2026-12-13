@@ -813,6 +813,119 @@ func TestUninitializedHomeRefuses(t *testing.T) {
 	}
 }
 
+// TestInitWithRootsScans: the guided first run — init --roots sets
+// the config's roots, runs the same scan as repos scan, and prints
+// "found N repos:" followed by one line per repo.
+func TestInitWithRootsScans(t *testing.T) {
+	setTestIdentity(t)
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	root := t.TempDir()
+	newRepo(t, filepath.Join(root, "one"), map[string]string{"a.txt": "a\n"})
+	newRepo(t, filepath.Join(root, "two"), map[string]string{"b.txt": "b\n"})
+
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init", "--roots", root}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init --roots exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.Roots) != 1 || cfg.Roots[0] != root {
+		t.Errorf("config roots = %v, want [%s]", cfg.Roots, root)
+	}
+	if !strings.Contains(out.String(), "found 2 repos:") {
+		t.Errorf("stdout does not carry \"found 2 repos:\":\n%s", out.String())
+	}
+	d := openDB(t, home)
+	loaded, err := repos.Load(d)
+	if err != nil {
+		t.Fatalf("repos.Load: %v", err)
+	}
+	if len(loaded) != 2 {
+		t.Errorf("repos.Load has %d entries, want 2", len(loaded))
+	}
+}
+
+// TestInitNoTTYUnchanged: without --roots and without a TTY, init
+// behaves exactly as before the guided first run: it creates the
+// default home and prints nothing, and an already initialized home
+// is left byte-identical.
+func TestInitNoTTYUnchanged(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if out.String() != "" || errOut.String() != "" {
+		t.Errorf("init (no TTY, no --roots) printed output:\nstdout: %q\nstderr: %q",
+			out.String(), errOut.String())
+	}
+	cfgData, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	// The written config equals what plain store.Init (today's
+	// init) writes into a reference home.
+	ref := t.TempDir()
+	if err := store.Init(ref); err != nil {
+		t.Fatalf("reference store.Init: %v", err)
+	}
+	refData, err := os.ReadFile(filepath.Join(ref, "config.json"))
+	if err != nil {
+		t.Fatalf("read the reference config.json: %v", err)
+	}
+	if !bytes.Equal(cfgData, refData) {
+		t.Errorf("config differs from today's init:\n--- new ---\n%s\n--- reference ---\n%s",
+			cfgData, refData)
+	}
+
+	// An already initialized home is unchanged: silent, exit 0, the
+	// config byte-identical.
+	out.Reset()
+	errOut.Reset()
+	if rc := cli.Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("second init exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if out.String() != "" || errOut.String() != "" {
+		t.Errorf("second init printed output:\nstdout: %q\nstderr: %q",
+			out.String(), errOut.String())
+	}
+	after, err := os.ReadFile(filepath.Join(home, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json after the second init: %v", err)
+	}
+	if !bytes.Equal(after, cfgData) {
+		t.Errorf("the second init changed config.json")
+	}
+}
+
+// TestInitRootsMissingFolder: init --roots over a folder that does
+// not exist refuses with an error naming the folder and writes no
+// config — a refused init leaves the disk exactly as it was.
+func TestInitRootsMissingFolder(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+
+	var out, errOut bytes.Buffer
+	rc := cli.Run([]string{"init", "--roots", "/nonexistent"}, &out, &errOut, now)
+	if rc == 0 {
+		t.Fatalf("init --roots /nonexistent exited 0: %s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "/nonexistent") {
+		t.Errorf("stderr does not name the missing folder: %q", errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "config.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("config.json was written for a missing root (stat err = %v)", err)
+	}
+}
+
 // TestFactGetMissingPrintsErrorOnce: the error the store packages
 // return already carries the "memorai: " prefix, and the CLI prints
 // its own — the text must appear exactly once, never doubled.

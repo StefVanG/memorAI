@@ -241,7 +241,7 @@ never writes in your repos: a changed value is stored in the data
 home and its stale copies or possible conflicts are reported.
 
 Usage:
-  memorai init
+  memorai init [--roots <dir>[,<dir>...]]
   memorai repos scan
   memorai repos role <path> <role>
   memorai fact set <id> <value> --kind K --evidence E [--origin stated|file|inferred]
@@ -295,16 +295,234 @@ Usage:
 
 // --- init ---
 
+// runInit initializes the data home — the guided first run
+// (docs/superpowers/specs/2026-12-13-v1-design.md, goal 2). With
+// --roots it stores the folders as the config's roots and runs the
+// same scan as repos scan. On a TTY without --roots it asks which
+// folders hold the repos, shows what the scan found, and stores the
+// roots only after the user confirms. Without a TTY and without
+// --roots it behaves exactly as the plain init: create the default
+// home, print nothing.
 func runInit(rest []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("init", stderr)
+	roots := fs.String("roots", "", "the folders that hold your repos, comma-separated: stored as the config's roots and scanned (guided first run)")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 0 {
-		return usageErr(stderr, "usage: memorai init")
+		return usageErr(stderr, "usage: memorai init [--roots <dir>[,<dir>...]]")
 	}
-	if err := store.Init(store.Home()); err != nil {
+	home := store.Home()
+	if *roots != "" {
+		folders, ok := splitRoots(*roots)
+		if !ok {
+			return usageErr(stderr, "usage: memorai init [--roots <dir>[,<dir>...]]")
+		}
+		return initWithRoots(home, folders, stdout, stderr)
+	}
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		return initInteractive(home, stdout, stderr)
+	}
+	if err := store.Init(home); err != nil {
 		return fail(err, stderr)
 	}
 	return 0
+}
+
+// splitRoots splits a comma-separated root list: surrounding spaces
+// are dropped and empty entries ignored. ok is false when nothing is
+// left.
+func splitRoots(v string) ([]string, bool) {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out, len(out) > 0
+}
+
+// initWithRoots is the guided first run over explicit --roots
+// folders: it checks that every folder exists before anything is
+// written (a refused init leaves the disk exactly as it was),
+// initializes the home, stores the folders as the config's roots —
+// as written: a ~/ prefix stays in the file and is expanded at read
+// time (docs/design.md §8) — and runs the scan.
+func initWithRoots(home string, roots []string, stdout, stderr io.Writer) int {
+	if err := checkRoots(roots); err != nil {
+		return fail(err, stderr)
+	}
+	if err := store.Init(home); err != nil {
+		return fail(err, stderr)
+	}
+	if err := storeRoots(home, roots); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	rs, err := scanRoots(home, cfg.Roots, cfg.Skip, cfg.RepoNames, stderr)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	printFoundRepos(stdout, rs)
+	return 0
+}
+
+// initInteractive is the guided first run on a TTY: it asks which
+// folders hold the repos — offering ~/code as the default only when
+// the folder exists — shows what the scan found, and stores the roots
+// only after the user confirms. On "n" the config keeps the defaults
+// and the user is told how to set the roots later.
+func initInteractive(home string, stdout, stderr io.Writer) int {
+	def := ""
+	if h, err := os.UserHomeDir(); err == nil {
+		if fi, err := os.Stat(filepath.Join(h, "code")); err == nil && fi.IsDir() {
+			def = "~/code"
+		}
+	}
+	prompt := "Which folders hold your repos? (comma-separated)"
+	if def != "" {
+		prompt += " [~/code]"
+	}
+	// One buffered reader for the whole run: a fresh one per prompt
+	// would swallow the rest of a piped answer.
+	r := bufio.NewReader(os.Stdin)
+	answer, err := initAskLine(r, stdout, prompt+" ")
+	if err != nil {
+		return fail(err, stderr)
+	}
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		if def == "" {
+			return fail(errors.New("no root folders given; pass them with --roots"), stderr)
+		}
+		answer = def
+	}
+	folders, ok := splitRoots(answer)
+	if !ok {
+		return fail(errors.New("no root folders given; pass them with --roots"), stderr)
+	}
+	if err := checkRoots(folders); err != nil {
+		return fail(err, stderr)
+	}
+	if err := store.Init(home); err != nil {
+		return fail(err, stderr)
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	var expanded []string
+	for _, f := range folders {
+		p, err := initExpand(f)
+		if err != nil {
+			return fail(fmt.Errorf("root %s: %v", f, err), stderr)
+		}
+		expanded = append(expanded, p)
+	}
+	d, err := openDB(home)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	rs, errs := repos.Scan(expanded, cfg.Skip, cfg.RepoNames)
+	for _, e := range errs {
+		fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(e))
+	}
+	printFoundRepos(stdout, rs)
+	okAnswer, err := initAskLine(r, stdout, "Use these? [Y/n] ")
+	if err != nil {
+		return fail(err, stderr)
+	}
+	okAnswer = strings.ToLower(strings.TrimSpace(okAnswer))
+	if okAnswer != "" && okAnswer != "y" && okAnswer != "yes" {
+		// Declined: the home is initialized, the config keeps its
+		// defaults, the roots are set later by hand.
+		fmt.Fprintf(stdout, "roots not set; add the folders that hold your repos to \"roots\" in %s/config.json, then run memorai repos scan\n", home)
+		return 0
+	}
+	if err := storeRoots(home, folders); err != nil {
+		return fail(err, stderr)
+	}
+	if err := repos.Save(d, "cli", rs); err != nil {
+		return fail(err, stderr)
+	}
+	return 0
+}
+
+// checkRoots verifies that every root folder exists and is a
+// directory; the error names the folder it refuses.
+func checkRoots(roots []string) error {
+	for _, r := range roots {
+		p, err := initExpand(r)
+		if err != nil {
+			return fmt.Errorf("root %s: %v", r, err)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("root %s does not exist", r)
+			}
+			return fmt.Errorf("root %s: %v", r, err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("root %s is not a folder", r)
+		}
+	}
+	return nil
+}
+
+// initExpand expands the ~ prefix the way the config's roots are
+// read at load time (store.LoadConfig): a bare ~ or a leading ~/
+// becomes the user's home; anything else — including ~user/ — is
+// left as is (docs/design.md §8).
+func initExpand(p string) (string, error) {
+	if p == "~" {
+		return os.UserHomeDir()
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
+}
+
+// storeRoots stores roots as the home's config's roots (as the user
+// wrote them: a ~/ prefix stays in the file), keeping every other
+// key.
+func storeRoots(home string, roots []string) error {
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		return err
+	}
+	cfg.Roots = roots
+	return store.SaveConfig(home, cfg)
+}
+
+// initAskLine prints prompt to stdout and reads one line from the
+// run's shared reader. An end of input before any line is an error.
+func initAskLine(r *bufio.Reader, stdout io.Writer, prompt string) (string, error) {
+	fmt.Fprint(stdout, prompt)
+	line, err := r.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("init: read the answer: %w", err)
+	}
+	if err == io.EOF && line == "" {
+		return "", errors.New("init: no answer (end of input)")
+	}
+	return line, nil
+}
+
+// printFoundRepos shows the guided init's scan result: the count,
+// then one line per repo in the repos scan's format.
+func printFoundRepos(stdout io.Writer, rs []repos.Repo) {
+	fmt.Fprintf(stdout, "found %d repos:\n", len(rs))
+	for _, r := range rs {
+		fmt.Fprintf(stdout, "%s %s (%s)\n", r.Role, r.Path, r.ID)
+	}
 }
 
 // --- repos ---
@@ -340,24 +558,35 @@ func runReposScan(rest []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "memorai: no roots configured; add the folders that hold your repos to \"roots\" in %s/config.json\n", home)
 		return 1
 	}
-	d, err := openDB(home)
+	rs, err := scanRoots(home, cfg.Roots, cfg.Skip, cfg.RepoNames, stderr)
 	if err != nil {
-		return fail(err, stderr)
-	}
-	defer d.Close()
-	rs, errs := repos.Scan(cfg.Roots, cfg.Skip, cfg.RepoNames)
-	for _, e := range errs {
-		// A scan error names a repo that could not be tracked; the
-		// rest of the scan is still saved.
-		fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(e))
-	}
-	if err := repos.Save(d, "cli", rs); err != nil {
 		return fail(err, stderr)
 	}
 	for _, r := range rs {
 		fmt.Fprintf(stdout, "%s %s (%s)\n", r.Role, r.Path, r.ID)
 	}
 	return 0
+}
+
+// scanRoots runs the repos scan over roots and saves what it found
+// to the database: the same sequence repos scan and the guided init
+// run. A scan error names a repo that could not be tracked; the rest
+// of the scan is still saved. The found repos are returned for the
+// caller to print.
+func scanRoots(home string, roots, skip []string, names map[string]string, stderr io.Writer) ([]repos.Repo, error) {
+	d, err := openDB(home)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	rs, errs := repos.Scan(roots, skip, names)
+	for _, e := range errs {
+		fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(e))
+	}
+	if err := repos.Save(d, "cli", rs); err != nil {
+		return nil, err
+	}
+	return rs, nil
 }
 
 func runReposRole(rest []string, stdout, stderr io.Writer) int {

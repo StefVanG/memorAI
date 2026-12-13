@@ -554,10 +554,22 @@ func ensureConfig(home string) error {
 	}
 }
 
-// writeConfig writes v as indented JSON to path atomically: a temp
-// file in the same directory, mode 0600, renamed into place, so a
-// crash never leaves a half-written config behind.
+// writeConfig writes v as indented JSON to path atomically — the
+// config's encoding: two-space indent, trailing newline.
 func writeConfig(path string, v any) error {
+	buf := new(bytes.Buffer)
+	enc := json.NewEncoder(buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("memorai: encode JSON: %w", err)
+	}
+	return writeConfigBytes(path, buf.Bytes())
+}
+
+// writeConfigBytes writes data to path atomically: a temp file in the
+// same directory, mode 0600, renamed into place, so a crash never
+// leaves a half-written config behind.
+func writeConfigBytes(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("memorai: create temp file: %w", err)
@@ -568,11 +580,9 @@ func writeConfig(path string, v any) error {
 		tmp.Close()
 		return fmt.Errorf("memorai: chmod temp file: %w", err)
 	}
-	enc := json.NewEncoder(tmp)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("memorai: encode JSON: %w", err)
+		return fmt.Errorf("memorai: write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
@@ -585,6 +595,25 @@ func writeConfig(path string, v any) error {
 		return fmt.Errorf("memorai: rename into place: %w", err)
 	}
 	return nil
+}
+
+// SaveConfig writes cfg to the home's config.json, replacing what is
+// there: atomic, mode 0600, the same encoding Init writes it with.
+// The proposed bytes pass the same strict parser (parseConfig)
+// LoadConfig uses BEFORE anything is written, so an invalid config
+// never lands in the home (the rule SetModelTransport applies).
+// It replaces an existing config.json; it does not create the home.
+func SaveConfig(home string, cfg Config) error {
+	buf := new(bytes.Buffer)
+	enc := json.NewEncoder(buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(cfg); err != nil {
+		return fmt.Errorf("memorai: encode config.json: %w", err)
+	}
+	if _, err := parseConfig(buf.Bytes()); err != nil {
+		return err
+	}
+	return writeConfigBytes(filepath.Join(home, "config.json"), buf.Bytes())
 }
 
 // SetModelTransport writes the transport fields of t into the
