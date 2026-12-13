@@ -85,7 +85,7 @@ func Run(p store.Probe) (string, error) {
 	case ctx.Err() == context.DeadlineExceeded:
 		return "", fmt.Errorf("memorai: probe %s: %s timed out after %ds", p.Fact, filepath.Base(p.Exec), p.TimeoutSeconds)
 	case runErr != nil:
-		return "", fmt.Errorf("memorai: probe %s: %v", p.Fact, runErr)
+		return "", fmt.Errorf("memorai: probe %s: %w", p.Fact, runErr)
 	}
 	cleaned, _ := secrets.Clean(out.String())
 	m := re.FindStringSubmatchIndex(cleaned)

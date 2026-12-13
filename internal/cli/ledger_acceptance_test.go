@@ -231,6 +231,9 @@ func TestSummaryDoneAlone(t *testing.T) {
 // the roles the bucket's repo_class reads.
 func ledgerTestEnv(t *testing.T) (home string, cfg store.Config, docsID, siteID, hostID string) {
 	t.Helper()
+	// The fixture commits to git: pin the identity (a CI runner has
+	// no global git config, and Linux git will not invent one).
+	setTestIdentity(t)
 	home = t.TempDir()
 	t.Setenv("MEMORAI_HOME", home)
 	var out, errOut bytes.Buffer

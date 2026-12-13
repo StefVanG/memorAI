@@ -6,6 +6,7 @@
 package probe
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,12 +171,18 @@ func TestProbeDetachedChildDoesNotHang(t *testing.T) {
 	})
 	start := time.Now()
 	got, err := Run(store.Probe{Fact: "fixture.detach", Exec: script,
-		Pattern: `fixture (?P<v>[\d.]+)`, TimeoutSeconds: 1})
+		Pattern: `fixture (?P<v>[\d.]+)`, TimeoutSeconds: 3})
 	elapsed := time.Since(start)
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("Run = %q, %v; want a timeout error", got, err)
+	// Either bound may end the wait, depending on when the script
+	// exits: the deadline (timed out), or WaitDelay after the script
+	// exited while the detached child still holds the pipes. Both are
+	// an error returned in bounded time, which is what is under test.
+	if err == nil || !(strings.Contains(err.Error(), "timed out") || errors.Is(err, exec.ErrWaitDelay)) {
+		t.Fatalf("Run = %q, %v; want a timeout or a WaitDelay error", got, err)
 	}
-	if elapsed > 4*time.Second {
+	// Deadline 3 s (a loaded CI runner needs more than 1 s to start
+	// the shell and the child) + the 2 s WaitDelay bound + margin.
+	if elapsed > 7*time.Second {
 		t.Fatalf("Run took %s; a detached child must not hold the wait past the deadline + the bound", elapsed)
 	}
 	// The child must really have been in its own process group: only
