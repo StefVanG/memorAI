@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -53,6 +54,7 @@ import (
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
+	"github.com/StefVanG/memorai/internal/sightings"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -159,7 +161,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_session_start",
 		Description: "Report the brief (the current rules, decisions and lessons, the pending count) and the drift. memorAI reports stale copies and never edits repos.",
-	}, sessionStartHandler(d, home))
+	}, sessionStartHandler(d, home, serverRepo))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_fact_get",
 		Description: "Return one memorAI fact as JSON (fields matching a secret pattern are hidden).",
@@ -223,7 +225,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_brief",
 		Description: "Report the standing memory of the session's scopes: the current rules, decisions and lessons with their citations, and the pending review count.",
-	}, briefHandler(d, scopes))
+	}, briefHandler(d, scopes, serverRepo))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_picture",
 		Description: "Return the shared picture of this repo: the map of tracked files (filtered to the paths you name and their packages), then each current understanding section with its fresh/stale state, who wrote it and when, and its text. Call it at the start of a task with the files the task names: trust the fresh sections, re-read the stale files (listed) and every file you will edit. Sections are the agent's account of the code — they orient you, they are never evidence.",
@@ -251,8 +253,39 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	// readable. The handlers' own errors are already redacted; this
 	// is the second pass over the same text, and redaction is
 	// idempotent on it.
+	// The connected sighting, once per session: the first incoming
+	// message that identifies the client. Legacy-protocol clients
+	// identify in the initialize request, which the session state
+	// stores by the time the initialized notification arrives; the
+	// 2026-07-28 protocol has no initialized notification and
+	// identifies per request — its server/discover carries the
+	// clientInfo in _meta before the session state stores it, so
+	// the middleware reads it from there.
+	var (
+		connectedMu   sync.Mutex
+		connectedSeen = make(map[*mcp.ServerSession]bool)
+	)
 	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
+				connectedMu.Lock()
+				if !connectedSeen[ss] {
+					var name string
+					if p := ss.InitializeParams(); p != nil {
+						name = initializeClientName(p)
+					} else if n := discoverClientName(req.GetParams()); n != "" {
+						name = reservedName(n)
+					}
+					if name != "" {
+						connectedSeen[ss] = true
+						// The recording error is dropped: a
+						// sighting must never fail the session.
+						_ = sightings.Record(d, name, sightings.Connected,
+							sightingRepo(serverRepo), time.Now())
+					}
+				}
+				connectedMu.Unlock()
+			}
 			res, err := next(ctx, method, req)
 			if method != "tools/call" {
 				return res, err
@@ -289,8 +322,12 @@ func redactErrorText(text string) string {
 // sessionStartHandler reports exactly what the CLI's session-start
 // prints: no report means no output, and an error is the report — the
 // tool call never fails, so a broken hook can never break a session.
-func sessionStartHandler(d *db.DB, home string) mcp.ToolHandlerFor[any, any] {
+// The session received the repo's rules: a receiving sighting is
+// recorded for the client, and its error is dropped for the same
+// reason.
+func sessionStartHandler(d *db.DB, home, serverRepo string) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+		_ = sightings.Record(d, clientName(req), sightings.Receiving, sightingRepo(serverRepo), time.Now())
 		var buf strings.Builder
 		if err := cli.SessionStart(d, home, &buf, time.Now()); err != nil {
 			return textResult(fmt.Sprintf("memorai: %v", err)), nil, nil
@@ -562,23 +599,68 @@ func pendingHandler(d *db.DB) mcp.ToolHandlerFor[any, any] {
 // client name the client sent in its initialize params
 // (clientInfo.name), "mcp" when the client sent none. The name is
 // recorded, not authenticated (design §6): the review rules apply to
-// it (proposer, reviewer agent) exactly as they read it. The names
-// memorAI itself uses — the machine proposers, user, policy — are
-// reserved (phase 4, task 1): a client connecting under one of them
-// is recorded as mcp:<name>, so it can never be read as the user,
-// the policy decider or one of the internal proposers.
+// it (proposer, reviewer agent) exactly as they read it.
 func clientName(req *mcp.CallToolRequest) string {
-	if req.Session != nil {
-		if params := req.Session.InitializeParams(); params != nil &&
-			params.ClientInfo != nil && params.ClientInfo.Name != "" {
-			name := params.ClientInfo.Name
-			if strings.HasPrefix(name, "memorai-") || name == "user" || name == "policy" {
-				return "mcp:" + name
-			}
-			return name
-		}
+	if req.Session == nil {
+		return "mcp"
 	}
-	return "mcp"
+	return initializeClientName(req.Session.InitializeParams())
+}
+
+// initializeClientName is the agent identity of the initialize
+// params: the clientInfo.name, "mcp" when the client sent none. The
+// connected sighting uses the same identity, so a client is
+// readable the same way on every surface.
+func initializeClientName(params *mcp.InitializeParams) string {
+	if params == nil || params.ClientInfo == nil || params.ClientInfo.Name == "" {
+		return "mcp"
+	}
+	return reservedName(params.ClientInfo.Name)
+}
+
+// discoverClientName is the client name of a server/discover request
+// (the 2026-07-28 protocol, which identifies per request): the
+// clientInfo that rides the request's _meta. "" when the request is
+// not a discover or carries no name.
+func discoverClientName(params mcp.Params) string {
+	dp, ok := params.(*mcp.DiscoverParams)
+	if !ok || dp == nil {
+		return ""
+	}
+	v, ok := dp.Meta[mcp.MetaKeyClientInfo]
+	if !ok {
+		return ""
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	var impl mcp.Implementation
+	if err := json.Unmarshal(b, &impl); err != nil {
+		return ""
+	}
+	return impl.Name
+}
+
+// reservedName prefixes the names memorAI itself uses — the machine
+// proposers, user, policy — with mcp: (phase 4, task 1), so a client
+// connecting under one of them can never be read as the user, the
+// policy decider or one of the internal proposers.
+func reservedName(name string) string {
+	if strings.HasPrefix(name, "memorai-") || name == "user" || name == "policy" {
+		return "mcp:" + name
+	}
+	return name
+}
+
+// sightingRepo is the sightings table's repo for the server's
+// resolved repo id: the id itself, or "global" when the server runs
+// outside every repo.
+func sightingRepo(serverRepo string) string {
+	if serverRepo == "" {
+		return "global"
+	}
+	return serverRepo
 }
 
 // appliedAloneReply renders the reply to a proposal the policy
@@ -964,9 +1046,13 @@ func queryHandler(d *db.DB, scopes []string, home string) mcp.ToolHandlerFor[que
 
 // briefHandler reports the brief for the server's read scope
 // (design §3): the current rules, decisions and lessons with their
-// citations and the pending count, bounded in bytes.
-func briefHandler(d *db.DB, scopes []string) mcp.ToolHandlerFor[any, any] {
+// citations and the pending count, bounded in bytes. The session
+// received the repo's rules: a receiving sighting is recorded for
+// the client, and its error is dropped — a sighting must never fail
+// the tool.
+func briefHandler(d *db.DB, scopes []string, serverRepo string) mcp.ToolHandlerFor[any, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+		_ = sightings.Record(d, clientName(req), sightings.Receiving, sightingRepo(serverRepo), time.Now())
 		b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, time.Now())
 		if err != nil {
 			return nil, nil, err

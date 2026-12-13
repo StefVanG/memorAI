@@ -374,6 +374,36 @@ func (d *DB) Write(ctx context.Context, fn func(tx *sql.Tx) ([]Event, error)) er
 	return nil
 }
 
+// WriteSighting upserts the sighting row (client, kind, repo) with
+// its at timestamp, overwriting the previous at in place. It is the
+// only write outside Write's audit rule: a sighting is an
+// observation log, not memory, and auditing every session start
+// would grow the audit by one row per session. It may touch only
+// the sightings table.
+func (d *DB) WriteSighting(ctx context.Context, client, kind, repo, at string) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("memorai: begin sighting: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tx.Rollback()
+		}
+	}()
+	if _, err := tx.Exec(
+		`INSERT INTO sightings(client, kind, repo, at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(client, kind, repo) DO UPDATE SET at=excluded.at`,
+		client, kind, repo, at); err != nil {
+		return fmt.Errorf("memorai: sighting: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("memorai: commit sighting: %w", err)
+	}
+	committed = true
+	return nil
+}
+
 // Audit returns up to limit recent audit rows, newest first.
 func (d *DB) Audit(ctx context.Context, limit int) ([]AuditRow, error) {
 	rows, err := d.sql.QueryContext(ctx,

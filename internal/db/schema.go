@@ -324,6 +324,16 @@ INSERT OR IGNORE INTO settings(key, value) VALUES('ledger_since', strftime('%Y-%
 	`
 ALTER TABLE pass2 ADD COLUMN model TEXT NOT NULL DEFAULT '';
 `,
+	// Migration 14: the sightings table (v1, task 2): which agent
+	// client reached memorAI (connected, the first message that
+	// identifies the client to the MCP server) and which session
+	// received a repo's rules (receiving, a session start). An
+	// observation log, not memory: the row is overwritten in place
+	// on the next sighting (WriteSighting, the only unaudited
+	// write), and the table never enters recall, brief or rules.
+	`
+CREATE TABLE sightings(client TEXT NOT NULL, kind TEXT NOT NULL, repo TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(client, kind, repo));
+`,
 }
 
 // SchemaV1 returns the migration-1 SQL. Exported for tests in other

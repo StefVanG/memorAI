@@ -6,6 +6,7 @@
 package cli
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/sightings"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -24,7 +26,10 @@ import (
 const maxSessionStartLines = 40
 
 // runSessionStart is the session hook. Extra args are ignored: a hook
-// that is ever invoked wrong must still report, not fail.
+// that is ever invoked wrong must still report, not fail. The
+// --client flag names the agent the hook runs for: a receiving
+// sighting is recorded for that client and the working directory's
+// repo.
 func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 	d, err := openDB(store.Home())
 	if err != nil {
@@ -34,6 +39,25 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 		return 0
 	}
 	defer d.Close()
+	fs := flag.NewFlagSet("session-start", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	client := fs.String("client", "", "the agent client to record a receiving sighting for")
+	_ = fs.Parse(rest) // a wrong invocation still reports, not fails
+	if *client != "" {
+		// The working directory's repo, or global outside a
+		// repo (or when it cannot be resolved).
+		repo := "global"
+		if cfg, err := store.LoadConfig(store.Home()); err == nil {
+			if wd, err := os.Getwd(); err == nil {
+				if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
+					repo = id
+				}
+			}
+		}
+		// The error is dropped: a sighting must never fail the
+		// session.
+		_ = sightings.Record(d, *client, sightings.Receiving, repo, now)
+	}
 	if err := SessionStart(d, store.Home(), stdout, now); err != nil {
 		fmt.Fprintf(stdout, "memorai: %s\n", unprefixed(err))
 	}

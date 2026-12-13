@@ -28,6 +28,7 @@ import (
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/sightings"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -2056,5 +2057,97 @@ func TestSaidByValidationRedacted(t *testing.T) {
 		if !strings.Contains(text, part) {
 			t.Errorf("the error text lost the constraint, lacks %q: %s", part, text)
 		}
+	}
+}
+
+// waitForSightings polls sightings.List until want sees the rows or
+// the budget runs out: the server handles incoming messages on an
+// async goroutine (the go-sdk's jsonrpc layer), so the connected
+// sighting written from the initialized notification can lag behind
+// client.Connect returning.
+func waitForSightings(t *testing.T, d *db.DB, want func([]sightings.Sighting) bool) []sightings.Sighting {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		all, err := sightings.List(d)
+		if err != nil {
+			t.Fatalf("sightings.List: %v", err)
+		}
+		if want(all) {
+			return all
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for sightings; last: %#v", all)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestMCPInitializeRecordsConnected: a client that connects is
+// recorded as a connected sighting for the repo the server runs in —
+// the initialized notification carries the client's identity.
+func TestMCPInitializeRecordsConnected(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	id := rootID(t, repoPath)
+	connectAs(t, home, repoPath, "test-client", d)
+	all := waitForSightings(t, d, func(all []sightings.Sighting) bool { return len(all) == 1 })
+	if all[0].Client != "test-client" || all[0].Kind != sightings.Connected || all[0].Repo != id {
+		t.Fatalf("sighting = (%s, %s, %s), want (test-client, connected, %s)", all[0].Client, all[0].Kind, all[0].Repo, id)
+	}
+}
+
+// TestMCPLegacyInitializeRecordsConnected: a legacy-protocol client
+// (no server/discover: the initialized notification is its identify)
+// is recorded the same way, through the session's initialize params.
+func TestMCPLegacyInitializeRecordsConnected(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	id := rootID(t, repoPath)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := mcpserver.New(d, home, repoPath).Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	t.Cleanup(func() { ss.Close() })
+	client := mcp.NewClient(&mcp.Implementation{Name: "legacy-client", Version: "v0.0.0"}, nil)
+	cs, err := client.Connect(ctx, ct, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { cs.Close() })
+	all := waitForSightings(t, d, func(all []sightings.Sighting) bool { return len(all) == 1 })
+	if all[0].Client != "legacy-client" || all[0].Kind != sightings.Connected || all[0].Repo != id {
+		t.Fatalf("sighting = (%s, %s, %s), want (legacy-client, connected, %s)", all[0].Client, all[0].Kind, all[0].Repo, id)
+	}
+}
+
+// TestMCPSessionStartToolRecordsReceiving: a session that calls
+// memorai_session_start (or memorai_brief) is recorded as a
+// receiving sighting for the client and the repo — one row per
+// triple: the second call overwrites the same row, it does not
+// append.
+func TestMCPSessionStartToolRecordsReceiving(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	id := rootID(t, repoPath)
+	cs, ctx := connectAs(t, home, repoPath, "test-client", d)
+	if _, isErr := callTool(t, ctx, cs, "memorai_session_start", nil); isErr {
+		t.Fatal("memorai_session_start returned a tool error")
+	}
+	if _, isErr := callTool(t, ctx, cs, "memorai_brief", nil); isErr {
+		t.Fatal("memorai_brief returned a tool error")
+	}
+	all := waitForSightings(t, d, func(all []sightings.Sighting) bool { return len(all) == 2 })
+	var found bool
+	for _, s := range all {
+		if s.Kind == sightings.Receiving {
+			found = true
+			if s.Client != "test-client" || s.Repo != id {
+				t.Fatalf("receiving sighting = (%s, %s, %s), want (test-client, receiving, %s)", s.Client, s.Kind, s.Repo, id)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no receiving sighting among %#v", all)
 	}
 }
