@@ -926,6 +926,57 @@ func TestInitRootsMissingFolder(t *testing.T) {
 	}
 }
 
+// TestInitRootsRelativeStoredAbsolute: a relative root ("--roots .")
+// is stored as the absolute folder it named, so a later scan from
+// another working directory still walks the same folder.
+func TestInitRootsRelativeStoredAbsolute(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init", "--roots", "."}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init --roots . exited %d: %s", rc, errOut.String())
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Roots) != 1 || cfg.Roots[0] != dir {
+		t.Fatalf("roots = %q, want [%q]", cfg.Roots, dir)
+	}
+}
+
+// TestInitRootsRefusesSymlink: the scan never follows a symlink, a
+// root included, so a symlinked root would scan nothing. init refuses
+// it before anything is written and names the folder it points to.
+func TestInitRootsRefusesSymlink(t *testing.T) {
+	now := time.Now()
+	home := filepath.Join(t.TempDir(), "home")
+	t.Setenv("MEMORAI_HOME", home)
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "code")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	rc := cli.Run([]string{"init", "--roots", link}, &out, &errOut, now)
+	if rc == 0 {
+		t.Fatalf("init --roots <symlink> exited 0: %s", out.String())
+	}
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut.String(), "symlink") || !strings.Contains(errOut.String(), resolved) {
+		t.Errorf("stderr = %q, want it to say symlink and name %s", errOut.String(), resolved)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the home was created for a refused root (stat err = %v)", err)
+	}
+}
+
 // TestInitRootsKeepsInitializedHome: the guided first run is for a
 // fresh home only. On an initialized home, init --roots is refused and
 // the roots the user already has stay exactly as they were (spec: an

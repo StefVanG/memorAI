@@ -365,7 +365,8 @@ func splitRoots(v string) ([]string, bool) {
 // as written: a ~/ prefix stays in the file and is expanded at read
 // time (docs/design.md §8) — and runs the scan.
 func initWithRoots(home string, roots []string, stdout, stderr io.Writer) int {
-	if err := checkRoots(roots); err != nil {
+	roots, err := checkRoots(roots)
+	if err != nil {
 		return fail(err, stderr)
 	}
 	if err := store.Init(home); err != nil {
@@ -420,7 +421,8 @@ func initInteractive(home string, stdout, stderr io.Writer) int {
 	if !ok {
 		return fail(errors.New("no root folders given; pass them with --roots"), stderr)
 	}
-	if err := checkRoots(folders); err != nil {
+	folders, err = checkRoots(folders)
+	if err != nil {
 		return fail(err, stderr)
 	}
 	if err := store.Init(home); err != nil {
@@ -469,25 +471,48 @@ func initInteractive(home string, stdout, stderr io.Writer) int {
 }
 
 // checkRoots verifies that every root folder exists and is a
-// directory; the error names the folder it refuses.
-func checkRoots(roots []string) error {
+// directory, not a symlink; the error names the folder it refuses.
+// It returns the roots to store: a relative one made absolute, the
+// others as written.
+func checkRoots(roots []string) ([]string, error) {
+	var out []string
 	for _, r := range roots {
 		p, err := initExpand(r)
 		if err != nil {
-			return fmt.Errorf("root %s: %v", r, err)
+			return nil, fmt.Errorf("root %s: %v", r, err)
 		}
-		fi, err := os.Stat(p)
+		fi, err := os.Lstat(p)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return fmt.Errorf("root %s does not exist", r)
+				return nil, fmt.Errorf("root %s does not exist", r)
 			}
-			return fmt.Errorf("root %s: %v", r, err)
+			return nil, fmt.Errorf("root %s: %v", r, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			// The scan never follows a symlink, a root included
+			// (repos.Scan): a symlinked root would scan nothing.
+			target, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				return nil, fmt.Errorf("root %s is a symlink that does not resolve: %v", r, err)
+			}
+			return nil, fmt.Errorf("root %s is a symlink; give the folder it points to: %s", r, target)
 		}
 		if !fi.IsDir() {
-			return fmt.Errorf("root %s is not a folder", r)
+			return nil, fmt.Errorf("root %s is not a folder", r)
 		}
+		// A relative root is stored absolute: the scan resolves
+		// roots against its own working directory, which is not
+		// the one init ran in. A ~ form stays as written.
+		if !strings.HasPrefix(r, "~") && !filepath.IsAbs(r) {
+			abs, err := filepath.Abs(r)
+			if err != nil {
+				return nil, fmt.Errorf("root %s: %v", r, err)
+			}
+			r = abs
+		}
+		out = append(out, r)
 	}
-	return nil
+	return out, nil
 }
 
 // initExpand expands the ~ prefix the way the config's roots are

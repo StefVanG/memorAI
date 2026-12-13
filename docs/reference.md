@@ -45,6 +45,14 @@ with an explicit error, a home that sits inside a git work tree (the
 data home must live outside every repo) and a home that still carries
 the phase-1 layout (`.git/`, `facts/`).
 
+On a fresh home, `memorai init --roots <folder>,<folder>` (or the
+questions `init` asks on a terminal) also stores the folders as
+`roots` and registers the repos found in them. Every folder must
+exist and be a real folder, not a symlink (the scan never follows
+one; the error names the folder it points to); a relative folder is
+stored as its absolute path. On an initialized home `--roots` is
+refused and the roots stay as they are.
+
 Point `roots` at the folders that hold your repos:
 
 ```sh
