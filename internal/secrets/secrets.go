@@ -258,7 +258,8 @@ func mergeSpans(in []span) []span {
 // of entropy or more; (b) a segment out of context, at 4.3 bits/char
 // or more and mixing upper, lower and digits; (c) the whole token as
 // standard base64 of 40+ chars that mixes digits and letters and
-// decodes to at least 50% non-printable bytes.
+// decodes to at least 50% non-printable bytes, unless it starts with
+// "/" (an absolute path, see opaqueBase64).
 func uncertain(tok, before string) bool {
 	if len(before) > 40 {
 		before = before[len(before)-40:]
@@ -373,8 +374,19 @@ func shannon(s string) float64 {
 // opaqueBase64 reports whether tok is standard base64 of 40 or more
 // chars that decodes to at least half non-printable bytes. It also
 // requires a digit and a letter: a pure-letter blob is
-// indistinguishable from a long identifier.
+// indistinguishable from a long identifier. A token that starts with
+// "/" is an absolute (or ~/) path, not a blob: a path of letters,
+// digits and slashes is valid base64 text and, at a length divisible
+// by four, decodes to mostly non-printable bytes — about a third of
+// such paths used to be dropped. The cost: a blob whose first char
+// is "/" (1 in 64 of uniformly random blobs) is no longer judged
+// here; near a context word rule (a) still judges its segments of 24
+// chars or more, and out of context rule (b) still catches a segment
+// that mixes upper, lower and digits at high entropy.
 func opaqueBase64(tok string) bool {
+	if strings.HasPrefix(tok, "/") {
+		return false
+	}
 	if len(tok) < 40 || !hasDigitAndLetter(tok) || !b64Re.MatchString(tok) {
 		return false
 	}

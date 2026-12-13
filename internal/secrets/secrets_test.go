@@ -292,6 +292,50 @@ func TestCleanKeepsIdentifiersAndPaths(t *testing.T) {
 	}
 }
 
+// TestCleanKeepsAbsolutePathsShapedLikeBase64: an absolute path made
+// only of letters, digits and "/" is valid base64 text, and when its
+// length is a multiple of four it decodes to mostly non-printable
+// bytes — rule (c) used to drop it as an opaque blob (a macOS CI temp
+// dir tripped the doctor's config scan). Absolute and ~/ paths are
+// kept; the control shows a blob that starts with "/" is still
+// dropped when a context word is near.
+func TestCleanKeepsAbsolutePathsShapedLikeBase64(t *testing.T) {
+	cases := []string{
+		`roots: ["/var/folders/v7/8onvkqej1q5aqzccu5nuqi4s0000gn/T/TestSecretsNeverStored62324866/001/code"]`,
+		"see /projects/api/go/x86/internal/code/repos now",
+		"see /Projects2026/repos/code/home/home/test/node now",
+		"see ~/projects/data/api/Projects2026/v2/code/data now",
+	}
+	for _, text := range cases {
+		t.Run(text, func(t *testing.T) {
+			got, d := Clean(text)
+			if got != text {
+				t.Fatalf("Clean changed a path:\n got %q\nwant %q", got, text)
+			}
+			if d != (Dropped{}) {
+				t.Fatalf("Dropped = %+v, want zero", d)
+			}
+		})
+	}
+	// The control isolates rule (a): a slash-leading token whose one
+	// segment is lowercase and digits only (so rule (b), which needs
+	// upper case too, never fires) is kept with a neutral prefix and
+	// dropped right after a context word.
+	t.Run("leading-slash blob judged by rule (a) alone", func(t *testing.T) {
+		tok := "/q7w3e9r1t5y8u2i6o4p0a7s3d9f1g5h8j2k6l4z0x8c"
+		if got, d := Clean("the file is " + tok); strings.Contains(got, "[dropped]") || d != (Dropped{}) {
+			t.Fatalf("out of context: Clean = %q, Dropped = %+v; want the token kept (rule (b) must not fire)", got, d)
+		}
+		got, d := Clean("the token is " + tok)
+		if strings.Contains(got, tok) {
+			t.Fatalf("in context: Clean leaked token in %q", got)
+		}
+		if d.Uncertain != 1 {
+			t.Fatalf("in context: Dropped = %+v, want one uncertain span", d)
+		}
+	})
+}
+
 // TestCleanKeepsLegitTokens: commit IDs, digests, UUIDs, file paths,
 // credential-free URLs and prose pass through with nothing dropped.
 func TestCleanKeepsLegitTokens(t *testing.T) {
