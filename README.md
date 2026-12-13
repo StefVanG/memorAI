@@ -1,6 +1,29 @@
-# memorAI
+<p align="center">
+  <img src="docs/images/logo.svg" alt="memorAI" width="120">
+</p>
 
-Local memory for coding agents — Claude Code, Codex and Qwen Code — that you govern.
+<h1 align="center">memorAI</h1>
+<p align="center"><b>Local memory for coding agents that you govern</b><br>Claude Code, Codex and Qwen Code share one reviewed memory. One Go binary, offline core.</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/go-1.27.3%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27.3+"></a>
+  <a href="https://github.com/StefVanG/memorAI/actions/workflows/ci.yml"><img src="https://github.com/StefVanG/memorAI/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/StefVanG/memorAI/tags"><img src="https://img.shields.io/github/v/tag/StefVanG/memorAI?label=release" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS | Linux">
+  <img src="https://img.shields.io/badge/offline%20core-no%20telemetry-brightgreen" alt="Offline core, no telemetry">
+</p>
+
+<p align="center">
+  <a href="#why-memorai-when-there-are-plenty-of-free-memory-projects">Why memorAI</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
+---
 
 You state a fact, a decision, a lesson or a rule once. memorAI keeps it in a private local database, serves it to every agent at the start of each session, tells you where a copy of it has drifted in your repos, and never lets an agent's own idea become memory without a decision. One Go binary, offline, no model required.
 
@@ -27,6 +50,48 @@ What only memorAI does, among them:
 6. **Offline and private by construction.** No listener, no telemetry, no network in the core. The data home is `0700`, outside every repo; known secret patterns are refused at write time and hidden on every output. Mining your chat histories with a model is optional, off by default, and only ever produces review candidates.
 
 What it is not: not a team or cloud service (one person, one machine — portable with an encrypted backup), and not a vector search engine (exact keys and full-text search, deliberately).
+
+## How it works
+
+**A memory's journey.** Nothing an agent proposes becomes memory without a decision:
+
+```mermaid
+flowchart LR
+  A["Agent proposes<br/>note · decision · lesson · rule"] --> Q["Review queue<br/>with memorAI's own evidence"]
+  Q --> Y["You decide"]
+  Q -.->|"while you are away"| R["Your named<br/>reviewer agent"]
+  Q -.->|"category earned autonomy"| X["Applied alone,<br/>reported, undoable"]
+  Y --> S[("Store<br/>new version + audit event")]
+  R --> S
+  X --> S
+  S --> B["Every agent's next<br/>session brief"]
+```
+
+**What talks to what.** One local binary between your agents and one private database; no server, no listener:
+
+```mermaid
+flowchart LR
+  subgraph agents["Your agents"]
+    C["Claude Code"]
+    X["Codex"]
+    Q["Qwen Code"]
+  end
+  agents <-->|"MCP (stdio)"| M["memorai<br/>one Go binary"]
+  U["You (CLI)"] --> M
+  M <--> D[("~/.memorai<br/>SQLite, mode 0700")]
+  M -.->|"reads"| R["Your repos"]
+  M -.->|"reads"| H["Chat histories"]
+```
+
+**Drift check.** A fact bound to its copies in your files; `memorai check` prints the copies that disagree:
+
+```mermaid
+flowchart LR
+  F[("fact api.port = 8080")] --> A["site/.env:3<br/>8080 ✓"]
+  F --> B["docs/setup.md:41<br/>8080 ✓"]
+  F --> C["infra/compose.yml:12<br/>8000 ✗"]
+  C --> K["memorai check<br/>reports repo:file:line"]
+```
 
 ## Install
 
@@ -88,6 +153,42 @@ An example configuration is in [`docs/example-config.json`](docs/example-config.
 - The agent identity is the name an MCP client declares: a trust assumption for cooperating local agents, not authentication. Anything that runs as you can also open the database file.
 - Secret detection is pattern-based; it catches known shapes, not every secret.
 - One maintainer, young project (first commits October 2026). Design and rationale: [`docs/design.md`](docs/design.md).
+
+## Documentation
+
+| Document | What it is for |
+|---|---|
+| [`docs/reference.md`](docs/reference.md) | Every command, MCP tool and configuration key |
+| [`docs/example-config.json`](docs/example-config.json) | A starting configuration (keys it leaves out keep their defaults) |
+| [`docs/design.md`](docs/design.md) | The design and its rationale |
+| [`docs/history-formats.md`](docs/history-formats.md) | The agent chat-history formats the miner reads |
+| [`SECURITY.md`](SECURITY.md) | What memorAI protects, what touches the disk and the network, how to report a vulnerability |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed in each release |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute |
+
+## Contributing
+
+Issues and pull requests are welcome. Before a pull request:
+
+```sh
+gofmt -l .            # must print nothing
+go vet ./...
+go build ./...
+go test ./... -race
+```
+
+A bug fix comes with a test that fails before it; tests use synthetic data only; new dependencies are discussed in an issue first. The full rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md); vulnerabilities go through [`SECURITY.md`](SECURITY.md), never a public issue.
+
+## Acknowledgments
+
+memorAI stands on these open-source libraries:
+
+- [age](https://github.com/FiloSottile/age) — the encryption of `memorai backup`
+- [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk) — the MCP server every agent talks to
+- [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — SQLite in pure Go, no C toolchain needed
+- [jsonschema-go](https://github.com/google/jsonschema-go) — the schemas of the MCP tools
+- [klauspost/compress](https://github.com/klauspost/compress) — zstd, to read compressed Codex histories
+- [golang.org/x/term](https://pkg.go.dev/golang.org/x/term) — the passphrase prompt
 
 ## License
 
