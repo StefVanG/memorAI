@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2135,6 +2136,240 @@ func TestProposeStoresBucketNamedRepo(t *testing.T) {
 	if it2.Bucket != "add|note|S3|repo|docs|normal|agent" {
 		t.Fatalf("plain bucket = %q, want the docs bucket", it2.Bucket)
 	}
+}
+
+// proposedNote builds the note a record proposal carries: source
+// class S3 (mined, a candidate only) with one statement evidence.
+func proposedNote(key, text string) records.Record {
+	return records.Record{
+		Kind: "note", Key: key, Scope: "global", Text: text,
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}
+}
+
+// TestApproveEditedRecord (v1, task 3): the user's edit is stored as
+// the user's own record — S1, decided by the user — with its evidence
+// linking back to the proposal, and the proposal closes as rejected,
+// replaced by the edit: not a clean approval of the agent's change.
+func TestApproveEditedRecord(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	it, err := ProposeRecord(d, store.Config{}, "mcp", proposedNote("test.run", "Run tests"), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var rec records.Record
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	rec.Text = "Run the race tests"
+	edited, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+
+	newID, err := ApproveEdited(d, it.ID, edited, now)
+	if err != nil {
+		t.Fatalf("ApproveEdited: %v", err)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "rejected" {
+		t.Fatalf("item state = %q, want rejected (the edit replaces the proposal)", got.State)
+	}
+	if got.DecidedBy != "user" {
+		t.Fatalf("item decided_by = %q, want user", got.DecidedBy)
+	}
+	if want := "replaced by your edit: " + newID; got.Checked != want {
+		t.Fatalf("item checked = %q, want %q", got.Checked, want)
+	}
+	if !strings.HasPrefix(got.Checked, "replaced by your edit: note-") {
+		t.Fatalf("item checked = %q, want the replaced-by-your-edit line naming the note", got.Checked)
+	}
+	r, err := records.Get(d, "note", "test.run", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.Text != "Run the race tests" {
+		t.Fatalf("stored note text = %q, want the edited text", r.Text)
+	}
+	if r.DecidedBy != "user" || r.SourceClass != "S1" {
+		t.Fatalf("stored note decided_by %q class %q, want user S1 (the user's own record)", r.DecidedBy, r.SourceClass)
+	}
+	if want := fmt.Sprintf("note-%d", r.Row); newID != want {
+		t.Fatalf("new id = %q, want the stored note's id %q", newID, want)
+	}
+	if len(r.Evidence) != 1 {
+		t.Fatalf("evidence = %d rows, want 1 (the link to the proposal)", len(r.Evidence))
+	}
+	if !strings.HasPrefix(r.Evidence[0].Summary, "edited from proposal note-") {
+		t.Fatalf("evidence summary = %q, want the edited-from-proposal link", r.Evidence[0].Summary)
+	}
+}
+
+// TestApproveEditedFact (v1, task 3): the edited fact value is stored
+// as stated by the user, and the proposal closes as replaced by the
+// edit, the checked line naming the fact's key.
+func TestApproveEditedFact(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("api.port", "8081", "guessed in session"), now)
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var f facts.Fact
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	f.Value = "8082"
+	edited, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+
+	newID, err := ApproveEdited(d, it.ID, edited, now)
+	if err != nil {
+		t.Fatalf("ApproveEdited: %v", err)
+	}
+	if newID != "api.port" {
+		t.Fatalf("new id = %q, want the fact's key", newID)
+	}
+	cur, err := facts.Get(d, "api.port")
+	if err != nil {
+		t.Fatalf("facts.Get: %v", err)
+	}
+	if cur.Value != "8082" {
+		t.Fatalf("current fact value = %q, want the edited 8082", cur.Value)
+	}
+	if cur.SourceClass != "S1" {
+		t.Fatalf("stored fact source class = %q, want S1 (stated by the user)", cur.SourceClass)
+	}
+	if len(cur.Evidence) != 1 || !strings.HasPrefix(cur.Evidence[0].Summary, "edited from proposal fact-") {
+		t.Fatalf("evidence = %+v, want one row linking to the proposal", cur.Evidence)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "rejected" {
+		t.Fatalf("item state = %q, want rejected (the edit replaces the proposal)", got.State)
+	}
+	if want := "replaced by your edit: api.port"; got.Checked != want {
+		t.Fatalf("item checked = %q, want %q", got.Checked, want)
+	}
+}
+
+// TestApproveEditedRefusals (v1, task 3, review focus 6): an edit that
+// changes nothing, changes the proposal's identity (kind, key), or is
+// not JSON at all is refused, and an edge item is not editable — every
+// refusal leaves the item open and the audit untouched.
+func TestApproveEditedRefusals(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	it, err := ProposeRecord(d, store.Config{}, "mcp", proposedNote("test.run", "Run tests"), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var rec records.Record
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	same, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	kindChanged := rec
+	kindChanged.Kind = "rule"
+	bKind, err := json.Marshal(kindChanged)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	keyChanged := rec
+	keyChanged.Key = "test.other"
+	bKey, err := json.Marshal(keyChanged)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	scopeChanged := rec
+	scopeChanged.Scope = "repo:" + strings.Repeat("a", 40)
+	bScope, err := json.Marshal(scopeChanged)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	auditCount := func() int {
+		var n int
+		if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM audit`).Scan(&n); err != nil {
+			t.Fatalf("count audit: %v", err)
+		}
+		return n
+	}
+	before := auditCount()
+	refuse := func(name string, item int64, edited []byte) {
+		t.Run(name, func(t *testing.T) {
+			_, err := ApproveEdited(d, item, edited, now)
+			if err == nil {
+				t.Fatal("ApproveEdited succeeded, want a refusal")
+			}
+			got, gerr := Get(d, item)
+			if gerr != nil {
+				t.Fatalf("Get: %v", gerr)
+			}
+			if got.State != "open" {
+				t.Fatalf("item state = %q, want open (the refusal commits nothing)", got.State)
+			}
+			if after := auditCount(); after != before {
+				t.Fatalf("audit rows %d -> %d, want unchanged", before, after)
+			}
+		})
+	}
+	refuse("record-unchanged", it.ID, same)
+	refuse("record-kind", it.ID, bKind)
+	refuse("record-key", it.ID, bKey)
+	refuse("record-scope", it.ID, bScope)
+	refuse("record-invalid", it.ID, []byte("{not json"))
+
+	fit := mustPropose(t, d, store.Config{}, "mcp", proposedFact("api.port", "8081", "guessed in session"), now)
+	fbody, err := EditableJSON(fit)
+	if err != nil {
+		t.Fatalf("EditableJSON (fact): %v", err)
+	}
+	var ff facts.Fact
+	if err := json.Unmarshal(fbody, &ff); err != nil {
+		t.Fatalf("unmarshal the editable JSON (fact): %v", err)
+	}
+	fsame, err := json.Marshal(ff)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	fkey := ff
+	fkey.Key = "api.ports"
+	bFKey, err := json.Marshal(fkey)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	before = auditCount()
+	refuse("fact-unchanged", fit.ID, fsame)
+	refuse("fact-key", fit.ID, bFKey)
+	refuse("fact-invalid", fit.ID, []byte("[1,"))
+
+	edgeFixture(t, d)
+	rs := loadRS(t, d)
+	eit := proposeImageEdge(t, d, rs, "mcp", now)
+	before = auditCount()
+	refuse("edge", eit.ID, []byte(`{"note":"not an edge edit"}`))
 }
 
 // TestApproveFactChangeRefusedAfterUndo (phase 4, review round 1,

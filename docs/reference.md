@@ -129,7 +129,7 @@ memorai rule <key> <text> [--repo <path>] [--evidence <text>]
 memorai record history <kind> <key> [--repo <path>]
 memorai pending [--mined]
 memorai show <id>
-memorai approve <id>
+memorai approve <id> [--edit [--from <file|->]]
 memorai reject <id>
 memorai undo <id> --reason <text>
 memorai retract <kind> <key> --reason <text> [--repo <path>]
@@ -220,6 +220,20 @@ memorai restore --check
   replace rendered the same way (or `replaces: nothing (new)`); the
   output is redacted. `approve` and `reject` are human-only at the
   CLI.
+- `approve <id> --edit` approves with your own edit instead of the
+  proposal: `--edit` opens the proposal's JSON in `$EDITOR` (fallback
+  `vi`) at `$MEMORAI_HOME/edit-<id>.json`, removed afterwards, or
+  `--from <file|->` reads the edited JSON without an editor (a path,
+  or `-` for stdin — for scripts and the page). The edit must be the
+  proposal's JSON with only the content changed — a changed fact key,
+  or record kind/key/scope, unchanged JSON, or invalid JSON is
+  refused, and edge items have no editable form; a refusal commits
+  nothing. The stored content is your own record (a fact stated, a
+  record stated as you, S1), its single evidence linking back to the
+  proposal it replaced, and the proposal closes as rejected,
+  "replaced by your edit: <new-id>": a correction, not a clean
+  approval — it does not count toward the proposer's earned
+  autonomy.
 - `undo <id> --reason <text>` reverses an approved change while it
   is still current: a new fact or record is retracted, a changed
   one is stored again at its previous row (value and evidence), an

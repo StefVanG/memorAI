@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1364,13 +1365,22 @@ func runShow(rest []string, stdout, stderr io.Writer) int {
 
 // runApprove stores the proposed change as the human decided, for
 // every target: facts via the fact path, records through the record
-// path — change and audit event in one write (design §3). Nothing in
-// a target repo is touched.
+// path — change and audit event in one write (design §3). --edit
+// approves with the user's own edit instead: the edit is stored as
+// the user's record and the proposal closes as replaced by it (v1,
+// task 3). Nothing in a target repo is touched.
 func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	fs := newFlagSet("approve", stderr)
+	var edit bool
+	var from string
+	fs.BoolVar(&edit, "edit", false, "approve with your edit: it is stored as your own record and the proposal is replaced by it")
+	fs.StringVar(&from, "from", "", "the edited JSON to approve (a file path, or - for stdin) instead of opening the editor")
 	pos, err := parseArgs(fs, rest)
 	if err != nil || len(pos) != 1 {
-		return usageErr(stderr, "usage: memorai approve <id>  (id: fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
+		return usageErr(stderr, "usage: memorai approve <id> [--edit [--from <file|->]]  (id: fact-<n>, edge-<n>, note-<n>, decision-<n>, lesson-<n> or rule-<n>)")
+	}
+	if from != "" && !edit {
+		return usageErr(stderr, "--from needs --edit")
 	}
 	d, err := openDB(store.Home())
 	if err != nil {
@@ -1381,11 +1391,66 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	if err != nil {
 		return fail(err, stderr)
 	}
-	if err := review.Approve(d, "user", "approved at the CLI", it.ID, now); err != nil {
+	if !edit {
+		if err := review.Approve(d, "user", "approved at the CLI", it.ID, now); err != nil {
+			return fail(err, stderr)
+		}
+		fmt.Fprintf(stdout, "approved: %s\n", pos[0])
+		return 0
+	}
+	edited, err := approveEditedJSON(it, from, stdout, stderr)
+	if err != nil {
 		return fail(err, stderr)
 	}
-	fmt.Fprintf(stdout, "approved: %s\n", pos[0])
+	newID, err := review.ApproveEdited(d, it.ID, edited, now)
+	if err != nil {
+		return fail(err, stderr)
+	}
+	fmt.Fprintf(stdout, "approved with your edit: %s (%s replaced)\n", newID, pos[0])
 	return 0
+}
+
+// approveEditedJSON is the edit behind approve --edit. --from <file|->
+// reads the edited JSON without an editor (scripts, the page, tests);
+// otherwise $EDITOR (fallback vi) opens the proposal's JSON at
+// $MEMORAI_HOME/edit-<id>.json, which is removed afterwards whether
+// the editor saved it or not.
+func approveEditedJSON(it review.Item, from string, stdout, stderr io.Writer) ([]byte, error) {
+	if from != "" {
+		if from == "-" {
+			return io.ReadAll(os.Stdin)
+		}
+		b, err := os.ReadFile(from)
+		if err != nil {
+			return nil, fmt.Errorf("memorai: read the edit: %w", err)
+		}
+		return b, nil
+	}
+	body, err := review.EditableJSON(it)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(store.Home(), "edit-"+strconv.FormatInt(it.ID, 10)+".json")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return nil, fmt.Errorf("memorai: write the edit file: %w", err)
+	}
+	defer os.Remove(path)
+	editor := os.Getenv("EDITOR")
+	if editor == "" {
+		editor = "vi"
+	}
+	cmd := exec.Command(editor, path)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("memorai: the editor: %w", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: read the edit: %w", err)
+	}
+	return b, nil
 }
 
 // runReject closes the review item as rejected, with the decision

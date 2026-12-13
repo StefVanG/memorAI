@@ -11,6 +11,7 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1746,6 +1747,211 @@ func Reject(d *db.DB, decidedBy, reason string, id int64, now time.Time) error {
 		})
 		return events, nil
 	})
+}
+
+// ApproveEdited closes item id as rejected with checked
+// "replaced by your edit: <new-id>" and stores the edited content as
+// the user's own record in one Write (v1, task 3): a correction, not
+// an approval of the agent's change, so the item's rejected state
+// keeps it out of the ledger's clean approvals (spec §6). Records are
+// stored with actor "user" and facts with actor "cli", as the CLI's
+// own record commands do; the record's evidence becomes "edited from
+// proposal <kind>-<id>: <original evidence>". Edge items are refused:
+// an edge's ends and quotes are memorAI's own, not the user's to
+// restate. A refusal commits nothing — the item stays open and the
+// audit is untouched. It returns the id of the stored record:
+// <kind>-<row> for a record, the fact's key for a fact.
+func ApproveEdited(d *db.DB, id int64, edited []byte, now time.Time) (string, error) {
+	var newID string
+	err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		nid, events, err := approveEditedTx(tx, id, edited, now)
+		if err != nil {
+			return nil, err
+		}
+		newID = nid
+		return events, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return newID, nil
+}
+
+// approveEditedTx is ApproveEdited inside the caller's write
+// transaction. The edit must be valid JSON of the proposal's own
+// shape: the proposal's identity (the fact's key; the record's kind,
+// key and scope) may not move, an edit that changes nothing is a
+// refusal (the user wanted to approve or reject, not restate), and
+// the stored content is re-validated from scratch — records.Validate
+// and facts.Validate run the secret gate over every stored string,
+// edited text included — before anything is written. The stored
+// record is the user's own: S1, decided by the user, with the single
+// statement evidence linking it back to the proposal it replaced.
+func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string, []db.Event, error) {
+	nowStr := now.UTC().Format(time.RFC3339)
+	it, err := openItem(tx, id)
+	if err != nil {
+		return "", nil, err
+	}
+	if it.Target == "edge" {
+		return "", nil, fmt.Errorf("memorai: edge-%d is an edge; edges cannot be edited", id)
+	}
+	// The item as proposed: the audit Before field, taken before
+	// the decision touches the item or its record.
+	before := jsonOf(it)
+	var changeEvents []db.Event
+	var newID string
+	if it.Target == "fact" {
+		var f facts.Fact
+		if err := json.Unmarshal(edited, &f); err != nil {
+			return "", nil, fmt.Errorf("memorai: the edit is not valid fact JSON: %v", err)
+		}
+		if f.Key != it.FactKey {
+			return "", nil, fmt.Errorf("memorai: the edit changes the fact's key; edit the value, never the identity")
+		}
+		if sameProposal(f, it.Proposal) {
+			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
+		}
+		// The user's own statement of the value, not the
+		// agent's guess: stated (S1), valid from now, with the
+		// evidence linking back to the proposal.
+		f.SourceClass = "S1"
+		f.ValidFrom = ""
+		f.Evidence = editedEvidence("fact", id, it.Proposal.Evidence)
+		if err := facts.Validate(f); err != nil {
+			return "", nil, err
+		}
+		if _, evs, err := facts.SetTx(tx, "cli", f, now); err != nil {
+			return "", nil, err
+		} else {
+			changeEvents = evs
+		}
+		// The fact's id is its key: it is what the user
+		// addresses it by, and what the checked line stores.
+		newID = f.Key
+	} else {
+		var r records.Record
+		if err := json.Unmarshal(edited, &r); err != nil {
+			return "", nil, fmt.Errorf("memorai: the edit is not valid record JSON: %v", err)
+		}
+		// The record's identity is (kind, key, scope): the
+		// open-proposal check and the current-row lookup both run
+		// on that triple, so an edit that moves it is a different
+		// record from the one proposed.
+		switch {
+		case r.Kind != it.Record.Kind:
+			return "", nil, fmt.Errorf("memorai: the edit changes the record's kind; edit the content, never the identity")
+		case r.Key != it.Record.Key:
+			return "", nil, fmt.Errorf("memorai: the edit changes the record's key; edit the content, never the identity")
+		case r.Scope != it.Record.Scope:
+			return "", nil, fmt.Errorf("memorai: the edit changes the record's scope; edit the content, never the identity")
+		}
+		if sameProposal(r, it.Record) {
+			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
+		}
+		r.SourceClass = "S1"
+		r.DecidedBy = "user"
+		r.ValidFrom = ""
+		r.Evidence = editedEvidence(it.Target, id, it.Record.Evidence)
+		if err := records.Validate(r); err != nil {
+			return "", nil, err
+		}
+		// The actor is "user": the CLI's own record commands
+		// store as the user, and this is the user's record.
+		old, evs, err := records.AddTx(tx, "user", r, now)
+		if err != nil {
+			return "", nil, err
+		}
+		changeEvents = evs
+		// The row the edit stored: the set event's row, or —
+		// the edit equalled the current row, a no-op Add — the
+		// current row the edit pointed at.
+		row := int64(0)
+		for i := range evs {
+			if evs[i].Table == "records" && evs[i].Op == "set" {
+				if n, perr := strconv.ParseInt(evs[i].RecordID, 10, 64); perr == nil {
+					row = n
+				}
+				break
+			}
+		}
+		if row == 0 {
+			row = old.Row
+		}
+		newID = fmt.Sprintf("%s-%d", r.Kind, row)
+	}
+	if ev, err := minedDecisionEvent(tx, "user", id, "rejected"); err != nil {
+		return "", nil, err
+	} else if ev != nil {
+		changeEvents = append(changeEvents, *ev)
+	}
+	checked := "replaced by your edit: " + newID
+	// The checked line is stored on the item and in the audit:
+	// through the secret gate, as every decision's metadata is.
+	if secrets.Contains(checked) {
+		return "", nil, errors.New("memorai: checked matches a secret pattern; not stored")
+	}
+	if _, err := tx.Exec(
+		`UPDATE review_items SET state='rejected', decided_by=?, decided_at=?, checked=? WHERE id=?`,
+		"user", nowStr, checked, id); err != nil {
+		return "", nil, err
+	}
+	it.State = "rejected"
+	it.DecidedBy = "user"
+	it.DecidedAt = nowStr
+	it.Checked = checked
+	return newID, append(changeEvents, db.Event{
+		Actor: "user", Op: "reject", Table: "review_items",
+		RecordID: strconv.FormatInt(id, 10), Before: before, After: jsonOf(it),
+	}), nil
+}
+
+// sameProposal reports whether the edited content a, parsed back from
+// the edit's JSON, is canonically the proposal b it came from —
+// nothing changed: a refusal, the user wanted to approve or reject.
+// Both sides marshal through the same struct, so field order and
+// formatting cannot fool the comparison.
+func sameProposal(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
+// editedEvidence is the single statement evidence of a record stored
+// from an approve --edit: it names the proposal the edit replaced and
+// carries the proposal's first evidence summary, so the stored record
+// stays self-contained (design §2) and the link is answerable from
+// the store alone.
+func editedEvidence(target string, id int64, original []facts.Evidence) []facts.Evidence {
+	summary := fmt.Sprintf("edited from proposal %s-%d", target, id)
+	if len(original) > 0 && original[0].Summary != "" {
+		summary += ": " + original[0].Summary
+	}
+	return []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: summary}}
+}
+
+// EditableJSON is what the editor shows: the proposal's Record or
+// Fact as JSON, indented. Edge items are refused — they have no
+// editable form (ApproveEdited refuses them, the editor never opens
+// for one).
+func EditableJSON(it Item) ([]byte, error) {
+	var v any
+	switch it.Target {
+	case "edge":
+		return nil, fmt.Errorf("memorai: edge-%d is an edge; edges cannot be edited", it.ID)
+	case "fact":
+		v = it.Proposal
+	default:
+		v = it.Record
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("memorai: encode the proposal of item %d for editing: %w", it.ID, err)
+	}
+	return append(b, '\n'), nil
 }
 
 // minedDecisionEvent records the decision on the mined row of item

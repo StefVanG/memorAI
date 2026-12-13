@@ -4343,3 +4343,157 @@ func TestPushCodexRereview(t *testing.T) {
 		}
 	})
 }
+
+// TestCLIApproveEditFrom (v1, task 3) is the scripted form of
+// approve --edit: --from reads the edited JSON without an editor, the
+// edit is stored as the user's own note, and the proposal closes as
+// replaced by the edit.
+func TestCLIApproveEditFrom(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+	it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
+		Kind: "note", Key: "test.run", Scope: "global", Text: "Run tests",
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	id := "note-" + strconv.FormatInt(it.ID, 10)
+
+	body, err := review.EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var rec records.Record
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	rec.Text = "Run the race tests"
+	edited, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+	editFile := filepath.Join(t.TempDir(), "edit.json")
+	if err := os.WriteFile(editFile, edited, 0o600); err != nil {
+		t.Fatalf("write the edit file: %v", err)
+	}
+
+	if rc := cli.Run([]string{"approve", id, "--edit", "--from", editFile}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("approve --edit --from exited %d: %s", rc, errOut.String())
+	}
+	r, err := records.Get(d, "note", "test.run", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if r.Text != "Run the race tests" {
+		t.Fatalf("stored note = %q, want the edited text", r.Text)
+	}
+	want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\n", r.Row, id)
+	if out.String() != want {
+		t.Fatalf("approve output = %q, want %q", out.String(), want)
+	}
+	got, err := review.Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("review.Get: %v", err)
+	}
+	if got.State != "rejected" {
+		t.Fatalf("item state = %q, want rejected (the edit replaced the proposal)", got.State)
+	}
+}
+
+// TestCLIApproveEditEditor (v1, task 3): without --from, approve
+// --edit opens the proposal's JSON at $MEMORAI_HOME/edit-<id>.json in
+// $EDITOR, takes the editor's save as the edit, and removes the file
+// afterwards — an editor that fails refuses the approval and leaves
+// the item open.
+func TestCLIApproveEditEditor(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+
+	propose := func(key, text string) (review.Item, string) {
+		t.Helper()
+		it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
+			Kind: "note", Key: key, Scope: "global", Text: text,
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+		}, now)
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		return it, "note-" + strconv.FormatInt(it.ID, 10)
+	}
+	writeEditor := func(t *testing.T, body string) string {
+		t.Helper()
+		ed := filepath.Join(t.TempDir(), "editor.sh")
+		if err := os.WriteFile(ed, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatalf("write the editor script: %v", err)
+		}
+		return ed
+	}
+
+	t.Run("the editor's save is the edit", func(t *testing.T) {
+		it, id := propose("test.run", "Run tests")
+		body, err := review.EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var rec records.Record
+		if err := json.Unmarshal(body, &rec); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		rec.Text = "Run the race tests"
+		edited, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		src := filepath.Join(t.TempDir(), "save.json")
+		if err := os.WriteFile(src, edited, 0o600); err != nil {
+			t.Fatalf("write the save: %v", err)
+		}
+		t.Setenv("EDITOR", writeEditor(t, "cp '"+src+"' \"$1\""))
+
+		if rc := cli.Run([]string{"approve", id, "--edit"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("approve --edit exited %d: %s", rc, errOut.String())
+		}
+		r, err := records.Get(d, "note", "test.run", "global")
+		if err != nil {
+			t.Fatalf("records.Get: %v", err)
+		}
+		if r.Text != "Run the race tests" {
+			t.Fatalf("stored note = %q, want the editor's save", r.Text)
+		}
+		want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\n", r.Row, id)
+		if out.String() != want {
+			t.Fatalf("output = %q, want %q", out.String(), want)
+		}
+		// The edit file is removed afterwards.
+		editFile := filepath.Join(home, "edit-"+strconv.FormatInt(it.ID, 10)+".json")
+		if _, err := os.Stat(editFile); !os.IsNotExist(err) {
+			t.Fatalf("the edit file %s still exists (err %v), want it removed", editFile, err)
+		}
+	})
+
+	t.Run("a failed editor refuses the approval", func(t *testing.T) {
+		it, id := propose("test.run2", "Run tests")
+		t.Setenv("EDITOR", writeEditor(t, "exit 1"))
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"approve", id, "--edit"}, &out, &errOut, now); rc == 0 {
+			t.Fatal("approve --edit succeeded although the editor failed")
+		}
+		got, err := review.Get(d, it.ID)
+		if err != nil {
+			t.Fatalf("review.Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open (the editor's failure commits nothing)", got.State)
+		}
+		editFile := filepath.Join(home, "edit-"+strconv.FormatInt(it.ID, 10)+".json")
+		if _, err := os.Stat(editFile); !os.IsNotExist(err) {
+			t.Fatalf("the edit file %s still exists (err %v), want it removed", editFile, err)
+		}
+	})
+}
