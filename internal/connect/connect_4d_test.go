@@ -385,3 +385,58 @@ func TestUndoOnlyLatestConnect(t *testing.T) {
 		t.Errorf("the first connect's hook was undone: %q", cmds)
 	}
 }
+
+// TestUndoRefusesNonMemoraiReplacedHook (third review): a replaced
+// hook must be a memorAI session-start command as well as one the
+// backup carries — a manifest naming the user's own unrelated hook
+// (present in the backup) is refused, the file and manifest kept.
+func TestUndoRefusesNonMemoraiReplacedHook(t *testing.T) {
+	f := newTestEnv(t)
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	mustSeed(t, settings, `{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memorai session-start"
+          },
+          {
+            "type": "command",
+            "command": "echo ready"
+          }
+        ]
+      }
+    ]
+  }
+}
+`)
+	cc := toolWithID(t, "claude-code")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	afterApply := mustRead(t, settings)
+	m := readManifest(t, f, "claude-code")
+	for i := range m.Actions {
+		if m.Actions[i].File == settings {
+			m.Actions[i].Replaced = "echo ready"
+		}
+	}
+	writeManifest(t, f, "claude-code", m)
+	if lines, err := connect.Undo(f.env(), "claude-code", now); err == nil {
+		t.Fatalf("Undo succeeded, want the non-memorAI replaced hook refused (lines %q)", lines)
+	}
+	if got := mustRead(t, settings); !bytes.Equal(got, afterApply) {
+		t.Errorf("Undo changed the settings file:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(backupDir(t, f, "claude-code"), "manifest.json")); err != nil {
+		t.Errorf("the manifest was not kept for the retry: %v", err)
+	}
+}

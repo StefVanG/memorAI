@@ -540,7 +540,10 @@ func checkManifest(toolID, dir string, env Env, acts []Action, mas []manifestAct
 			if _, ok := fileAction(acts, ma.File); !ok {
 				return fmt.Errorf("%s: no undo rule for %s", toolID, ma.File)
 			}
-			if ma.Replaced != "" && !replacedInBackup(dir, ma.File, ma.Replaced, env.Home) {
+			// The restored hook must be memorAI's own older form,
+			// not just any command the backup carries (third review).
+			if ma.Replaced != "" && (!memoraiHook(ma.Replaced) ||
+				!replacedInBackup(dir, ma.File, ma.Replaced, env.Home)) {
 				return fmt.Errorf("%s: the connect manifest's replaced hook for %s is not in its backup; not undone", toolID, ma.File)
 			}
 		}
