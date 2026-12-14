@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,7 +24,10 @@ import (
 // testEnv is the hermetic connect environment: a temp user home and
 // a temp data home, three fake tool CLIs on PATH, and Run recording
 // every call and keeping the mcp registration state the real CLIs
-// would keep (add registers, remove unregisters, get/list report).
+// would keep: claude and qwen rewrites the tool's own config file
+// (.claude.json, .qwen/settings.json) on add/remove — the file
+// connect now reads for the registration — codex keeps its state in
+// the mcp map, which its get query reports.
 type testEnv struct {
 	home     string
 	dataHome string
@@ -33,6 +35,7 @@ type testEnv struct {
 	calls    [][]string
 	known    map[string]bool
 	mcp      map[string]map[string]bool
+	t        *testing.T
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -43,6 +46,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		bin:      "/opt/memorai",
 		known:    map[string]bool{"claude": true, "codex": true, "qwen": true},
 		mcp:      map[string]map[string]bool{},
+		t:        t,
 	}
 	// The tool config-dir overrides are pinned to unset, so the
 	// tools resolve under the temp user home no matter what the
@@ -61,9 +65,11 @@ func (f *testEnv) lookPath(name string) (string, error) {
 }
 
 // run is the fake tool CLI: it records the call and keeps the mcp
-// registration state. The server name of an add/remove call is the
-// "memorai" token (the path argument is "/opt/memorai", a different
-// token).
+// registration state the real CLIs keep. For claude and qwen that
+// state is the tool's own config file, which the add/remove rewrites
+// (setRegistration); codex keeps it in the mcp map, which its get
+// reports. The server name of an add/remove call is the "memorai"
+// token (the path argument is "/opt/memorai", a different token).
 func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 	full := append([]string{name}, args...)
 	f.calls = append(f.calls, full)
@@ -72,20 +78,19 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 	}
 	switch full[2] {
 	case "get":
-		// claude mcp get <srv> / codex mcp get <srv>
+		// codex mcp get <srv> (claude and qwen are queried by
+		// reading their config file, never through their CLI)
+		if name != "codex" {
+			return nil, errors.New("no get for: " + strings.Join(full, " "))
+		}
+		if len(full) < 4 {
+			return nil, errors.New("no server name in: " + strings.Join(full, " "))
+		}
 		srv := full[3]
 		if f.mcp[name] != nil && f.mcp[name][srv] {
 			return []byte(srv + "\n"), nil
 		}
 		return []byte("no MCP server named " + srv), errors.New("exit status 1")
-	case "list":
-		// qwen mcp list: one "● <srv>: …" line per registered server
-		var b strings.Builder
-		b.WriteString("Configured MCP servers:\n")
-		for srv := range f.mcp[name] {
-			fmt.Fprintf(&b, "● %s: fake (stdio)\n", srv)
-		}
-		return []byte(b.String()), nil
 	case "add":
 		for _, a := range full[3:] {
 			if a == "memorai" {
@@ -93,6 +98,9 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 					f.mcp[name] = map[string]bool{}
 				}
 				f.mcp[name]["memorai"] = true
+				if file, ok := f.registrationFile(name); ok {
+					f.setRegistration(file, true)
+				}
 				return []byte("added"), nil
 			}
 		}
@@ -101,12 +109,70 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 		for _, a := range full[3:] {
 			if a == "memorai" {
 				delete(f.mcp[name], "memorai")
+				if file, ok := f.registrationFile(name); ok {
+					f.setRegistration(file, false)
+				}
 				return []byte("removed"), nil
 			}
 		}
 		return nil, errors.New("no server name in: " + strings.Join(full, " "))
 	}
 	return nil, errors.New("unexpected mcp call: " + strings.Join(full, " "))
+}
+
+// registrationFile is the file the fake tool CLI rewrites on an mcp
+// add/remove, the registration state connect reads: claude's
+// .claude.json in the user home, qwen's settings.json in its config
+// dir. Codex has none here: connect still asks its CLI.
+func (f *testEnv) registrationFile(name string) (string, bool) {
+	switch name {
+	case "claude":
+		return filepath.Join(f.home, ".claude.json"), true
+	case "qwen":
+		return filepath.Join(f.home, ".qwen", "settings.json"), true
+	}
+	return "", false
+}
+
+// setRegistration adds or removes the fake CLI's memorai entry in
+// the registration file, creating the file and its folder like the
+// real CLI and keeping every other key it holds.
+func (f *testEnv) setRegistration(file string, on bool) {
+	t := f.t
+	var doc map[string]any
+	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatalf("the fake CLI cannot read its own config %s: %v", file, err)
+		}
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	servers, _ := doc["mcpServers"].(map[string]any)
+	if on {
+		if servers == nil {
+			servers = map[string]any{}
+		}
+		servers["memorai"] = map[string]any{}
+	} else if servers != nil {
+		delete(servers, "memorai")
+		if len(servers) == 0 {
+			servers = nil
+		}
+	}
+	if servers != nil {
+		doc["mcpServers"] = servers
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatalf("the fake CLI cannot write %s: %v", file, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatalf("the fake CLI cannot make %s: %v", filepath.Dir(file), err)
+	}
+	if err := os.WriteFile(file, append(out, '\n'), 0o600); err != nil {
+		t.Fatalf("the fake CLI cannot write %s: %v", file, err)
+	}
 }
 
 func (f *testEnv) env() connect.Env {
@@ -340,8 +406,9 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 
-	// The backup equals the original bytes.
-	backup := filepath.Join(backupDir(t, f, "claude-code"), "settings.json")
+	// The backup equals the original bytes, under the file's path
+	// relative to the home with the separator made __.
+	backup := filepath.Join(backupDir(t, f, "claude-code"), ".claude__settings.json")
 	got, err := os.ReadFile(backup)
 	if err != nil {
 		t.Fatalf("read the backup: %v", err)
@@ -361,6 +428,7 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 			Describe string   `json:"describe"`
 			Command  []string `json:"command"`
 			File     string   `json:"file"`
+			Touches  []string `json:"touches"`
 		} `json:"actions"`
 	}
 	if err := json.Unmarshal(mData, &m); err != nil {
@@ -374,6 +442,9 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 	}
 	if m.Actions[0].Command == nil || m.Actions[0].File != "" {
 		t.Errorf("the manifest's first action is not the command action: %#v", m.Actions[0])
+	}
+	if len(m.Actions[0].Touches) != 1 || m.Actions[0].Touches[0] != filepath.Join(f.home, ".claude.json") {
+		t.Errorf("the manifest's command action does not record the file the add rewrites: %#v", m.Actions[0])
 	}
 	if m.Actions[1].File != settings {
 		t.Errorf("the manifest's second action file = %q, want %q", m.Actions[1].File, settings)
@@ -962,7 +1033,7 @@ func TestConnectUndoSameSecond(t *testing.T) {
 	base := filepath.Join(f.dataHome, "connect-backups", "claude-code")
 	stamp := now.UTC().Format("20060102T150405Z0700")
 	// The connect backup keeps the original bytes.
-	connectBackup := filepath.Join(base, stamp, "settings.json")
+	connectBackup := filepath.Join(base, stamp, ".claude__settings.json")
 	got, err := os.ReadFile(connectBackup)
 	if err != nil {
 		t.Fatalf("read the connect backup: %v", err)
@@ -972,7 +1043,7 @@ func TestConnectUndoSameSecond(t *testing.T) {
 	}
 	// The undo backup is in a different folder, and holds the patched
 	// file, not the original.
-	undoBackup := filepath.Join(base, stamp+"-2", "settings.json")
+	undoBackup := filepath.Join(base, stamp+"-2", ".claude__settings.json")
 	undoGot, err := os.ReadFile(undoBackup)
 	if err != nil {
 		t.Fatalf("the undo backup is not in %s-2: %v", stamp, err)

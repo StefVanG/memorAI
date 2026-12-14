@@ -2560,6 +2560,25 @@ func executablePath() (string, error) {
 	return resolved, nil
 }
 
+// connectBinPath is the memorai path the connect registrations and
+// hooks point at: unlike executablePath it prefers the PATH name when
+// that resolves to the running binary — a /opt/homebrew/bin/memorai
+// stays valid across a brew upgrade, while the Cellar path the
+// symlink resolves to does not, and the hook runs through a shell.
+// memorai setup keeps executablePath.
+func connectBinPath() (string, error) {
+	exe, err := executablePath()
+	if err != nil {
+		return "", err
+	}
+	if p, err := exec.LookPath("memorai"); err == nil {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved == exe {
+			return p, nil
+		}
+	}
+	return exe, nil
+}
+
 // runSetup prints the agent's MCP registration and the startup
 // snippet for its global instruction file — recall.Preamble, the
 // same text the MCP server sends in its initialize response, the
@@ -2596,15 +2615,15 @@ func runSetup(rest []string, stdout, stderr io.Writer) int {
 // --- connect ---
 
 // connectBuildEnv builds the connect environment: the user home for
-// the agent config paths, the data home for the backups, the running
-// binary for the registrations, and the real tool CLIs. A package
-// var so the tests run hermetically.
+// the agent config paths, the data home for the backups, the stable
+// binary path for the registrations (connectBinPath), and the real
+// tool CLIs. A package var so the tests run hermetically.
 var connectBuildEnv = func() (connect.Env, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return connect.Env{}, fmt.Errorf("find the user home: %v", err)
 	}
-	bin, err := executablePath()
+	bin, err := connectBinPath()
 	if err != nil {
 		return connect.Env{}, err
 	}

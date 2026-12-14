@@ -1,9 +1,12 @@
 // jsonedit.go: the order-preserving JSON document connect edits in
 // the user-owned tool settings files. A re-encode of a file in the
 // two-space form the tools write changes only what was edited: object
-// key order is kept, numbers keep their literal text (1.0 stays 1.0,
-// not 1), strings are not HTML-escaped, empty containers stay as
-// written, and the original's trailing newline is preserved.
+// key order is kept, and every string, number, bool, null and key
+// that was read from the file comes back with its exact original
+// bytes (a \u2014 escape stays an escape, 1.0 stays 1.0, c\/d keeps
+// its slash escape) — only the values memorAI creates are encoded
+// fresh, empty containers stay as written, and the original's
+// trailing newline is preserved.
 package connect
 
 import (
@@ -16,27 +19,48 @@ import (
 
 // jval is one node of a settings document. Scalars are value types;
 // containers are pointers, so an edit found by walking the tree mutates
-// the stored node in place.
+// the stored node in place. Every parsed scalar and key also carries
+// its raw — the exact literal bytes it was read as: a value memorAI
+// did not write comes back byte-identical (a \u escape stays an
+// escape, a number keeps its text), while a value memorAI creates
+// (raw empty) is encoded fresh.
 type jval interface {
 	encode(sb *strings.Builder, depth int)
 }
 
 type (
-	jnull struct{}
-	jbool struct{ b bool }
-	jstr  struct{ s string }
-	jnum  struct{ text string }
-	jarr  struct{ items []jval }
-	jobj  struct{ pairs []jkv }
-	jkv   struct {
+	jnull struct{ raw string }
+	jbool struct {
+		b   bool
+		raw string
+	}
+	jstr struct {
+		s   string
+		raw string
+	}
+	jnum struct{ text string }
+	jarr struct{ items []jval }
+	jobj struct{ pairs []jkv }
+	jkv  struct {
 		key string
+		raw string
 		v   jval
 	}
 )
 
-func (jnull) encode(sb *strings.Builder, depth int) { sb.WriteString("null") }
+func (v jnull) encode(sb *strings.Builder, depth int) {
+	if v.raw != "" {
+		sb.WriteString(v.raw)
+		return
+	}
+	sb.WriteString("null")
+}
 
 func (v jbool) encode(sb *strings.Builder, depth int) {
+	if v.raw != "" {
+		sb.WriteString(v.raw)
+		return
+	}
 	if v.b {
 		sb.WriteString("true")
 	} else {
@@ -44,7 +68,13 @@ func (v jbool) encode(sb *strings.Builder, depth int) {
 	}
 }
 
-func (v jstr) encode(sb *strings.Builder, depth int) { sb.WriteString(jsonString(v.s)) }
+func (v jstr) encode(sb *strings.Builder, depth int) {
+	if v.raw != "" {
+		sb.WriteString(v.raw)
+		return
+	}
+	sb.WriteString(jsonString(v.s))
+}
 
 func (v jnum) encode(sb *strings.Builder, depth int) { sb.WriteString(v.text) }
 
@@ -78,7 +108,11 @@ func (v *jobj) encode(sb *strings.Builder, depth int) {
 	sb.WriteString("{\n")
 	for i, p := range v.pairs {
 		sb.WriteString(child)
-		sb.WriteString(jsonString(p.key))
+		if p.raw != "" {
+			sb.WriteString(p.raw)
+		} else {
+			sb.WriteString(jsonString(p.key))
+		}
 		sb.WriteString(": ")
 		p.v.encode(sb, depth+1)
 		if i < len(v.pairs)-1 {
@@ -139,11 +173,13 @@ func jsonString(s string) string {
 }
 
 // parseJSON decodes data into an order-preserving document and refuses
-// trailing data after the top-level value.
+// trailing data after the top-level value. Every parsed scalar and key
+// keeps the exact literal bytes it was read as.
 func parseJSON(data []byte) (jval, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	v, err := parseJSONValue(dec)
+	p := &rawParser{dec: dec, data: data}
+	v, err := p.value()
 	if err != nil {
 		return nil, err
 	}
@@ -154,44 +190,68 @@ func parseJSON(data []byte) (jval, error) {
 	return v, nil
 }
 
-// parseJSONValue parses the value whose first token is next in the
-// stream. json.Decoder.Token auto-skips the , and : delimiters.
-func parseJSONValue(dec *json.Decoder) (jval, error) {
-	tok, err := dec.Token()
+// rawParser walks a json.Decoder keeping each token's raw literal:
+// the bytes between the end of the previous token and the end of this
+// one, with leading whitespace and the , or : the decoder consumed
+// before the token trimmed off.
+type rawParser struct {
+	dec  *json.Decoder
+	data []byte
+}
+
+func (p *rawParser) token() (json.Token, string, error) {
+	before := p.dec.InputOffset()
+	tok, err := p.dec.Token()
+	if err != nil {
+		return nil, "", err
+	}
+	raw := p.data[before:p.dec.InputOffset()]
+	raw = bytes.TrimLeft(raw, " \t\r\n")
+	if len(raw) > 0 && (raw[0] == ',' || raw[0] == ':') {
+		raw = bytes.TrimLeft(raw[1:], " \t\r\n")
+	}
+	return tok, string(raw), nil
+}
+
+// value parses the value whose first token is next in the stream.
+// json.Decoder.Token auto-skips the , and : delimiters.
+func (p *rawParser) value() (jval, error) {
+	tok, raw, err := p.token()
 	if err != nil {
 		return nil, err
 	}
-	return parseJSONValueTok(dec, tok)
+	return p.valueTok(tok, raw)
 }
 
-// parseJSONValueTok parses a value whose first token was already read.
-func parseJSONValueTok(dec *json.Decoder, tok json.Token) (jval, error) {
+// valueTok parses a value whose first token was already read, with
+// its raw literal.
+func (p *rawParser) valueTok(tok json.Token, raw string) (jval, error) {
 	switch t := tok.(type) {
 	case json.Delim:
 		switch t {
 		case '{':
-			return parseJSONObject(dec)
+			return p.object()
 		case '[':
-			return parseJSONArray(dec)
+			return p.array()
 		}
 		return nil, fmt.Errorf("unexpected %q", rune(t))
 	case string:
-		return jstr{s: t}, nil
+		return jstr{s: t, raw: raw}, nil
 	case json.Number:
-		return jnum{text: t.String()}, nil
+		return jnum{text: raw}, nil
 	case bool:
-		return jbool{b: t}, nil
+		return jbool{b: t, raw: raw}, nil
 	case nil:
-		return jnull{}, nil
+		return jnull{raw: raw}, nil
 	}
 	return nil, fmt.Errorf("unexpected token %T", tok)
 }
 
-// parseJSONObject parses an object whose opening { was just read.
-func parseJSONObject(dec *json.Decoder) (jval, error) {
+// object parses an object whose opening { was just read.
+func (p *rawParser) object() (jval, error) {
 	o := &jobj{}
 	for {
-		tok, err := dec.Token()
+		tok, raw, err := p.token()
 		if err != nil {
 			return nil, err
 		}
@@ -202,26 +262,26 @@ func parseJSONObject(dec *json.Decoder) (jval, error) {
 		if !ok {
 			return nil, fmt.Errorf("expected an object key")
 		}
-		v, err := parseJSONValue(dec)
+		v, err := p.value()
 		if err != nil {
 			return nil, err
 		}
-		o.pairs = append(o.pairs, jkv{key: key, v: v})
+		o.pairs = append(o.pairs, jkv{key: key, raw: raw, v: v})
 	}
 }
 
-// parseJSONArray parses an array whose opening [ was just read.
-func parseJSONArray(dec *json.Decoder) (jval, error) {
+// array parses an array whose opening [ was just read.
+func (p *rawParser) array() (jval, error) {
 	a := &jarr{}
 	for {
-		tok, err := dec.Token()
+		tok, raw, err := p.token()
 		if err != nil {
 			return nil, err
 		}
 		if d, ok := tok.(json.Delim); ok && d == ']' {
 			return a, nil
 		}
-		v, err := parseJSONValueTok(dec, tok)
+		v, err := p.valueTok(tok, raw)
 		if err != nil {
 			return nil, err
 		}

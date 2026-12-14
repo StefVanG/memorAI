@@ -28,10 +28,12 @@ var toolSpecs = []Tool{
 			// env's home so the tests stay in temp dirs).
 			dir := agentConfigDir(env, "CLAUDE_CONFIG_DIR", ".claude")
 			return []Action{
+				// claude mcp add rewrites .claude.json itself.
 				commandAction("claude-code",
 					"register memorai with claude: claude mcp add -s user memorai -- "+env.Bin+" mcp",
 					[]string{"claude", "mcp", "add", "-s", "user", serverName, "--", env.Bin, "mcp"},
-					[]string{"claude", "mcp", "remove", serverName, "-s", "user"}),
+					[]string{"claude", "mcp", "remove", serverName, "-s", "user"},
+					[]string{claudeJSONPath(env)}),
 				hookAction("claude-code", filepath.Join(dir, "settings.json"), "startup", "claude-code", env),
 			}, nil
 		},
@@ -47,10 +49,12 @@ var toolSpecs = []Tool{
 			// hooks file is JSON.
 			dir := agentConfigDir(env, "CODEX_HOME", ".codex")
 			return []Action{
+				// codex mcp add rewrites config.toml itself.
 				commandAction("codex",
 					"register memorai with codex: codex mcp add memorai -- "+env.Bin+" mcp",
 					[]string{"codex", "mcp", "add", serverName, "--", env.Bin, "mcp"},
-					[]string{"codex", "mcp", "remove", serverName}),
+					[]string{"codex", "mcp", "remove", serverName},
+					[]string{filepath.Join(dir, "config.toml")}),
 				hookAction("codex", filepath.Join(dir, "hooks.json"), "startup|resume", "codex", env),
 			}, nil
 		},
@@ -65,10 +69,14 @@ var toolSpecs = []Tool{
 			// The config dir: $QWEN_HOME when set, else ~/.qwen.
 			dir := agentConfigDir(env, "QWEN_HOME", ".qwen")
 			return []Action{
+				// qwen mcp add rewrites the same settings.json the
+				// hook patches: one backup holds the pre-registration
+				// state, never overwritten by the hook's step.
 				commandAction("qwen-code",
 					"register memorai with qwen: qwen mcp add memorai "+env.Bin+" mcp",
 					[]string{"qwen", "mcp", "add", serverName, env.Bin, "mcp"},
-					[]string{"qwen", "mcp", "remove", serverName}),
+					[]string{"qwen", "mcp", "remove", serverName},
+					[]string{filepath.Join(dir, "settings.json")}),
 				hookAction("qwen-code", filepath.Join(dir, "settings.json"), "startup", "qwen-code", env),
 			}, nil
 		},
@@ -86,27 +94,32 @@ func agentConfigDir(env Env, override, base string) string {
 	return filepath.Join(env.Home, base)
 }
 
-// commandAction is the MCP registration of one tool: the add call
-// and its reversal.
-func commandAction(tool, describe string, add, remove []string) Action {
+// commandAction is the MCP registration of one tool: the add call,
+// its reversal, and the config file the tool's own add command
+// rewrites (touches), which apply and undo back up like any edited
+// file.
+func commandAction(tool, describe string, add, remove, touches []string) Action {
 	return Action{
 		Tool:     tool,
 		Describe: describe,
 		Command:  add,
 		UndoCmd:  remove,
+		Touches:  touches,
 	}
 }
 
 // hookAction is the session-start hook entry of one tool's config
-// file: <bin> session-start --client <client>, so the hook records a
-// receiving sighting under the client that identifies the tool.
+// file: the shell-quoted <bin> session-start --client <client>, so
+// the hook records a receiving sighting under the client that
+// identifies the tool. The describe shows the exact command the user
+// is about to get.
 func hookAction(tool, file, matcher, client string, env Env) Action {
-	command := env.Bin + " session-start --client " + client
+	command := shellWord(env.Bin) + " session-start --client " + client
 	patch, unpatch, restore := sessionStartPatch(file, matcher,
 		command, "session-start --client "+client)
 	return Action{
 		Tool:        tool,
-		Describe:    "add SessionStart hook to " + file,
+		Describe:    "add SessionStart hook (matcher " + matcher + ") to " + file + ": " + command,
 		File:        file,
 		Patch:       patch,
 		Unpatch:     unpatch,

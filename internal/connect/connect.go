@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -44,7 +43,10 @@ type Env struct {
 // idempotent: applying it to a file that already carries the entry
 // leaves the file unchanged. HookCommand names the session-start
 // command a file action installs; Apply uses it to record the older
-// command it upgraded, so undo can restore it.
+// command it upgraded, so undo can restore it. Touches names the
+// files a command action's CLI call itself rewrites (the tool's own
+// registration file): Apply and Undo back them up like any edited
+// file, before the command runs.
 type Action struct {
 	Tool        string
 	Describe    string // one line shown to the user before confirmation
@@ -55,6 +57,7 @@ type Action struct {
 	Restore     func(cur []byte, old string) (new []byte, err error)
 	HookCommand string
 	UndoCmd     []string
+	Touches     []string
 }
 
 // Tool is one supported agent tool: how to find it on PATH (Binary),
@@ -139,12 +142,15 @@ func Plan(env Env, t Tool) ([]Action, error) {
 			out = append(out, a)
 			continue
 		}
-		present, oldForm := hookState(doc, env.Bin+" session-start --client "+t.ID)
+		// The hook file carries the shell-quoted command; the present
+		// check compares against exactly that form.
+		newCommand := shellWord(env.Bin) + " session-start --client " + t.ID
+		present, oldForm := hookState(doc, newCommand)
 		if present {
 			continue
 		}
 		if oldForm {
-			a.Describe = "replace the memorAI SessionStart hook in " + a.File + " with the --client form"
+			a.Describe = "replace the memorAI SessionStart hook in " + a.File + " with: " + newCommand
 		}
 		out = append(out, a)
 	}
@@ -178,7 +184,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 				return applyErr(tool, applied, len(acts), err)
 			}
 			if cur != nil {
-				if err := writeAtomic(filepath.Join(dir, filepath.Base(a.File)), cur, 0o600); err != nil {
+				if err := backupFile(dir, a.File, env.Home, cur); err != nil {
 					return applyErr(tool, applied, len(acts), err)
 				}
 			}
@@ -201,6 +207,21 @@ func Apply(env Env, acts []Action, now time.Time) error {
 				}
 			}
 		} else if a.Command != nil {
+			// The registration command rewrites the tool's own config
+			// file: back up its current state before it runs, so the
+			// undo of the registration restores what was there before
+			// memorAI.
+			for _, tf := range a.Touches {
+				cur, err := readExistingFile(tf)
+				if err != nil {
+					return applyErr(tool, applied, len(acts), err)
+				}
+				if cur != nil {
+					if err := backupFile(dir, tf, env.Home, cur); err != nil {
+						return applyErr(tool, applied, len(acts), err)
+					}
+				}
+			}
 			out, err := env.Run(a.Command[0], a.Command[1:]...)
 			if err != nil {
 				return applyErr(tool, applied, len(acts),
@@ -214,6 +235,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 			UndoCmd:  a.UndoCmd,
 			File:     a.File,
 			Replaced: replaced,
+			Touches:  a.Touches,
 		})
 		if err := writeAtomic(filepath.Join(dir, "manifest.json"),
 			manifestJSON(tool, now, applied), 0o600); err != nil {
@@ -236,15 +258,19 @@ func applyErr(tool string, applied []manifestAction, total int, err error) error
 // only; later edits by the user or the tool stay) — or, when connect
 // upgraded an older memorAI hook, with Restore, which puts that old
 // command back in place of the --client one — and each registration
-// with its undo command. A registration the tool no longer has is
-// reported already removed, not run and not failed, so a repeat undo
-// is a no-op. Files are backed up before the undo edit, like the
-// connect itself, into a folder that never reuses the connect's own
-// (newBackupDir). On a clean undo the manifest is renamed to
-// manifest.undone.json, so the next --undo says nothing to undo; a
-// failed one keeps manifest.json so the user can retry. It returns one
-// line per action describing what was removed, and the first error
-// when any action did not go through.
+// with the tool spec's own undo command: the manifest's undo_command
+// is for the human reader, never executed, so an edited manifest
+// cannot run a command memorAI does not know. A manifest action with
+// neither file nor command is refused with an error, and the manifest
+// is kept. A registration the tool no longer has is reported already
+// removed, not run and not failed, so a repeat undo is a no-op. Files
+// are backed up before the undo edit — including the file the undo
+// command rewrites — like the connect itself, into a folder that never
+// reuses the connect's own (newBackupDir). On a clean undo the manifest
+// is renamed to manifest.undone.json, so the next --undo says nothing
+// to undo; a failed one keeps manifest.json so the user can retry. It
+// returns one line per action describing what was removed, and the
+// first error when any action did not go through.
 func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 	base := filepath.Join(env.DataHome, "connect-backups", toolID)
 	entries, err := os.ReadDir(base)
@@ -297,7 +323,27 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 			firstErr = err
 		}
 	}
+	// ensureBackupDir returns the undo's backup folder, creating it on
+	// first need: a connect and an undo in the same second never write
+	// into the same folder.
+	ensureBackupDir := func() (string, error) {
+		if backupDir == "" {
+			d, err := newBackupDir(base, stamp)
+			if err != nil {
+				return "", err
+			}
+			backupDir = d
+		}
+		return backupDir, nil
+	}
 	for _, ma := range m.Actions {
+		// An action with neither file nor command is not one memorAI
+		// knows: refuse it, and the manifest is kept for the retry.
+		if ma.File == "" && ma.Command == nil {
+			err := fmt.Errorf("%s: the connect manifest has an action with no file and no command; not undone", toolID)
+			fail(err.Error(), err)
+			continue
+		}
 		if ma.File != "" {
 			a, ok := fileAction(acts, ma.File)
 			if !ok {
@@ -314,14 +360,12 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 				lines = append(lines, ma.File+": no entry to remove (file missing)")
 				continue
 			}
-			if backupDir == "" {
-				backupDir, err = newBackupDir(base, stamp)
-				if err != nil {
-					fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
-					continue
-				}
+			d, err := ensureBackupDir()
+			if err != nil {
+				fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+				continue
 			}
-			if err := writeAtomic(filepath.Join(backupDir, filepath.Base(ma.File)), cur, 0o600); err != nil {
+			if err := backupFile(d, ma.File, env.Home, cur); err != nil {
 				fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
 				continue
 			}
@@ -348,8 +392,17 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 			lines = append(lines, ma.File+": removed memorAI's entry")
 			continue
 		}
-		if ma.Command != nil && ma.UndoCmd != nil {
-			// The tool's own CLI is the source of truth: when the
+		if ma.Command != nil {
+			// The undo runs the tool spec's own undo command, never
+			// the manifest's: an edited manifest cannot run a command
+			// memorAI does not know.
+			sa, ok := specCommandAction(acts)
+			if !ok || sa.UndoCmd == nil {
+				err := fmt.Errorf("%s: the connect manifest has a command action but the tool has no known undo command; not undone", toolID)
+				fail(err.Error(), err)
+				continue
+			}
+			// The tool's own state is the source of truth: when the
 			// registration is already gone, the remove is a no-op, not
 			// a failure.
 			reg, err := registrationQuery(env, tool)
@@ -361,10 +414,39 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 				lines = append(lines, ma.Describe+": already removed")
 				continue
 			}
-			out, err := env.Run(ma.UndoCmd[0], ma.UndoCmd[1:]...)
+			// The undo command rewrites the tool's own config file:
+			// back up its current state before it runs, like the
+			// connect did.
+			backed := true
+			for _, tf := range sa.Touches {
+				cur, err := readExistingFile(tf)
+				if err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.Describe, err), err)
+					backed = false
+					break
+				}
+				if cur == nil {
+					continue
+				}
+				d, err := ensureBackupDir()
+				if err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.Describe, err), err)
+					backed = false
+					break
+				}
+				if err := backupFile(d, tf, env.Home, cur); err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.Describe, err), err)
+					backed = false
+					break
+				}
+			}
+			if !backed {
+				continue
+			}
+			out, err := env.Run(sa.UndoCmd[0], sa.UndoCmd[1:]...)
 			if err != nil {
 				fail(fmt.Sprintf("%s: not removed: %s failed: %v: %s", ma.Describe,
-					strings.Join(ma.UndoCmd, " "), err, strings.TrimSpace(string(out))), err)
+					strings.Join(sa.UndoCmd, " "), err, strings.TrimSpace(string(out))), err)
 				continue
 			}
 			lines = append(lines, ma.Describe+": removed")
@@ -385,6 +467,18 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 func fileAction(acts []Action, file string) (Action, bool) {
 	for _, a := range acts {
 		if a.File == file {
+			return a, true
+		}
+	}
+	return Action{}, false
+}
+
+// specCommandAction returns the tool spec's command action — the one
+// whose undo command undo runs: the manifest's own undo_command is
+// for the human reader, never executed.
+func specCommandAction(acts []Action) (Action, bool) {
+	for _, a := range acts {
+		if a.Command != nil {
 			return a, true
 		}
 	}
@@ -470,16 +564,49 @@ func newBackupDir(base, stamp string) (string, error) {
 	return "", fmt.Errorf("backup folder %s already exists in all nine forms", stamp)
 }
 
+// backupName is a backup file's name inside the run's backup folder:
+// the file's path relative to the user home, with the separators made
+// __ (.claude__settings.json, .claude.json, .codex__config.toml). A
+// file outside the home uses its absolute path the same way, without
+// the leading /: two files with the same base name never collide.
+func backupName(path, home string) string {
+	rel := path
+	if home != "" {
+		if r, err := filepath.Rel(home, path); err == nil && !strings.HasPrefix(r, "..") {
+			rel = r
+		}
+	}
+	rel = strings.TrimPrefix(filepath.ToSlash(rel), "/")
+	return strings.ReplaceAll(rel, "/", "__")
+}
+
+// backupFile copies one original file state into the run's backup
+// folder under its backup name. A backup that already exists is never
+// overwritten: within one run the first copy is the original state —
+// for Qwen the registration and the hook touch the same settings.json,
+// and the registration's pre-add copy must survive the hook's step.
+func backupFile(dir, path, home string, cur []byte) error {
+	dst := filepath.Join(dir, backupName(path, home))
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return writeAtomic(dst, cur, 0o600)
+}
+
 // manifestAction is one applied action in the connect manifest.
 // Replaced records the older memorAI hook command a file action
 // upgraded in place, so undo restores it instead of deleting it; it is
-// empty when the action added a fresh entry.
+// empty when the action added a fresh entry. Touches records the files
+// a command action's CLI call rewrites.
 type manifestAction struct {
 	Describe string   `json:"describe"`
 	Command  []string `json:"command,omitempty"`
 	UndoCmd  []string `json:"undo_command,omitempty"`
 	File     string   `json:"file,omitempty"`
 	Replaced string   `json:"replaced,omitempty"`
+	Touches  []string `json:"touches,omitempty"`
 }
 
 // manifestJSON is the manifest of one connect run, written after
@@ -676,13 +803,18 @@ func upgradedCommand(cur []byte, command string) string {
 // hooks.SessionStart list. Patch adds the entry — or, when the file
 // carries an older memorAI hook form, replaces its command in place,
 // keeping the entry's matcher and any other commands — and is
-// idempotent. Unpatch removes only the hooks whose command carries
-// the tool's --client suffix, and nothing else; an emptied entry or
-// list is dropped. Restore puts back an old command in place of the
-// --client one, for a hook connect upgraded. Only hooks.SessionStart
-// is touched, and the edit is order-preserving: a file in the tools'
-// two-space form changes only inside that list, byte for byte — key
-// order, number text, string text and the trailing newline stay.
+// idempotent; a hooks that is not an object, or a hooks.SessionStart
+// that is not a list, is refused with an error, never replaced.
+// Unpatch removes only the hooks whose command carries the tool's
+// --client suffix, and nothing else: every entry it did not remove a
+// hook from stays exactly as it was — hooks missing, not a list or
+// empty included — and an entry is dropped only when the removal
+// emptied it, with an emptied list or hooks object dropped too.
+// Restore puts back an old command in place of the --client one, for
+// a hook connect upgraded. Only hooks.SessionStart is touched, and
+// the edit is order-preserving: a file in the tools' two-space form
+// changes only inside that list, byte for byte — key order, number
+// text, string text and the trailing newline stay.
 func sessionStartPatch(file, matcher, command, clientSuffix string) (
 	patch func(old []byte) ([]byte, error),
 	unpatch func(cur []byte) ([]byte, error),
@@ -690,26 +822,42 @@ func sessionStartPatch(file, matcher, command, clientSuffix string) (
 ) {
 	// sessionStartList finds (creating them, appended at the end of
 	// their parent) the file's hooks object and its SessionStart
-	// array, so the callers edit the real nodes in place.
-	sessionStartList := func(doc *jobj) *jarr {
+	// array, so the callers edit the real nodes in place. A hooks
+	// that is not an object, or a SessionStart that is not a list, is
+	// refused, never replaced: replacing it would drop the user's
+	// content.
+	sessionStartList := func(doc *jobj) (*jarr, error) {
+		if v := doc.get("hooks"); v != nil {
+			if _, ok := v.(*jobj); !ok {
+				return nil, fmt.Errorf("not edited: %s: \"hooks\" is not an object", file)
+			}
+		}
 		hooksObj, _ := doc.get("hooks").(*jobj)
 		if hooksObj == nil {
 			hooksObj = &jobj{}
 			doc.set("hooks", hooksObj)
+		}
+		if v := hooksObj.get("SessionStart"); v != nil {
+			if _, ok := v.(*jarr); !ok {
+				return nil, fmt.Errorf("not edited: %s: \"hooks.SessionStart\" is not a list", file)
+			}
 		}
 		listArr, _ := hooksObj.get("SessionStart").(*jarr)
 		if listArr == nil {
 			listArr = &jarr{}
 			hooksObj.set("SessionStart", listArr)
 		}
-		return listArr
+		return listArr, nil
 	}
 	patch = func(old []byte) ([]byte, error) {
 		doc, err := jsonDoc(old)
 		if err != nil {
 			return nil, fmt.Errorf("not edited: %s: %v", file, err)
 		}
-		list := sessionStartList(doc)
+		list, err := sessionStartList(doc)
+		if err != nil {
+			return nil, err
+		}
 		present := false
 		for _, e := range list.items {
 			entry, ok := e.(*jobj)
@@ -769,19 +917,29 @@ func sessionStartPatch(file, matcher, command, clientSuffix string) (
 				kept = append(kept, e)
 				continue
 			}
-			innerArr, _ := entry.get("hooks").(*jarr)
+			innerArr, isList := entry.get("hooks").(*jarr)
+			if !isList {
+				// An entry whose hooks is missing or not a list was
+				// not edited: it stays exactly as it was.
+				kept = append(kept, entry)
+				continue
+			}
 			var keptInner []jval
-			if innerArr != nil {
-				for _, h := range innerArr.items {
-					hook, isHook := h.(*jobj)
-					if isHook {
-						cmd, _ := hook.get("command").(jstr)
-						if strings.Contains(cmd.s, clientSuffix) {
-							continue
-						}
+			for _, h := range innerArr.items {
+				hook, isHook := h.(*jobj)
+				if isHook {
+					cmd, _ := hook.get("command").(jstr)
+					if strings.Contains(cmd.s, clientSuffix) {
+						continue
 					}
-					keptInner = append(keptInner, h)
 				}
+				keptInner = append(keptInner, h)
+			}
+			if len(keptInner) == len(innerArr.items) {
+				// No hook was removed from this entry — the list
+				// empty or not: it stays exactly as it was.
+				kept = append(kept, entry)
+				continue
 			}
 			if len(keptInner) == 0 {
 				continue // an emptied entry is dropped
@@ -899,28 +1057,69 @@ func InstructionBlock() (
 	return patch, unpatch
 }
 
-// qwenListMemoraiRE matches a "memorai:" server name in the output
-// of qwen mcp list (one "<status> <name>: …" line per server).
-var qwenListMemoraiRE = regexp.MustCompile(`\bmemorai:`)
-
-// registrationQuery asks the tool's own CLI whether memorai is
-// already registered: the tool CLI is the source of truth for its
-// own config. A query that cannot run answers false (not
-// registered): apply will try the add and report.
+// registrationQuery reports whether the tool has memorai registered,
+// without starting anything: for claude-code and qwen-code it reads
+// the tool's own config file — so the preview can run before the
+// user said yes and record no false sighting — and for codex, whose
+// registration lives in a TOML file, it is the tool's own read-only
+// CLI call. A missing file means not registered. A file that exists
+// but cannot be read, or is not valid JSON, is an error: unreadable
+// is not the same as absent.
 func registrationQuery(env Env, t Tool) (bool, error) {
+	var path string
 	switch t.ID {
 	case "claude-code":
-		_, err := env.Run("claude", "mcp", "get", "memorai")
-		return err == nil, nil
-	case "codex":
-		_, err := env.Run("codex", "mcp", "get", "memorai")
-		return err == nil, nil
+		path = claudeJSONPath(env)
 	case "qwen-code":
-		out, err := env.Run("qwen", "mcp", "list")
-		if err != nil {
+		path = filepath.Join(agentConfigDir(env, "QWEN_HOME", ".qwen"), "settings.json")
+	case "codex":
+		_, err := env.Run("codex", "mcp", "get", serverName)
+		return err == nil, nil
+	default:
+		return false, fmt.Errorf("unknown tool %q", t.ID)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
 			return false, nil
 		}
-		return qwenListMemoraiRE.Match(out), nil
+		return false, fmt.Errorf("cannot read the %s registration file %s: %v", t.ID, path, err)
 	}
-	return false, fmt.Errorf("unknown tool %q", t.ID)
+	doc, err := jsonDoc(data)
+	if err != nil {
+		return false, fmt.Errorf("cannot read the %s registration file %s: %v", t.ID, path, err)
+	}
+	servers, _ := doc.get("mcpServers").(*jobj)
+	if servers == nil {
+		return false, nil
+	}
+	return servers.get(serverName) != nil, nil
+}
+
+// claudeJSONPath is the file claude-code keeps its MCP registrations
+// in: $CLAUDE_CONFIG_DIR/.claude.json when the override is set, else
+// the user home's .claude.json.
+func claudeJSONPath(env Env) string {
+	if o := os.Getenv("CLAUDE_CONFIG_DIR"); o != "" {
+		return filepath.Join(o, ".claude.json")
+	}
+	return filepath.Join(env.Home, ".claude.json")
+}
+
+// shellWord quotes one word of the hook's shell command: a path that
+// holds a character outside A-Za-z0-9/._+- is wrapped in single
+// quotes, an inner ' written as '\'. The registration commands pass
+// argv to the tool CLI and are never quoted; only the hook, which the
+// tool runs through a shell, is.
+func shellWord(word string) string {
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+		case strings.IndexByte("/._+-", c) >= 0:
+		default:
+			return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+		}
+	}
+	return word
 }

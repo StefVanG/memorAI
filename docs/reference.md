@@ -1302,29 +1302,55 @@ installed (their CLI on PATH). For each tool it plans the changes:
 - the MCP registration, through the tool's own CLI: `claude mcp add
   -s user memorai -- <bin> mcp`, `codex mcp add memorai -- <bin>
   mcp` or `qwen mcp add memorai <bin> mcp` (`<bin>` is the running
-  memorai binary, symlinks resolved);
+  memorai binary; for connect only, the PATH name when it resolves
+  to the running binary — a `/opt/homebrew/bin/memorai` survives a
+  brew upgrade, the Cellar path it points at does not);
 - a session-start hook in the tool's config file —
   `~/.claude/settings.json`, `~/.codex/hooks.json` or
   `~/.qwen/settings.json`, each under its own override
   `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME` or `$QWEN_HOME` when set: a
   `hooks.SessionStart` entry running `<bin> session-start --client
   <tool>`, so every session of that tool records a receiving
-  sighting.
+  sighting. The preview shows the exact command the hook will run —
+  `add SessionStart hook (matcher startup) to <file>: <command>` —
+  and `<bin>` is quoted for the shell when it holds a character
+  outside `A-Za-z0-9/._+-`; the registration commands pass argv and
+  are never quoted.
+
+The preview starts nothing: whether a tool has the registration is
+read from the tool's own config — for Claude Code `~/.claude.json`
+(or `$CLAUDE_CONFIG_DIR/.claude.json` when set), for Qwen Code the
+same `settings.json` the hook goes in, for Codex the read-only
+`codex mcp get memorai` — instead of asking the tool CLI to start a
+server. A missing file means not registered; a file that exists but
+cannot be read or is not valid JSON is an error: the plan prints it
+for that tool and plans nothing for it. Unreadable is not the same
+as absent.
 
 It shows the planned actions first. On a terminal it asks
 `Apply these changes? [y/N]`; without a terminal and without
 `--yes` it prints the plan and `nothing changed (run again with
 --yes to apply)`, and exits 0. After confirmation it applies tool by
-tool: a file that is not valid JSON or is a symlink is refused with
-the reason and left untouched, and the remaining tools still run.
-Before editing a file it backs it up in
-`$MEMORAI_HOME/connect-backups/<tool>/<utc timestamp>/` and writes a
-manifest of what it applied, after every action — so a partially
-applied run is still undoable. A second run plans nothing and
-prints `already connected`: no duplicate hook or registration. The
-edit is order-preserving: a settings file keeps its key order, its
-number and string text and its trailing newline everywhere except
-inside `hooks.SessionStart` — a file in another indent style is
+tool: a file that is not valid JSON, is a symlink, or carries a
+`hooks` that is not an object or a `hooks.SessionStart` that is not
+a list, is refused with the reason and left byte-identical, and the
+remaining tools still run. Before changing anything it backs up in
+`$MEMORAI_HOME/connect-backups/<tool>/<utc timestamp>/` — every file
+the connection changes, the hook file and the file the tool's own
+`mcp add` rewrites (`~/.claude.json`, `~/.codex/config.toml`,
+`~/.qwen/settings.json`), each under its path relative to the home
+with the separators made `__` (`.claude__settings.json`,
+`.claude.json`, …) — and writes a manifest of what it applied, after
+every action, so a partially applied run is still undoable. The
+backup is copied before the command runs, so it holds the
+pre-registration state; inside one folder the first copy of a file
+is never overwritten, where the registration and the hook touch the
+same file. A second run plans nothing and prints `already
+connected`: no duplicate hook or registration. The edit is
+order-preserving: a settings file keeps its key order, the original
+text of every string, number and key it did not write — a `\u2014`
+escape stays an escape — and its trailing newline everywhere except
+inside `hooks.SessionStart`; a file in another indent style is
 re-indented to the two-space form, and the backup holds the original.
 
 A hook from before connect (a `memorai session-start` command
@@ -1332,15 +1358,20 @@ without `--client`) counts as present: connect replaces it with the
 `--client` form in place, never adds a second entry.
 
 `memorai connect --undo` removes only memorAI's own entries: it
-runs each registration's undo command and unpatches each file —
-keys and hooks the user or the tool added after the connect stay. A
-hook connect upgraded (a pre-v1 `memorai session-start` without
-`--client`) is put back to its old command, not deleted. Undo is
-safe to repeat: a registration the tool no longer has is reported
-`already removed`, and a clean undo marks its manifest done, so the
-next `--undo` prints `nothing to undo` and exits 0; a failed undo
-keeps its manifest, so you can retry. It works from the latest
-manifest, so it undoes the last connect of a tool, not the history.
+runs each registration's own undo command — the one from the tool
+spec, never what the manifest says, whose `undo_command` is for the
+human reader — backs up the file the remove rewrites first, and
+unpatches each file, keeping every entry it did not remove a hook
+from, byte for byte. Keys and hooks the user or the tool added after
+the connect stay. A hook connect upgraded (a pre-v1 `memorai
+session-start` without `--client`) is put back to its old command,
+not deleted. A manifest action with neither file nor command is
+refused with an error and the manifest is kept. Undo is safe to
+repeat: a registration the tool no longer has is reported `already
+removed`, and a clean undo marks its manifest done, so the next
+`--undo` prints `nothing to undo` and exits 0; a failed undo keeps
+its manifest, so you can retry. It works from the latest manifest,
+so it undoes the last connect of a tool, not the history.
 
 `memorai connect --status` reports the two checks per tool, from
 the sightings memorAI records locally at the moment they happen
