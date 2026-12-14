@@ -35,6 +35,9 @@ type testEnv struct {
 	calls    [][]string
 	known    map[string]bool
 	mcp      map[string]map[string]bool
+	// codexGet, when set, overrides what the fake codex mcp get
+	// returns: the 4d tests exercise the lookup's failure forms.
+	codexGet func() ([]byte, error)
 	t        *testing.T
 }
 
@@ -86,11 +89,17 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 		if len(full) < 4 {
 			return nil, errors.New("no server name in: " + strings.Join(full, " "))
 		}
+		if f.codexGet != nil {
+			return f.codexGet()
+		}
 		srv := full[3]
 		if f.mcp[name] != nil && f.mcp[name][srv] {
 			return []byte(srv + "\n"), nil
 		}
-		return []byte("no MCP server named " + srv), errors.New("exit status 1")
+		// The real codex output for a missing server (codex-cli
+		// 0.177.4): the only failure the lookup reads as
+		// "not registered".
+		return []byte("Error: No MCP server named '" + srv + "' found.\n"), errors.New("exit status 1")
 	case "add":
 		for _, a := range full[3:] {
 			if a == "memorai" {
@@ -530,8 +539,8 @@ func TestUndoKeepsLaterUserChanges(t *testing.T) {
 }
 
 // TestConnectRefusesMalformedConfig: a settings.json that is not
-// valid JSON is refused (the file stays untouched, the apply error
-// says why) while the other tools still apply.
+// valid JSON is an error for the plan (the file stays untouched, the
+// error says why) while the other tools still plan and apply.
 func TestConnectRefusesMalformedConfig(t *testing.T) {
 	f := newTestEnv(t)
 	settings := filepath.Join(f.home, ".claude", "settings.json")
@@ -539,21 +548,12 @@ func TestConnectRefusesMalformedConfig(t *testing.T) {
 
 	cc := toolWithID(t, "claude-code")
 	cd := toolWithID(t, "codex")
-	ccActs, err := connect.Plan(f.env(), cc)
-	if err != nil {
-		t.Fatalf("Plan claude-code: %v", err)
-	}
-	cdActs, err := connect.Plan(f.env(), cd)
-	if err != nil {
-		t.Fatalf("Plan codex: %v", err)
-	}
-
-	err = connect.Apply(f.env(), ccActs, time.Now())
+	_, err := connect.Plan(f.env(), cc)
 	if err == nil {
-		t.Fatal("Apply claude-code succeeded, want the malformed file to refuse the edit")
+		t.Fatal("Plan claude-code succeeded, want the malformed file to refuse the plan")
 	}
 	if !strings.Contains(err.Error(), "not edited") {
-		t.Errorf("the apply error does not say the file was not edited: %v", err)
+		t.Errorf("the plan error does not say the file was not edited: %v", err)
 	}
 	got, err := os.ReadFile(settings)
 	if err != nil {
@@ -563,7 +563,11 @@ func TestConnectRefusesMalformedConfig(t *testing.T) {
 		t.Errorf("the malformed file was clobbered: %q", got)
 	}
 
-	// Codex is a different file: it still applies.
+	// Codex is a different file: it still plans and applies.
+	cdActs, err := connect.Plan(f.env(), cd)
+	if err != nil {
+		t.Fatalf("Plan codex: %v", err)
+	}
 	if err := connect.Apply(f.env(), cdActs, time.Now()); err != nil {
 		t.Fatalf("Apply codex: %v", err)
 	}

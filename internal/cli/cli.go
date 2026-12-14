@@ -2743,10 +2743,12 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 	}
 	var plans []toolPlan
 	any := false
+	planFailed := false
 	for _, t := range tools {
 		acts, err := connect.Plan(env, t)
 		if err != nil {
 			fmt.Fprintf(stderr, "memorai: %s: %s\n", t.ID, unprefixed(err))
+			planFailed = true
 			continue
 		}
 		if len(acts) == 0 {
@@ -2760,7 +2762,16 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 		}
 		plans = append(plans, toolPlan{tool: t, acts: acts})
 	}
+	// A tool whose plan failed makes the run fail: the failure is
+	// printed per tool above, the other tools' plans still apply.
+	rc := 0
+	if planFailed {
+		rc = 1
+	}
 	if !any {
+		if planFailed {
+			return rc
+		}
 		fmt.Fprintln(stdout, "already connected: nothing to do")
 		return 0
 	}
@@ -2770,7 +2781,7 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 			// A script or a piped run cannot confirm: the plan is
 			// the answer, nothing is changed.
 			fmt.Fprintln(stdout, "nothing changed (run again with --yes to apply)")
-			return 0
+			return rc
 		}
 		fmt.Fprint(stdout, "Apply these changes? [y/N] ")
 		r := bufio.NewReader(stdin)
@@ -2778,10 +2789,9 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 		answer := strings.ToLower(strings.TrimSpace(line))
 		if answer != "y" && answer != "yes" {
 			fmt.Fprintln(stdout, "nothing changed (run again with --yes to apply)")
-			return 0
+			return rc
 		}
 	}
-	rc := 0
 	for _, p := range plans {
 		if err := connect.Apply(env, p.acts, now); err != nil {
 			fmt.Fprintf(stderr, "memorai: %s\n", unprefixed(err))

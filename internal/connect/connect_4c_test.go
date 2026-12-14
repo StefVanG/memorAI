@@ -194,20 +194,17 @@ func TestApplyBacksUpRegistrationFile(t *testing.T) {
 
 // TestPatchRefusesMalformedHooks: a hooks that is not an object, or a
 // hooks.SessionStart that is not a list, is refused with an error —
-// the file stays byte-identical, never replaced.
+// the plan refuses it before anything runs (4d), and the file stays
+// byte-identical, never replaced.
 func TestPatchRefusesMalformedHooks(t *testing.T) {
 	for _, fixture := range []string{`{"hooks":[]}`, `{"hooks":{"SessionStart":{}}}` + "\n"} {
 		f := newTestEnv(t)
 		settings := filepath.Join(f.home, ".claude", "settings.json")
 		mustSeed(t, settings, fixture)
 		cc := toolWithID(t, "claude-code")
-		acts, err := connect.Plan(f.env(), cc)
-		if err != nil {
-			t.Fatalf("Plan: %v", err)
-		}
-		err = connect.Apply(f.env(), acts, time.Now())
+		_, err := connect.Plan(f.env(), cc)
 		if err == nil {
-			t.Errorf("Apply on %s succeeded, want the malformed hooks refused", fixture)
+			t.Errorf("Plan on %s succeeded, want the malformed hooks refused", fixture)
 			continue
 		}
 		got, err := os.ReadFile(settings)
@@ -215,7 +212,7 @@ func TestPatchRefusesMalformedHooks(t *testing.T) {
 			t.Fatalf("read settings: %v", err)
 		}
 		if !bytes.Equal(got, []byte(fixture)) {
-			t.Errorf("Apply changed the malformed file:\n%s", got)
+			t.Errorf("the malformed file was changed:\n%s", got)
 		}
 	}
 }

@@ -38,7 +38,15 @@ func TestCLIConnectNoTTYNoYes(t *testing.T) {
 			DataHome: home,
 			Bin:      "/opt/memorai",
 			LookPath: func(string) (string, error) { return "/usr/bin/tool", nil },
-			Run:      func(string, ...string) ([]byte, error) { return nil, errors.New("no such server") },
+			Run: func(name string, args ...string) ([]byte, error) {
+				// The codex lookup answers with its real
+				// missing-server message, which the plan reads as
+				// "not registered".
+				if name == "codex" && len(args) >= 3 && args[0] == "mcp" && args[1] == "get" {
+					return []byte("Error: No MCP server named 'memorai' found.\n"), errors.New("exit status 1")
+				}
+				return nil, errors.New("no such server")
+			},
 		}, nil
 	}
 	connectTTY = func(io.Reader) bool { return false }
@@ -99,7 +107,9 @@ func TestCLIConnectUndoPlumbsNow(t *testing.T) {
 			if mcp[name] != nil && mcp[name]["memorai"] {
 				return []byte("memorai\n"), nil
 			}
-			return nil, errors.New("exit status 1")
+			// The codex missing-server message, not an opaque
+			// failure: the plan reads it as "not registered".
+			return []byte("Error: No MCP server named 'memorai' found.\n"), errors.New("exit status 1")
 		case "add":
 			if mcp[name] == nil {
 				mcp[name] = map[string]bool{}
@@ -150,5 +160,53 @@ func TestCLIConnectUndoPlumbsNow(t *testing.T) {
 	}
 	if s := out.String(); !strings.Contains(s, "nothing to undo") {
 		t.Errorf("second undo output lacks 'nothing to undo':\n%s", s)
+	}
+}
+
+// TestCLIConnectPlanErrorExitsOne: a tool whose plan fails (here a
+// malformed claude hook file) is printed on stderr and makes the run
+// exit 1 — stdout never says nothing to do.
+func TestCLIConnectPlanErrorExitsOne(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	fhome := t.TempDir()
+	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME"} {
+		t.Setenv(k, "")
+	}
+	settings := filepath.Join(fhome, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+		t.Fatalf("mkdir for the hook file: %v", err)
+	}
+	if err := os.WriteFile(settings, []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("seed the malformed hook file: %v", err)
+	}
+	oldEnv, oldTTY := connectBuildEnv, connectTTY
+	connectBuildEnv = func() (connect.Env, error) {
+		return connect.Env{
+			Home:     fhome,
+			DataHome: home,
+			Bin:      "/opt/memorai",
+			LookPath: func(string) (string, error) { return "/usr/bin/tool", nil },
+			Run:      func(string, ...string) ([]byte, error) { return nil, errors.New("no such server") },
+		}, nil
+	}
+	connectTTY = func(io.Reader) bool { return false }
+	defer func() { connectBuildEnv, connectTTY = oldEnv, oldTTY }()
+
+	if rc := Run([]string{"connect", "claude-code"}, &out, &errOut, now); rc != 1 {
+		t.Fatalf("connect exited %d, want 1 (the plan failed): %s%s", rc, out.String(), errOut.String())
+	}
+	if s := errOut.String(); !strings.Contains(s, settings) {
+		t.Errorf("stderr does not name the malformed file:\n%s", s)
+	}
+	if s := out.String(); strings.Contains(s, "nothing to do") {
+		t.Errorf("stdout says nothing to do after a failed plan:\n%s", s)
 	}
 }

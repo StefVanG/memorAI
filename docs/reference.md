@@ -1337,16 +1337,25 @@ same `settings.json` the hook goes in, for Codex the read-only
 server. A missing file means not registered; a file that exists but
 cannot be read or is not valid JSON is an error: the plan prints it
 for that tool and plans nothing for it. Unreadable is not the same
-as absent.
+as absent. For Codex a failed lookup is an error the same way,
+except for its own missing-server message: a broken `config.toml` is
+neither registered nor not registered, so the plan for Codex fails
+instead of planning an add. The hook file is checked in the same
+pass: one that exists but is not valid JSON, is a symlink, or
+carries a `hooks` that is not an object or a `hooks.SessionStart`
+that is not a list, is an error for that tool's plan — the plan
+fails before anything runs, and a tool whose plan failed makes
+connect exit 1 at the end (after applying the other tools' plans),
+with `already connected: nothing to do` printed only when no plan
+failed.
 
 It shows the planned actions first. On a terminal it asks
 `Apply these changes? [y/N]`; without a terminal and without
 `--yes` it prints the plan and `nothing changed (run again with
---yes to apply)`, and exits 0. After confirmation it applies tool by
-tool: a file that is not valid JSON, is a symlink, or carries a
-`hooks` that is not an object or a `hooks.SessionStart` that is not
-a list, is refused with the reason and left byte-identical, and the
-remaining tools still run. Before changing anything it backs up in
+--yes to apply)`. After confirmation it applies tool by tool: the
+plan already refused the files it could not edit, and a file that
+turns out unreadable or refused in the meantime is left
+byte-identical, and the remaining tools still run. Before changing anything it backs up in
 `$MEMORAI_HOME/connect-backups/<tool>/<utc timestamp>/` — every file
 the connection changes, the hook file and the file the tool's own
 `mcp add` rewrites (`~/.claude.json`, `~/.codex/config.toml`,
@@ -1369,21 +1378,31 @@ A hook from before connect (a `memorai session-start` command
 without `--client`) counts as present: connect replaces it with the
 `--client` form in place, never adds a second entry.
 
-`memorai connect --undo` removes only memorAI's own entries: it
-runs each registration's own undo command — the one from the tool
-spec, never what the manifest says, whose `undo_command` is for the
-human reader — backs up the file the remove rewrites first, and
-unpatches each file, keeping every entry it did not remove a hook
-from, byte for byte. Keys and hooks the user or the tool added after
-the connect stay. A hook connect upgraded (a pre-v1 `memorai
+`memorai connect --undo` removes only memorAI's own entries. It
+checks the whole manifest before the first backup, write or command
+— at least one action, an undo rule for every file action, the
+tool's own undo command for every command action — so a bad action
+next to a good one never leaves a half-done undo: on a refusal
+nothing is written, nothing runs, and `manifest.json` is kept for
+the retry. A manifest action with neither file nor command is
+refused with an error. It runs each registration's own undo command
+— the one from the tool spec, never what the manifest says, whose
+`undo_command` is for the human reader — backs up the file the
+remove rewrites first, and unpatches each file, keeping every entry
+it did not remove a hook from, byte for byte. Keys and hooks the
+user or the tool added after the connect stay. For Codex a failed
+`codex mcp get` that is not the missing-server message fails the
+undo and keeps the manifest, instead of reading a broken config as
+"already removed". A hook connect upgraded (a pre-v1 `memorai
 session-start` without `--client`) is put back to its old command,
-not deleted. A manifest action with neither file nor command is
-refused with an error and the manifest is kept. Undo is safe to
-repeat: a registration the tool no longer has is reported `already
-removed`, and a clean undo marks its manifest done, so the next
-`--undo` prints `nothing to undo` and exits 0; a failed undo keeps
-its manifest, so you can retry. It works from the latest manifest,
-so it undoes the last connect of a tool, not the history.
+not deleted — and only when that command is in the connect's own
+backup of the file, so an edited manifest cannot install a command
+memorAI never saw. Undo reverses only the last connect of a tool,
+not the history: the latest connect is the newest backup folder
+holding a manifest in either form, and a repeated `--undo` prints
+`nothing to undo (the last connect is already undone)` and exits 0
+without touching the older connects. A clean undo marks its
+manifest done; a failed one keeps its manifest, so you can retry.
 
 `memorai connect --status` reports the two checks per tool, from
 the sightings memorAI records locally at the moment they happen
