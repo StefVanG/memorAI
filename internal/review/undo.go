@@ -47,21 +47,37 @@ type UndoResult struct {
 	LessonID string
 }
 
+// editedUndo reports whether the item closes an approve --edit
+// (v1, task 3b, J): rejected, with the replaced-by-your-edit note
+// and a stored result row naming the user's own record. Undo accepts
+// it — the spec's "Undo removes the user's record" — and the
+// "already undone" and "no longer current" refusals hold for it as
+// for an approval. It queues no lesson: the user undoes their own
+// words, not an agent's.
+func editedUndo(it Item) bool {
+	return it.State == "rejected" &&
+		strings.HasPrefix(it.Checked, "replaced by your edit: ") &&
+		it.ResultTbl != "" && it.ResultTbl != "none"
+}
+
 // Undo reverses the approved change of the item addressed by id
 // ("<target>-<n>", the id pending and show name), with the reason
 // the user gives: the reason is stored in the undos row, in the
 // compensation's why_changed and in the queued lesson, so "why was
-// this undone" is answered from the store everywhere. The order of
-// the refusals — each commits nothing — is: an empty reason or a
-// reason the entropy-aware secret gate drops (a known pattern, a PEM
-// block or a high-entropy token), an item that is not approved, an
-// item that is already undone, an approval that changed nothing
-// (result "none"), an approval whose change cannot be found (a
-// pre-migration row the audit does not read), and a change that is
-// no longer current (the store moved on since the approval; the
+// this undone" is answered from the store everywhere. An item that
+// an approve --edit closed as replaced (editedUndo) is undone the
+// same way, minus the lesson (v1, task 3b, J). The order of the
+// refusals — each commits nothing — is: an empty reason or a reason
+// the entropy-aware secret gate drops (a known pattern, a PEM block
+// or a high-entropy token), an item that is neither approved nor an
+// edit, an item that is already undone, an approval that changed
+// nothing (result "none"), an approval whose change cannot be found
+// (a pre-migration row the audit does not read), and a change that
+// is no longer current (the store moved on since the approval; the
 // right version is recorded again with memorai record or memorai
 // fact). On success the compensation, the audit event on the item,
-// the undos row and the lesson proposal commit in one db.Write.
+// the undos row and, for an approval, the lesson proposal commit in
+// one db.Write.
 func Undo(d *db.DB, cfg store.Config, id, reason string, now time.Time) (UndoResult, error) {
 	if reason == "" {
 		return UndoResult{}, errors.New("memorai: undo needs a reason")
@@ -81,7 +97,7 @@ func Undo(d *db.DB, cfg store.Config, id, reason string, now time.Time) (UndoRes
 		if err != nil {
 			return nil, err
 		}
-		if it.State != "approved" {
+		if it.State != "approved" && !editedUndo(it) {
 			return nil, fmt.Errorf("memorai: %s is not approved (%s)", id, it.State)
 		}
 		var n int
@@ -98,14 +114,21 @@ func Undo(d *db.DB, cfg store.Config, id, reason string, now time.Time) (UndoRes
 		if tbl == "none" {
 			return nil, fmt.Errorf("memorai: %s changed nothing", id)
 		}
+		// An edit stored a normal add/change row (records.AddTx
+		// never retracts), so its undo takes the add/change branch
+		// even when the proposal it replaced was a retraction.
+		comp := it
+		if editedUndo(it) {
+			comp.Record.Status = ""
+		}
 		var events []db.Event
-		switch it.Target {
+		switch comp.Target {
 		case "fact":
-			events, err = undoFact(tx, it, id, row, reason, now, &res)
+			events, err = undoFact(tx, comp, id, row, reason, now, &res)
 		case "edge":
-			events, err = undoEdge(tx, it, id, row, reason, now, &res)
+			events, err = undoEdge(tx, comp, id, row, reason, now, &res)
 		default:
-			events, err = undoRecord(tx, it, id, row, reason, now, &res)
+			events, err = undoRecord(tx, comp, id, row, reason, now, &res)
 		}
 		if err != nil {
 			return nil, err
@@ -127,29 +150,33 @@ func Undo(d *db.DB, cfg store.Config, id, reason string, now time.Time) (UndoRes
 		// The lesson: the undo is evidence the stored version was
 		// wrong, and the candidate goes to the reviewer agent like
 		// every machine proposal. Its bucket is floored (the
-		// proposer class "undo"), so it never applies alone.
-		rs, err := reposTx(tx)
-		if err != nil {
-			return nil, err
+		// proposer class "undo"), so it never applies alone. An
+		// edit queues none: the user undoes their own words, not
+		// an agent's (v1, task 3b, J).
+		if !editedUndo(it) {
+			rs, err := reposTx(tx)
+			if err != nil {
+				return nil, err
+			}
+			lessonIt, lessonEvents, err := ProposeRecordTx(tx, cfg, UndoProposer, records.Record{
+				Kind:        "lesson",
+				Key:         "undo." + id,
+				Scope:       it.Scope,
+				Text:        "Undone: " + Line(it, rs),
+				Reason:      reason,
+				Outcome:     "undone by the user",
+				SourceClass: "S1",
+				Evidence: []facts.Evidence{{
+					SourceClass: "S1", Kind: "statement", Summary: "memorai undo " + id,
+				}},
+			}, now)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, lessonEvents...)
+			res.LessonID = fmt.Sprintf("lesson-%d", lessonIt.ID)
 		}
-		lessonIt, lessonEvents, err := ProposeRecordTx(tx, cfg, UndoProposer, records.Record{
-			Kind:        "lesson",
-			Key:         "undo." + id,
-			Scope:       it.Scope,
-			Text:        "Undone: " + Line(it, rs),
-			Reason:      reason,
-			Outcome:     "undone by the user",
-			SourceClass: "S1",
-			Evidence: []facts.Evidence{{
-				SourceClass: "S1", Kind: "statement", Summary: "memorai undo " + id,
-			}},
-		}, now)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, lessonEvents...)
 		res.Item = it
-		res.LessonID = fmt.Sprintf("lesson-%d", lessonIt.ID)
 		return events, nil
 	})
 	if err != nil {

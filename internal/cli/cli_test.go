@@ -4589,7 +4589,7 @@ func TestCLIApproveEditFrom(t *testing.T) {
 	if r.Text != "Run the race tests" {
 		t.Fatalf("stored note = %q, want the edited text", r.Text)
 	}
-	want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\n", r.Row, id)
+	want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\nundo with: memorai undo %s --reason \"<why>\"\n", r.Row, id, id)
 	if out.String() != want {
 		t.Fatalf("approve output = %q, want %q", out.String(), want)
 	}
@@ -4664,7 +4664,7 @@ func TestCLIApproveEditEditor(t *testing.T) {
 		if r.Text != "Run the race tests" {
 			t.Fatalf("stored note = %q, want the editor's save", r.Text)
 		}
-		want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\n", r.Row, id)
+		want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\nundo with: memorai undo %s --reason \"<why>\"\n", r.Row, id, id)
 		if out.String() != want {
 			t.Fatalf("output = %q, want %q", out.String(), want)
 		}
@@ -4693,6 +4693,146 @@ func TestCLIApproveEditEditor(t *testing.T) {
 		editFile := filepath.Join(home, "edit-"+strconv.FormatInt(it.ID, 10)+".json")
 		if _, err := os.Stat(editFile); !os.IsNotExist(err) {
 			t.Fatalf("the edit file %s still exists (err %v), want it removed", editFile, err)
+		}
+	})
+}
+
+// TestCLIApproveEditScratchIsPrivate (v1, task 3b, M): the editor file
+// is a private scratch in the data home — an unpredictable name, mode
+// 0600, removed afterwards — the success output names the undo with
+// the proposal's id, and a pre-existing symlink at the old
+// predictable name is never followed.
+func TestCLIApproveEditScratchIsPrivate(t *testing.T) {
+	home, _, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	d := openDB(t, home)
+
+	propose := func(key, text string) (review.Item, string) {
+		t.Helper()
+		it, err := review.ProposeRecord(d, store.Config{}, "mcp", records.Record{
+			Kind: "note", Key: key, Scope: "global", Text: text,
+			SourceClass: "S3",
+			Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+		}, now)
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		return it, "note-" + strconv.FormatInt(it.ID, 10)
+	}
+	editOf := func(it review.Item) []byte {
+		t.Helper()
+		body, err := review.EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var rec records.Record
+		if err := json.Unmarshal(body, &rec); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		rec.Text = "Run the race tests"
+		edited, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		return edited
+	}
+	// The fake editor records the path it was given and the file's
+	// mode, then saves the edit.
+	scratchRec := filepath.Join(t.TempDir(), "scratch.txt")
+	modeRec := filepath.Join(t.TempDir(), "mode.txt")
+	editor := filepath.Join(t.TempDir(), "editor.sh")
+	t.Setenv("EDITOR", editor)
+	writeEditor := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(editor, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatalf("write the editor script: %v", err)
+		}
+	}
+
+	t.Run("the scratch is private and gone afterwards", func(t *testing.T) {
+		it, id := propose("scratch.run", "Run tests")
+		src := filepath.Join(t.TempDir(), "save.json")
+		if err := os.WriteFile(src, editOf(it), 0o600); err != nil {
+			t.Fatalf("write the save: %v", err)
+		}
+		// The editor records the scratch it was given, then copies
+		// the save over it.
+		writeEditor("echo \"$1\" > '" + scratchRec + "'\nstat -f '%A' \"$1\" > '" + modeRec + "'\ncp '" + src + "' \"$1\"")
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"approve", id, "--edit"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("approve --edit exited %d: %s", rc, errOut.String())
+		}
+		pathB, err := os.ReadFile(scratchRec)
+		if err != nil {
+			t.Fatalf("read the recorded path: %v", err)
+		}
+		path := strings.TrimSpace(string(pathB))
+		oldName := filepath.Join(home, "edit-"+strconv.FormatInt(it.ID, 10)+".json")
+		if path == oldName {
+			t.Fatalf("scratch path = %q, want an unpredictable name", path)
+		}
+		if filepath.Dir(path) != home {
+			t.Fatalf("scratch dir = %q, want the data home %q", filepath.Dir(path), home)
+		}
+		if !strings.HasPrefix(filepath.Base(path), "edit-"+strconv.FormatInt(it.ID, 10)+"-") || !strings.HasSuffix(filepath.Base(path), ".json") {
+			t.Fatalf("scratch name = %q, want edit-<id>-*.json", filepath.Base(path))
+		}
+		modeB, err := os.ReadFile(modeRec)
+		if err != nil {
+			t.Fatalf("read the recorded mode: %v", err)
+		}
+		if m := strings.TrimSpace(string(modeB)); m != "600" {
+			t.Fatalf("scratch mode = %q, want 600", m)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("the scratch %s still exists (err %v), want it removed", path, err)
+		}
+		if _, err := os.Stat(oldName); !os.IsNotExist(err) {
+			t.Fatalf("the predictable name %s exists (err %v), want it never used", oldName, err)
+		}
+		r, err := records.Get(d, "note", "scratch.run", "global")
+		if err != nil {
+			t.Fatalf("records.Get: %v", err)
+		}
+		if r.Text != "Run the race tests" {
+			t.Fatalf("stored note = %q, want the editor's save", r.Text)
+		}
+		want := fmt.Sprintf("approved with your edit: note-%d (%s replaced)\nundo with: memorai undo %s --reason \"<why>\"\n", r.Row, id, id)
+		if out.String() != want {
+			t.Fatalf("approve output = %q, want %q", out.String(), want)
+		}
+	})
+
+	t.Run("a symlink at the old name is never followed", func(t *testing.T) {
+		it, id := propose("scratch.run2", "Run tests")
+		target := filepath.Join(t.TempDir(), "target.json")
+		if err := os.WriteFile(target, []byte("the user's file\n"), 0o600); err != nil {
+			t.Fatalf("write the target: %v", err)
+		}
+		oldName := filepath.Join(home, "edit-"+strconv.FormatInt(it.ID, 10)+".json")
+		if err := os.Symlink(target, oldName); err != nil {
+			t.Fatalf("symlink the old name: %v", err)
+		}
+		// The editor copies the save over the scratch it was given:
+		// a writer that followed the old symlink would reach the
+		// target instead.
+		src := filepath.Join(t.TempDir(), "save.json")
+		if err := os.WriteFile(src, editOf(it), 0o600); err != nil {
+			t.Fatalf("write the save: %v", err)
+		}
+		writeEditor("cp '" + src + "' \"$1\"")
+		out.Reset()
+		errOut.Reset()
+		if rc := cli.Run([]string{"approve", id, "--edit"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("approve --edit exited %d: %s", rc, errOut.String())
+		}
+		b, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read the target: %v", err)
+		}
+		if string(b) != "the user's file\n" {
+			t.Fatalf("the symlink's target was written through (%q), want it untouched", string(b))
 		}
 	})
 }

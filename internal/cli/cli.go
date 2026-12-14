@@ -1679,14 +1679,19 @@ func runApprove(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		return fail(err, stderr)
 	}
 	fmt.Fprintf(stdout, "approved with your edit: %s (%s replaced)\n", newID, pos[0])
+	// The edit is the user's own record, and it can be undone with
+	// the proposal's id — the same id approve --edit was called
+	// with (v1, task 3b, J).
+	fmt.Fprintf(stdout, "undo with: memorai undo %s --reason \"<why>\"\n", pos[0])
 	return 0
 }
 
 // approveEditedJSON is the edit behind approve --edit. --from <file|->
 // reads the edited JSON without an editor (scripts, the page, tests);
-// otherwise $EDITOR (fallback vi) opens the proposal's JSON at
-// $MEMORAI_HOME/edit-<id>.json, which is removed afterwards whether
-// the editor saved it or not.
+// otherwise $EDITOR (fallback vi) opens the proposal's JSON in a
+// private scratch file of the data home (edit-<id>-*.json, created
+// 0600, never following a pre-existing name), removed afterwards
+// whether the editor saved it or not (v1, task 3b, M).
 func approveEditedJSON(it review.Item, from string, stdout, stderr io.Writer) ([]byte, error) {
 	if from != "" {
 		if from == "-" {
@@ -1702,11 +1707,21 @@ func approveEditedJSON(it review.Item, from string, stdout, stderr io.Writer) ([
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(store.Home(), "edit-"+strconv.FormatInt(it.ID, 10)+".json")
-	if err := os.WriteFile(path, body, 0o600); err != nil {
+	f, err := os.CreateTemp(store.Home(), "edit-"+strconv.FormatInt(it.ID, 10)+"-*.json")
+	if err != nil {
 		return nil, fmt.Errorf("memorai: write the edit file: %w", err)
 	}
+	path := f.Name()
+	// CreateTemp makes the file 0600; only that file is removed,
+	// on every exit, from the moment it exists.
 	defer os.Remove(path)
+	if _, err := f.Write(body); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("memorai: write the edit file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("memorai: write the edit file: %w", err)
+	}
 	editor := os.Getenv("EDITOR")
 	if editor == "" {
 		editor = "vi"
@@ -1754,7 +1769,8 @@ func runReject(rest []string, stdout, stderr io.Writer, now time.Time) int {
 // task 4, spec §5): memorai undo <id> --reason <text>. The line says
 // what is current now, each evidence row of the restored version is
 // printed with its resolved status and locator (a statement has no
-// locator), and the queued lesson is named. The reason is required
+// locator), and the queued lesson is named (an edit undo queues
+// none). The reason is required
 // — it is stored with the undo and the lesson; a refusal exits 1
 // with its text on stderr, a missing reason a usage error.
 func runUndo(rest []string, stdout, stderr io.Writer, now time.Time) int {
@@ -1791,7 +1807,11 @@ func runUndo(rest []string, stdout, stderr io.Writer, now time.Time) int {
 		}
 		fmt.Fprintln(stdout, line)
 	}
-	fmt.Fprintf(stdout, "lesson queued: %s\n", res.LessonID)
+	// An edit undo queues no lesson (the user undoes their own
+	// words), so the line prints only when one was queued.
+	if res.LessonID != "" {
+		fmt.Fprintf(stdout, "lesson queued: %s\n", res.LessonID)
+	}
 	return 0
 }
 

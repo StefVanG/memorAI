@@ -12,6 +12,7 @@ package review
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
@@ -705,5 +706,146 @@ func TestUndoResetsBucket(t *testing.T) {
 	want := undoNow.Add(7 * 24 * time.Hour)
 	if !st.CooldownEnd.Equal(want) {
 		t.Fatalf("CooldownEnd = %v, want the undo plus cooldown_days %v", st.CooldownEnd, want)
+	}
+}
+
+// proposedDecision is an S3 agent decision for the undo tests.
+func proposedDecision(key, question, text string) records.Record {
+	return records.Record{
+		Kind: "decision", Key: key, Scope: "global", Text: text, Question: question,
+		SourceClass: "S3",
+		Evidence:    []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "mined from a session"}},
+	}
+}
+
+// editRecord is EditableJSON of it with the record's text replaced,
+// through ApproveEdited: the user's edit stored as their own record.
+func editRecord(t *testing.T, d *db.DB, it Item, text string, now time.Time) string {
+	t.Helper()
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var rec records.Record
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	rec.Text = text
+	edited, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+	newID, err := ApproveEdited(d, it.ID, edited, now)
+	if err != nil {
+		t.Fatalf("ApproveEdited: %v", err)
+	}
+	return newID
+}
+
+// TestUndoEditedRecord (v1, task 3b, J): the user's edit is their own
+// record, and the undo of it removes it: the proposal is closed as
+// replaced by the edit, the undo retracts the user's record (a new
+// one), commits the undos row, and queues no lesson — the user undoes
+// their own words, not an agent's. A second undo is refused.
+func TestUndoEditedRecord(t *testing.T) {
+	cfg := store.Config{}
+	d := newDB(t)
+	it, err := ProposeRecord(d, cfg, "mcp", proposedDecision("undo.edited.decision", "which runner", "the race runner"), undoNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	newID := editRecord(t, d, it, "the race runner, fixed", undoNow)
+	if !strings.HasPrefix(newID, "decision-") {
+		t.Fatalf("new id = %q, want the decision's id", newID)
+	}
+	id := "decision-" + strconv.FormatInt(it.ID, 10)
+	res, err := Undo(d, cfg, id, "typo", undoNow)
+	if err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	if want := "decision undo.edited.decision retracted"; res.Restored != want {
+		t.Fatalf("Restored = %q, want the retraction line", res.Restored)
+	}
+	cur, err := records.CurrentRow(d.SQL(), "decision", "undo.edited.decision", "global")
+	if err != nil {
+		t.Fatalf("records.CurrentRow: %v", err)
+	}
+	if cur.Key != "" {
+		t.Fatalf("current row %q, want none (the user's record is undone)", cur.Text)
+	}
+	var at, reason string
+	if err := d.SQL().QueryRow(`SELECT at, reason FROM undos WHERE item_id=?`, it.ID).Scan(&at, &reason); err != nil {
+		t.Fatalf("no undos row for item %d: %v", it.ID, err)
+	}
+	if at != undoNowStr {
+		t.Fatalf("undos.at = %q, want %q (the injected clock)", at, undoNowStr)
+	}
+	if reason != "typo" {
+		t.Fatalf("undos.reason = %q, want the user's reason", reason)
+	}
+	if res.LessonID != "" {
+		t.Fatalf("LessonID = %q, want none (the edit is the user's own words)", res.LessonID)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM review_items WHERE fact_key=?`, "undo."+id).Scan(&n); err != nil {
+		t.Fatalf("count the lesson items of %s: %v", id, err)
+	}
+	if n != 0 {
+		t.Fatalf("lesson items for %s = %d, want none", id, n)
+	}
+	_, err = Undo(d, cfg, id, "again", undoNow)
+	if err == nil || !strings.Contains(err.Error(), "already undone") {
+		t.Fatalf("second Undo = %v, want already undone", err)
+	}
+}
+
+// TestUndoEditedFactRestoresPrevious (v1, task 3b, J): the edit stores
+// the user's value as a change of the fact, and the undo rolls it back
+// to the value the user had before the proposal — not the agent's
+// proposal — and queues no lesson.
+func TestUndoEditedFactRestoresPrevious(t *testing.T) {
+	cfg := store.Config{}
+	d := newDB(t)
+	t0 := undoNow.AddDate(0, 0, -2)
+	if _, err := facts.Set(d, "user", statedFact("undo.edited.fact", "8080"), t0); err != nil {
+		t.Fatalf("facts.Set: %v", err)
+	}
+	it := mustPropose(t, d, cfg, "mcp", proposedFact("undo.edited.fact", "9091", "guessed in session"), undoNow)
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var f facts.Fact
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	f.Value = "9092"
+	edited, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+	if _, err := ApproveEdited(d, it.ID, edited, undoNow); err != nil {
+		t.Fatalf("ApproveEdited: %v", err)
+	}
+	id := "fact-" + strconv.FormatInt(it.ID, 10)
+	res, err := Undo(d, cfg, id, "typo", undoNow)
+	if err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	if want := "fact undo.edited.fact = 8080"; res.Restored != want {
+		t.Fatalf("Restored = %q, want the previous value current", res.Restored)
+	}
+	if res.LessonID != "" {
+		t.Fatalf("LessonID = %q, want none (the edit is the user's own words)", res.LessonID)
+	}
+	cur, err := facts.CurrentRow(d.SQL(), "undo.edited.fact")
+	if err != nil {
+		t.Fatalf("facts.CurrentRow: %v", err)
+	}
+	if cur.Value != "8080" {
+		t.Fatalf("current value = %q, want 8080 (the user's value before the proposal)", cur.Value)
+	}
+	if cur.SourceClass != "S1" {
+		t.Fatalf("restored source class = %q, want S1 (the user's own row)", cur.SourceClass)
 	}
 }

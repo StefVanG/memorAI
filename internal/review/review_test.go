@@ -2148,6 +2148,16 @@ func proposedNote(key, text string) records.Record {
 	}
 }
 
+// statedDecision is a user-stated (S1) decision: the base version an
+// edit's stale check and current-value check run against.
+func statedDecision(key, question, text string) records.Record {
+	return records.Record{
+		Kind: "decision", Key: key, Scope: "global", Text: text, Question: question,
+		SourceClass: "S1",
+		Evidence:    []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated"}},
+	}
+}
+
 // TestApproveEditedRecord (v1, task 3): the user's edit is stored as
 // the user's own record — S1, decided by the user — with its evidence
 // linking back to the proposal, and the proposal closes as rejected,
@@ -2370,6 +2380,307 @@ func TestApproveEditedRefusals(t *testing.T) {
 	eit := proposeImageEdge(t, d, rs, "mcp", now)
 	before = auditCount()
 	refuse("edge", eit.ID, []byte(`{"note":"not an edge edit"}`))
+}
+
+// TestApproveEditedRefusesStaleFact (v1, task 3b, K): an edit, like an
+// approval, refuses to overwrite a fact that moved on after the
+// proposal: the base check runs inside the edit's transaction, with
+// the approval's refusal, and a refusal commits nothing.
+func TestApproveEditedRefusesStaleFact(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	if _, err := facts.Set(d, "user", statedFact("stale.edited.fact", "v1"), now); err != nil {
+		t.Fatalf("facts.Set: %v", err)
+	}
+	it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("stale.edited.fact", "v2", "guessed in session"), now)
+	// The user moved the fact on after the proposal.
+	if _, err := facts.Set(d, "user", statedFact("stale.edited.fact", "v9"), now.Add(time.Minute)); err != nil {
+		t.Fatalf("facts.Set (move on): %v", err)
+	}
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var f facts.Fact
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	f.Value = "v3"
+	edited, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+	before := auditCount(t, d)
+	_, err = ApproveEdited(d, it.ID, edited, now)
+	if err == nil {
+		t.Fatal("ApproveEdited succeeded, want the stale refusal")
+	}
+	if want := "the fact changed since this proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("refusal = %q, want it to carry %q", err, want)
+	}
+	if after := auditCount(t, d); after != before {
+		t.Fatalf("audit rows %d -> %d, want unchanged (the refusal commits nothing)", before, after)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open", got.State)
+	}
+	cur, err := facts.Get(d, "stale.edited.fact")
+	if err != nil {
+		t.Fatalf("facts.Get: %v", err)
+	}
+	if cur.Value != "v9" {
+		t.Fatalf("current value = %q, want v9 (the edit commits nothing)", cur.Value)
+	}
+}
+
+// TestApproveEditedRefusesStaleRecord (v1, task 3b, K): the same for a
+// record: a current row that moved on after the proposal is a
+// different record from the one the user was shown.
+func TestApproveEditedRefusesStaleRecord(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	if _, _, err := records.Add(d, "user", statedDecision("stale.edited.decision", "which runner", "the fast runner"), now); err != nil {
+		t.Fatalf("records.Add: %v", err)
+	}
+	it, err := ProposeRecord(d, store.Config{}, "mcp", proposedDecision("stale.edited.decision", "which runner", "the stable runner"), now)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	// The user moved the decision on after the proposal.
+	mover := statedDecision("stale.edited.decision", "which runner", "the measured runner")
+	mover.WhyChanged = "measured it"
+	if _, _, err := records.Add(d, "user", mover, now.Add(time.Minute)); err != nil {
+		t.Fatalf("records.Add (move on): %v", err)
+	}
+	body, err := EditableJSON(it)
+	if err != nil {
+		t.Fatalf("EditableJSON: %v", err)
+	}
+	var rec records.Record
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("unmarshal the editable JSON: %v", err)
+	}
+	rec.Text = "the new runner"
+	edited, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal the edited JSON: %v", err)
+	}
+	before := auditCount(t, d)
+	_, err = ApproveEdited(d, it.ID, edited, now)
+	if err == nil {
+		t.Fatal("ApproveEdited succeeded, want the stale refusal")
+	}
+	if want := "the fact changed since this proposal; reject it and propose again"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("refusal = %q, want it to carry %q", err, want)
+	}
+	if after := auditCount(t, d); after != before {
+		t.Fatalf("audit rows %d -> %d, want unchanged (the refusal commits nothing)", before, after)
+	}
+	got, err := Get(d, it.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != "open" {
+		t.Fatalf("item state = %q, want open", got.State)
+	}
+	cur, err := records.Get(d, "decision", "stale.edited.decision", "global")
+	if err != nil {
+		t.Fatalf("records.Get: %v", err)
+	}
+	if cur.Text != "the measured runner" {
+		t.Fatalf("current text = %q, want the user's move on (the edit commits nothing)", cur.Text)
+	}
+}
+
+// TestApproveEditedRefusesMetadataOnlyEdit (v1, task 3b, L): an edit
+// that changes only the fields the edit itself overwrites (source
+// class and evidence here) changes nothing that is stored: the
+// comparison runs after normalizing those fields to the values the
+// edit stores, so the agent's text cannot be stored as the user's.
+func TestApproveEditedRefusesMetadataOnlyEdit(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+
+	t.Run("record", func(t *testing.T) {
+		it, err := ProposeRecord(d, store.Config{}, "mcp", proposedNote("meta.edited.note", "Run tests"), now)
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		body, err := EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var rec records.Record
+		if err := json.Unmarshal(body, &rec); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		rec.SourceClass = "S1"
+		rec.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "the user's own summary"}}
+		edited, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		before := auditCount(t, d)
+		_, err = ApproveEdited(d, it.ID, edited, now)
+		if err == nil {
+			t.Fatal("ApproveEdited succeeded, want the changes-nothing refusal")
+		}
+		if want := "the edit changes nothing; approve or reject the proposal as proposed"; !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal = %q, want it to carry %q", err, want)
+		}
+		if after := auditCount(t, d); after != before {
+			t.Fatalf("audit rows %d -> %d, want unchanged", before, after)
+		}
+		got, err := Get(d, it.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open", got.State)
+		}
+	})
+
+	t.Run("fact", func(t *testing.T) {
+		it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("meta.edited.port", "8081", "guessed in session"), now)
+		body, err := EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var f facts.Fact
+		if err := json.Unmarshal(body, &f); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		f.SourceClass = "S1"
+		f.Evidence = []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "the user's own summary"}}
+		edited, err := json.Marshal(f)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		before := auditCount(t, d)
+		_, err = ApproveEdited(d, it.ID, edited, now)
+		if err == nil {
+			t.Fatal("ApproveEdited succeeded, want the changes-nothing refusal")
+		}
+		if want := "the edit changes nothing; approve or reject the proposal as proposed"; !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal = %q, want it to carry %q", err, want)
+		}
+		if after := auditCount(t, d); after != before {
+			t.Fatalf("audit rows %d -> %d, want unchanged", before, after)
+		}
+		got, err := Get(d, it.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open", got.State)
+		}
+	})
+}
+
+// TestApproveEditedRefusesCurrentValue (v1, task 3b, L): an edit equal
+// to what is already stored would be a no-op store, yet the item would
+// close as replaced and point at the old row: it is refused, nothing
+// is written, and the item stays open.
+func TestApproveEditedRefusesCurrentValue(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+
+	t.Run("fact", func(t *testing.T) {
+		if _, err := facts.Set(d, "user", statedFact("current.edited.fact", "8080"), now); err != nil {
+			t.Fatalf("facts.Set: %v", err)
+		}
+		it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("current.edited.fact", "8081", "guessed in session"), now)
+		body, err := EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var f facts.Fact
+		if err := json.Unmarshal(body, &f); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		f.Value = "8080"
+		edited, err := json.Marshal(f)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		before := auditCount(t, d)
+		_, err = ApproveEdited(d, it.ID, edited, now)
+		if err == nil {
+			t.Fatal("ApproveEdited succeeded, want the matches-stored-value refusal")
+		}
+		if want := "your edit matches what is already stored; reject the proposal instead"; !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal = %q, want it to carry %q", err, want)
+		}
+		if after := auditCount(t, d); after != before {
+			t.Fatalf("audit rows %d -> %d, want unchanged", before, after)
+		}
+		got, err := Get(d, it.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open", got.State)
+		}
+		hist, err := facts.History(d, "current.edited.fact")
+		if err != nil {
+			t.Fatalf("facts.History: %v", err)
+		}
+		if len(hist) != 1 {
+			t.Fatalf("fact rows = %d, want 1 (nothing stored)", len(hist))
+		}
+	})
+
+	t.Run("record", func(t *testing.T) {
+		if _, _, err := records.Add(d, "user", statedNote("current.edited.note", "version one"), now); err != nil {
+			t.Fatalf("records.Add: %v", err)
+		}
+		it, err := ProposeRecord(d, store.Config{}, "mcp", proposedNote("current.edited.note", "version two"), now)
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		body, err := EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var rec records.Record
+		if err := json.Unmarshal(body, &rec); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		rec.Text = "version one"
+		edited, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		before := auditCount(t, d)
+		_, err = ApproveEdited(d, it.ID, edited, now)
+		if err == nil {
+			t.Fatal("ApproveEdited succeeded, want the matches-stored-value refusal")
+		}
+		if want := "your edit matches what is already stored; reject the proposal instead"; !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal = %q, want it to carry %q", err, want)
+		}
+		if after := auditCount(t, d); after != before {
+			t.Fatalf("audit rows %d -> %d, want unchanged", before, after)
+		}
+		got, err := Get(d, it.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open", got.State)
+		}
+		hist, err := records.History(d, "note", "current.edited.note", "global")
+		if err != nil {
+			t.Fatalf("records.History: %v", err)
+		}
+		if len(hist) != 1 {
+			t.Fatalf("record rows = %d, want 1 (nothing stored)", len(hist))
+		}
+	})
 }
 
 // TestApproveFactChangeRefusedAfterUndo (phase 4, review round 1,

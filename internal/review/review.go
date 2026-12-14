@@ -1462,6 +1462,74 @@ func Approve(d *db.DB, decidedBy, checked string, id int64, now time.Time) error
 	})
 }
 
+// baseMovedTx is the base check approve and approve --edit share
+// (v1, task 3b, K): the proposal froze the fact's value (or the
+// record's current row) at proposal time, and a base that moved on
+// since — a new value, a new row, or a key whose row is gone — is a
+// different change from the one the user was shown, refused with the
+// approval's message. It runs on the row as it stands inside the
+// caller's transaction, before anything is written. Edge items have
+// their own re-check in approveTx; approve --edit refuses them.
+func baseMovedTx(tx *sql.Tx, it Item) error {
+	if it.Target == "fact" {
+		cur, err := facts.CurrentRow(tx, it.FactKey)
+		if err != nil {
+			return err
+		}
+		if cur.Key != "" && cur.Value != it.BaseValue {
+			return errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+		}
+		if it.BaseValue != "" && cur.Key == "" {
+			// The base froze a current value and the key has no
+			// current row now — an undo of the add or a retraction
+			// moved on. Approving would store the change as a new
+			// add under the change bucket's authority (phase 4,
+			// review round 1, C2).
+			return errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+		}
+		return nil
+	}
+	// The base-row check: the proposal froze the row of the
+	// current record at proposal time (0 = still none), and a
+	// record that moved on since — a new row — is a different
+	// record from the one the human was shown.
+	cur, err := records.CurrentRow(tx, it.Record.Kind, it.Record.Key, it.Record.Scope)
+	if err != nil {
+		return err
+	}
+	if cur.Row != it.BaseRow {
+		return errors.New("memorai: the fact changed since this proposal; reject it and propose again")
+	}
+	return nil
+}
+
+// resultOf is the table and row the decision's change wrote (phase 4,
+// task 1), shared by approveTx and approveEditedTx (v1, task 3b, J):
+// the target table's first non-supersede change event — the change's
+// own audit event, the facts/records set event, the edges add event,
+// the retraction's retract event — never a supersede (that is the old
+// row being closed, not the row the change wrote), never the change
+// function's returned old. A decision with no change events changed
+// nothing: "none", no row to undo.
+func resultOf(target string, events []db.Event) (string, int64) {
+	targetTbl := "facts"
+	switch target {
+	case "edge":
+		targetTbl = "edges"
+	default:
+		if target != "fact" {
+			targetTbl = "records"
+		}
+	}
+	for i := range events {
+		if ev := &events[i]; ev.Table == targetTbl && ev.Op != "supersede" {
+			n, _ := strconv.ParseInt(ev.RecordID, 10, 64)
+			return targetTbl, n
+		}
+	}
+	return "none", 0
+}
+
 // approveTx is the decision of Approve inside the caller's write
 // transaction (phase 4, task 3): it reads the item and the base
 // through tx, refuses when the decider is the proposer (an agent can
@@ -1493,25 +1561,8 @@ func approveTx(tx *sql.Tx, decidedBy, checked string, id int64, now time.Time) (
 	before := jsonOf(it)
 	var changeEvents []db.Event
 	if it.Target == "fact" {
-		// The base-value check runs on the row as it stands
-		// inside this transaction: the proposal froze the fact's
-		// value at proposal time, and a fact that moved on since
-		// is a different value from the one the human was shown.
-		var cur facts.Fact
-		cur, err = facts.CurrentRow(tx, it.FactKey)
-		if err != nil {
+		if err := baseMovedTx(tx, it); err != nil {
 			return Item{}, nil, err
-		}
-		if cur.Key != "" && cur.Value != it.BaseValue {
-			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
-		}
-		if it.BaseValue != "" && cur.Key == "" {
-			// The base froze a current value and the key has no
-			// current row now — an undo of the add or a retraction
-			// moved on. Approving would store the change as a new
-			// add under the change bucket's authority (phase 4,
-			// review round 1, C2).
-			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
 		}
 		// The stored proposal is validated again, not trusted
 		// from Propose time: the column is editable by hand, and
@@ -1607,18 +1658,8 @@ func approveTx(tx *sql.Tx, decidedBy, checked string, id int64, now time.Time) (
 		e.Evidence = fresh
 		changeEvents, err = edges.AddTx(tx, decidedBy, e, now)
 	} else {
-		// The base-row check runs on the row as it stands inside
-		// this transaction: the proposal froze the row of the
-		// current record at proposal time (0 = still none), and
-		// a record that moved on since — a new row — is a
-		// different record from the one the human was shown.
-		var cur records.Record
-		cur, err = records.CurrentRow(tx, it.Record.Kind, it.Record.Key, it.Record.Scope)
-		if err != nil {
+		if err := baseMovedTx(tx, it); err != nil {
 			return Item{}, nil, err
-		}
-		if cur.Row != it.BaseRow {
-			return Item{}, nil, errors.New("memorai: the fact changed since this proposal; reject it and propose again")
 		}
 		if err := records.Validate(it.Record); err != nil {
 			return Item{}, nil, err
@@ -1654,32 +1695,10 @@ func approveTx(tx *sql.Tx, decidedBy, checked string, id int64, now time.Time) (
 		changeEvents = append(changeEvents, *ev)
 	}
 	// The row the approval wrote is stored on the item
-	// (phase 4, task 1): the change's own audit event — the
-	// facts/records set event, the edges add event, the
-	// retraction's retract event — never a supersede (that is
-	// the old row being closed, not the row the change wrote),
-	// never the change function's returned old. An approval
-	// with no change events changed nothing (a fact set to its
-	// current value): result_tbl "none", no row to undo.
-	resultTbl, resultRow := "none", int64(0)
-	targetTbl := "facts"
-	switch it.Target {
-	case "edge":
-		targetTbl = "edges"
-	default:
-		if it.Target != "fact" {
-			targetTbl = "records"
-		}
-	}
-	for i := range changeEvents {
-		if ev := &changeEvents[i]; ev.Table == targetTbl && ev.Op != "supersede" {
-			resultTbl = targetTbl
-			if n, err := strconv.ParseInt(ev.RecordID, 10, 64); err == nil {
-				resultRow = n
-			}
-			break
-		}
-	}
+	// (phase 4, task 1): see resultOf — the change's own audit
+	// event, never a supersede, never the change function's
+	// returned old; "none" when the approval changed nothing.
+	resultTbl, resultRow := resultOf(it.Target, changeEvents)
 	// The test hook (phase 4, task 3): a policy approval may
 	// fail after the change is written and before the item
 	// closes — the applyAlone savepoint then rolls both back.
@@ -1781,12 +1800,22 @@ func ApproveEdited(d *db.DB, id int64, edited []byte, now time.Time) (string, er
 // transaction. The edit must be valid JSON of the proposal's own
 // shape: the proposal's identity (the fact's key; the record's kind,
 // key and scope) may not move, an edit that changes nothing is a
-// refusal (the user wanted to approve or reject, not restate), and
-// the stored content is re-validated from scratch — records.Validate
-// and facts.Validate run the secret gate over every stored string,
-// edited text included — before anything is written. The stored
-// record is the user's own: S1, decided by the user, with the single
-// statement evidence linking it back to the proposal it replaced.
+// refusal (the user wanted to approve or reject, not restate) — the
+// "changes nothing" check runs after the fields the edit itself
+// overwrites (source class, validity, evidence, decider) are set on
+// both sides to the values the edit will store, so an edit of those
+// fields alone cannot pass (v1, task 3b, L) — and an edit that
+// matches what is already stored is refused, not stored as a no-op
+// pointing at the old row (v1, task 3b, L). The base check runs the
+// way approve runs it, before anything is written (v1, task 3b, K),
+// and the stored content is re-validated from scratch —
+// records.Validate and facts.Validate run the secret gate over every
+// stored string, edited text included — before anything is written.
+// The stored record is the user's own: S1, decided by the user, with
+// the single statement evidence linking it back to the proposal it
+// replaced. The row the edit wrote is stored on the item the way an
+// approval stores it (v1, task 3b, J), so the user's record can be
+// undone with memorai undo.
 func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string, []db.Event, error) {
 	nowStr := now.UTC().Format(time.RFC3339)
 	it, err := openItem(tx, id)
@@ -1809,23 +1838,37 @@ func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string
 		if f.Key != it.FactKey {
 			return "", nil, fmt.Errorf("memorai: the edit changes the fact's key; edit the value, never the identity")
 		}
-		if sameProposal(f, it.Proposal) {
-			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
+		if err := baseMovedTx(tx, it); err != nil {
+			return "", nil, err
 		}
 		// The user's own statement of the value, not the
 		// agent's guess: stated (S1), valid from now, with the
-		// evidence linking back to the proposal.
-		f.SourceClass = "S1"
-		f.ValidFrom = ""
-		f.Evidence = editedEvidence("fact", id, it.Proposal.Evidence)
+		// evidence linking back to the proposal. The fields the
+		// edit overwrites are set on both sides to the values
+		// the edit will store before the comparison, so an edit
+		// that touches only them changes nothing that is stored.
+		pf := it.Proposal
+		ev := editedEvidence("fact", id, it.Proposal.Evidence)
+		f.SourceClass, pf.SourceClass = "S1", "S1"
+		f.ValidFrom, pf.ValidFrom = "", ""
+		f.Evidence, pf.Evidence = ev, ev
+		if sameProposal(f, pf) {
+			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
+		}
 		if err := facts.Validate(f); err != nil {
 			return "", nil, err
 		}
-		if _, evs, err := facts.SetTx(tx, "cli", f, now); err != nil {
+		_, evs, err := facts.SetTx(tx, "cli", f, now)
+		if err != nil {
 			return "", nil, err
-		} else {
-			changeEvents = evs
 		}
+		if len(evs) == 0 {
+			// A set to the current value is a no-op: refusing it
+			// keeps the item open instead of closing it as
+			// replaced while pointing at the old row.
+			return "", nil, errors.New("memorai: your edit matches what is already stored; reject the proposal instead")
+		}
+		changeEvents = evs
 		// The fact's id is its key: it is what the user
 		// addresses it by, and what the checked line stores.
 		newID = f.Key
@@ -1846,13 +1889,25 @@ func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string
 		case r.Scope != it.Record.Scope:
 			return "", nil, fmt.Errorf("memorai: the edit changes the record's scope; edit the content, never the identity")
 		}
-		if sameProposal(r, it.Record) {
+		if err := baseMovedTx(tx, it); err != nil {
+			return "", nil, err
+		}
+		// The stored record is the user's own: S1, decided by
+		// the user, valid from now, with the single statement
+		// evidence linking it back to the proposal. The fields
+		// the edit overwrites are set on both sides to the
+		// values the edit will store before the comparison, so
+		// an edit that touches only them changes nothing that
+		// is stored.
+		pr := it.Record
+		ev := editedEvidence(it.Target, id, it.Record.Evidence)
+		r.SourceClass, pr.SourceClass = "S1", "S1"
+		r.DecidedBy, pr.DecidedBy = "user", "user"
+		r.ValidFrom, pr.ValidFrom = "", ""
+		r.Evidence, pr.Evidence = ev, ev
+		if sameProposal(r, pr) {
 			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
 		}
-		r.SourceClass = "S1"
-		r.DecidedBy = "user"
-		r.ValidFrom = ""
-		r.Evidence = editedEvidence(it.Target, id, it.Record.Evidence)
 		if err := records.Validate(r); err != nil {
 			return "", nil, err
 		}
@@ -1861,6 +1916,12 @@ func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string
 		old, evs, err := records.AddTx(tx, "user", r, now)
 		if err != nil {
 			return "", nil, err
+		}
+		if len(evs) == 0 {
+			// An add with the current row's content is a no-op:
+			// refusing it keeps the item open instead of closing
+			// it as replaced while pointing at the old row.
+			return "", nil, errors.New("memorai: your edit matches what is already stored; reject the proposal instead")
 		}
 		changeEvents = evs
 		// The row the edit stored: the set event's row, or —
@@ -1891,15 +1952,22 @@ func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string
 	if secrets.Contains(checked) {
 		return "", nil, errors.New("memorai: checked matches a secret pattern; not stored")
 	}
+	// The row the edit wrote is stored on the item the way an
+	// approval stores it: the user's record is undoable (v1,
+	// task 3b, J).
+	resultTbl, resultRow := resultOf(it.Target, changeEvents)
 	if _, err := tx.Exec(
-		`UPDATE review_items SET state='rejected', decided_by=?, decided_at=?, checked=? WHERE id=?`,
-		"user", nowStr, checked, id); err != nil {
+		`UPDATE review_items SET state='rejected', decided_by=?, decided_at=?, checked=?, `+
+			`result_tbl=?, result_row=? WHERE id=?`,
+		"user", nowStr, checked, resultTbl, resultRow, id); err != nil {
 		return "", nil, err
 	}
 	it.State = "rejected"
 	it.DecidedBy = "user"
 	it.DecidedAt = nowStr
 	it.Checked = checked
+	it.ResultTbl = resultTbl
+	it.ResultRow = resultRow
 	return newID, append(changeEvents, db.Event{
 		Actor: "user", Op: "reject", Table: "review_items",
 		RecordID: strconv.FormatInt(id, 10), Before: before, After: jsonOf(it),

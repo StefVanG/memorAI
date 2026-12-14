@@ -235,18 +235,24 @@ memorai restore --check
   CLI.
 - `approve <id> --edit` approves with your own edit instead of the
   proposal: `--edit` opens the proposal's JSON in `$EDITOR` (fallback
-  `vi`) at `$MEMORAI_HOME/edit-<id>.json`, removed afterwards, or
+  `vi`) in a private scratch file of the data home (`edit-<id>-*.json`,
+  created `0600` under an unpredictable name), removed afterwards, or
   `--from <file|->` reads the edited JSON without an editor (a path,
   or `-` for stdin — for scripts and the page). The edit must be the
   proposal's JSON with only the content changed — a changed fact key,
-  or record kind/key/scope, unchanged JSON, or invalid JSON is
-  refused, and edge items have no editable form; a refusal commits
-  nothing. The stored content is your own record (a fact stated, a
-  record stated as you, S1), its single evidence linking back to the
-  proposal it replaced, and the proposal closes as rejected,
-  "replaced by your edit: <new-id>": a correction, not a clean
-  approval — it does not count toward the proposer's earned
-  autonomy.
+  or record kind/key/scope, an edit that changes nothing (including
+  one that touches only the fields the edit overwrites), an edit that
+  matches what is already stored, or invalid JSON is refused, and
+  edge items have no editable form; the edit is also refused when the
+  fact or record moved on after the proposal, the same refusal as
+  plain approve — a refusal commits nothing. The stored content is
+  your own record (a fact stated, a record stated as you, S1), its
+  single evidence linking back to the proposal it replaced, and the
+  proposal closes as rejected, "replaced by your edit: <new-id>": a
+  correction, not a clean approval — it does not count toward the
+  proposer's earned autonomy. The success output names the way back:
+  `memorai undo <id> --reason "<why>"` with the proposal's id removes
+  your record (the undo of an edit queues no lesson).
 - `undo <id> --reason <text>` reverses an approved change while it
   is still current: a new fact or record is retracted, a changed
   one is stored again at its previous row (value and evidence), an
@@ -255,13 +261,17 @@ memorai restore --check
   compensation, the `undos` row and a lesson queued for review
   (proposer `memorai-undo`, floored — it never applies alone)
   commit in one transaction, and every restored row's evidence is
-  printed with its resolved status. The reason is required, must
-  not match a secret pattern, and is stored with the undo and the
-  lesson; a refusal — not approved, already undone, changed
-  nothing, or no longer current — commits nothing. The undo costs
-  the item's ledger bucket its autonomy: the clean count resets
-  and a cooldown of `cooldown_days` runs before its approvals
-  count again (the **approval model** below).
+  printed with its resolved status. An item that `approve --edit`
+  closed as "replaced by your edit" is undone the same way, with
+  the proposal's id: the user's record is retracted or rolled back
+  to the previous row, and no lesson is queued for it — the user
+  undoes their own words, not an agent's. The reason is required,
+  must not match a secret pattern, and is stored with the undo and
+  the lesson; a refusal — not approved or an edit, already undone,
+  changed nothing, or no longer current — commits nothing. The undo
+  costs the item's ledger bucket its autonomy: the clean count
+  resets and a cooldown of `cooldown_days` runs before its
+  approvals count again (the **approval model** below).
 - `query` answers a question from the stored memory: an exact key
   match over facts and records first, then the full-text records
   search and the fact keys and values (case-insensitive), at most 10
