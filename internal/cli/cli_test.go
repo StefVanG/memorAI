@@ -977,6 +977,55 @@ func TestInitRootsRefusesSymlink(t *testing.T) {
 	}
 }
 
+// TestInitRootsRefusesSymlinkSpellings (v1, re-review): a trailing
+// slash or dot makes Lstat follow the link, yet the scan cleans the
+// path and skips the symlink: every spelling of a symlinked root is
+// refused.
+func TestInitRootsRefusesSymlinkSpellings(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "code")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, spelling := range []string{link + "/", link + "/."} {
+		t.Run(spelling, func(t *testing.T) {
+			home := filepath.Join(t.TempDir(), "home")
+			t.Setenv("MEMORAI_HOME", home)
+			var out, errOut bytes.Buffer
+			if rc := cli.Run([]string{"init", "--roots", spelling}, &out, &errOut, time.Now()); rc == 0 {
+				t.Fatalf("init --roots %s exited 0: %s", spelling, out.String())
+			}
+			if !strings.Contains(errOut.String(), "symlink") {
+				t.Errorf("stderr = %q, want it to say symlink", errOut.String())
+			}
+		})
+	}
+}
+
+// TestInitRootsTildeNameStoredAbsolute (v1, re-review): only "~" and
+// "~/..." are the home; a relative folder whose name starts with ~ is
+// a relative root like any other and is stored absolute.
+func TestInitRootsTildeNameStoredAbsolute(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "~archive"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"init", "--roots", "~archive"}, &out, &errOut, time.Now()); rc != 0 {
+		t.Fatalf("init --roots ~archive exited %d: %s", rc, errOut.String())
+	}
+	cfg, err := store.LoadConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, "~archive"); len(cfg.Roots) != 1 || cfg.Roots[0] != want {
+		t.Fatalf("roots = %q, want [%q]", cfg.Roots, want)
+	}
+}
+
 // TestInitRootsKeepsInitializedHome: the guided first run is for a
 // fresh home only. On an initialized home, init --roots is refused and
 // the roots the user already has stay exactly as they were (spec: an
@@ -4757,7 +4806,7 @@ func TestCLIApproveEditScratchIsPrivate(t *testing.T) {
 		}
 		// The editor records the scratch it was given, then copies
 		// the save over it.
-		writeEditor("echo \"$1\" > '" + scratchRec + "'\nstat -f '%A' \"$1\" > '" + modeRec + "'\ncp '" + src + "' \"$1\"")
+		writeEditor("echo \"$1\" > '" + scratchRec + "'\nls -ln \"$1\" | cut -c1-10 > '" + modeRec + "'\ncp '" + src + "' \"$1\"")
 		out.Reset()
 		errOut.Reset()
 		if rc := cli.Run([]string{"approve", id, "--edit"}, &out, &errOut, now); rc != 0 {
@@ -4782,7 +4831,7 @@ func TestCLIApproveEditScratchIsPrivate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read the recorded mode: %v", err)
 		}
-		if m := strings.TrimSpace(string(modeB)); m != "600" {
+		if m := strings.TrimSpace(string(modeB)); m != "-rw-------" {
 			t.Fatalf("scratch mode = %q, want 600", m)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {

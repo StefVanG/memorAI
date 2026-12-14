@@ -481,6 +481,9 @@ func checkRoots(roots []string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("root %s: %v", r, err)
 		}
+		// The scan walks the cleaned path: a trailing / or /. would
+		// make Lstat follow a symlinked root the scan then skips.
+		p = filepath.Clean(p)
 		fi, err := os.Lstat(p)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -502,8 +505,9 @@ func checkRoots(roots []string) ([]string, error) {
 		}
 		// A relative root is stored absolute: the scan resolves
 		// roots against its own working directory, which is not
-		// the one init ran in. A ~ form stays as written.
-		if !strings.HasPrefix(r, "~") && !filepath.IsAbs(r) {
+		// the one init ran in. A ~ or ~/ form stays as written; a
+		// folder whose name only starts with ~ is relative.
+		if r != "~" && !strings.HasPrefix(r, "~/") && !filepath.IsAbs(r) {
 			abs, err := filepath.Abs(r)
 			if err != nil {
 				return nil, fmt.Errorf("root %s: %v", r, err)
