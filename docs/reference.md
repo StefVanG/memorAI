@@ -1360,9 +1360,9 @@ byte-identical, and the remaining tools still run. Before changing anything it b
 `$MEMORAI_HOME/connect-backups/<tool>/<utc timestamp>/` — every file
 the connection changes, the hook file and the file the tool's own
 `mcp add` rewrites (`~/.claude.json`, `~/.codex/config.toml`,
-`~/.qwen/settings.json`), each under its path relative to the home
-with the separators made `__` (`.claude__settings.json`,
-`.claude.json`, …) — and writes a manifest of what it applied, after
+`~/.qwen/settings.json`), each under `home__` plus its path relative to the home
+with the separators made `__` (`home__.claude__settings.json`,
+`home__.claude.json`, …; the prefix keeps Finder from hiding them) — and writes a manifest of what it applied, after
 every action, so a partially applied run is still undoable. The
 backup is copied before the command runs, so it holds the
 pre-registration state; inside one folder the first copy of a file

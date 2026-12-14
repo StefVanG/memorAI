@@ -159,7 +159,7 @@ func TestApplyBacksUpRegistrationFile(t *testing.T) {
 	if err := connect.Apply(f.env(), acts, time.Now()); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	got, err := os.ReadFile(filepath.Join(backupDir(t, f, "claude-code"), ".claude.json"))
+	got, err := os.ReadFile(filepath.Join(backupDir(t, f, "claude-code"), "home__.claude.json"))
 	if err != nil {
 		t.Fatalf("read the .claude.json backup: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestApplyBacksUpRegistrationFile(t *testing.T) {
 	if err := connect.Apply(f2.env(), qActs, time.Now()); err != nil {
 		t.Fatalf("qwen Apply: %v", err)
 	}
-	qGot, err := os.ReadFile(filepath.Join(backupDir(t, f2, "qwen-code"), ".qwen__settings.json"))
+	qGot, err := os.ReadFile(filepath.Join(backupDir(t, f2, "qwen-code"), "home__.qwen__settings.json"))
 	if err != nil {
 		t.Fatalf("read the qwen settings backup: %v", err)
 	}

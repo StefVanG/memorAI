@@ -681,19 +681,20 @@ func newBackupDir(base, stamp string) (string, error) {
 }
 
 // backupName is a backup file's name inside the run's backup folder:
-// the file's path relative to the user home, with the separators made
-// __ (.claude__settings.json, .claude.json, .codex__config.toml). A
-// file outside the home uses its absolute path the same way, without
-// the leading /: two files with the same base name never collide.
+// home__ plus the file's path relative to the user home, with the
+// separators made __ (home__.claude__settings.json,
+// home__.claude.json, home__.codex__config.toml). The home__ prefix
+// keeps the name from starting with a dot: Finder hides dot files, and
+// a backup folder that looks empty reads as a missing backup. A file
+// outside the home uses its absolute path the same way, without the
+// leading /: two files with the same base name never collide.
 func backupName(path, home string) string {
-	rel := path
 	if home != "" {
 		if r, err := filepath.Rel(home, path); err == nil && !strings.HasPrefix(r, "..") {
-			rel = r
+			return "home__" + strings.ReplaceAll(filepath.ToSlash(r), "/", "__")
 		}
 	}
-	rel = strings.TrimPrefix(filepath.ToSlash(rel), "/")
-	return strings.ReplaceAll(rel, "/", "__")
+	return strings.ReplaceAll(strings.TrimPrefix(filepath.ToSlash(path), "/"), "/", "__")
 }
 
 // backupFile copies one original file state into the run's backup

@@ -417,7 +417,7 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 
 	// The backup equals the original bytes, under the file's path
 	// relative to the home with the separator made __.
-	backup := filepath.Join(backupDir(t, f, "claude-code"), ".claude__settings.json")
+	backup := filepath.Join(backupDir(t, f, "claude-code"), "home__.claude__settings.json")
 	got, err := os.ReadFile(backup)
 	if err != nil {
 		t.Fatalf("read the backup: %v", err)
@@ -1037,7 +1037,7 @@ func TestConnectUndoSameSecond(t *testing.T) {
 	base := filepath.Join(f.dataHome, "connect-backups", "claude-code")
 	stamp := now.UTC().Format("20060102T150405Z0700")
 	// The connect backup keeps the original bytes.
-	connectBackup := filepath.Join(base, stamp, ".claude__settings.json")
+	connectBackup := filepath.Join(base, stamp, "home__.claude__settings.json")
 	got, err := os.ReadFile(connectBackup)
 	if err != nil {
 		t.Fatalf("read the connect backup: %v", err)
@@ -1047,7 +1047,7 @@ func TestConnectUndoSameSecond(t *testing.T) {
 	}
 	// The undo backup is in a different folder, and holds the patched
 	// file, not the original.
-	undoBackup := filepath.Join(base, stamp+"-2", ".claude__settings.json")
+	undoBackup := filepath.Join(base, stamp+"-2", "home__.claude__settings.json")
 	undoGot, err := os.ReadFile(undoBackup)
 	if err != nil {
 		t.Fatalf("the undo backup is not in %s-2: %v", stamp, err)
