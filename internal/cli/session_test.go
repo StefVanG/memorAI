@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -124,5 +125,59 @@ func TestSessionStartFailureRecordsNoReceiving(t *testing.T) {
 	}
 	if len(all) != 0 {
 		t.Fatalf("sightings = %#v, want none: a failed report delivered no rules", all)
+	}
+}
+
+// TestSessionStartBriefFailureRecordsNoReceiving (v1, re-review): a
+// brief that cannot be read is a failed report, not an empty one: the
+// error line is printed and no receiving sighting is recorded.
+func TestSessionStartBriefFailureRecordsNoReceiving(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	d := openDB(t, home)
+	if err := d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		_, err := tx.Exec(`DROP TABLE records`)
+		return nil, err
+	}); err != nil {
+		t.Fatalf("drop records: %v", err)
+	}
+	t.Chdir(repoPath)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start", "--client", "claude-code"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("session-start exited %d, want 0: %s%s", rc, out.String(), errOut.String())
+	}
+	if !bytes.Contains(out.Bytes(), []byte("memorai: ")) {
+		t.Fatalf("session-start printed %q, want the error line", out.String())
+	}
+	all, err := sightings.List(d)
+	if err != nil {
+		t.Fatalf("sightings.List: %v", err)
+	}
+	if len(all) != 0 {
+		t.Fatalf("sightings = %#v, want none: the brief was not delivered", all)
+	}
+}
+
+// failingWriter refuses every write, like a closed hook pipe.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// TestSessionStartWriteFailureIsError (v1, re-review): a report that
+// could not be written was not delivered, so SessionStart returns the
+// error and its callers record no receiving sighting.
+func TestSessionStartWriteFailureIsError(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"rule", "write.fail.rule", "Run the race tests"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("rule exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	d := openDB(t, home)
+	t.Chdir(repoPath)
+	var report bytes.Buffer
+	if err := cli.SessionStart(d, home, &report, now); err != nil || report.Len() == 0 {
+		t.Fatalf("SessionStart = %v with %q, want a report to write", err, report.String())
+	}
+	if err := cli.SessionStart(d, home, failingWriter{}, now); err == nil {
+		t.Fatal("SessionStart into a failing writer returned nil, want the write error")
 	}
 }

@@ -1293,8 +1293,9 @@ the drift count, in at most 40 lines. It never fails a session: any
 error is one line on stdout and the exit code stays 0, so register
 it as a session-start hook as plain stdout. The `--client <name>`
 flag records a receiving sighting for that client and the working
-directory's repo once the report is printed (a failed report records
-none); `memorai connect` registers the hook with the
+directory's repo once the report is printed (a failed report — the
+brief could not be read, or the output could not be written — prints
+its error line and records none); `memorai connect` registers the hook with the
 right client for each tool, so the sighting says which agent's
 session received the rules.
 

@@ -94,7 +94,14 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
 			scopes = append(scopes, "repo:"+id)
 		}
-		if b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, now); err == nil && b != "" {
+		// A brief that cannot be read is a failed report, not an
+		// empty one: the caller prints the error and records no
+		// receiving sighting (v1, re-review).
+		b, err := recall.Brief(d, scopes, recall.DefaultBriefBytes, now)
+		if err != nil {
+			return err
+		}
+		if b != "" {
 			lines = append(lines, strings.Split(strings.TrimRight(b, "\n"), "\n")...)
 		}
 	}
@@ -114,8 +121,11 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		lines = append(lines[:maxSessionStartLines-1],
 			fmt.Sprintf("… %d more: run memorai brief", hidden))
 	}
+	// A report that could not be written was not delivered.
 	for _, l := range lines {
-		fmt.Fprintln(stdout, l)
+		if _, err := fmt.Fprintln(stdout, l); err != nil {
+			return err
+		}
 	}
 	return nil
 }
