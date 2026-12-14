@@ -1852,6 +1852,11 @@ func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string
 		f.SourceClass, pf.SourceClass = "S1", "S1"
 		f.ValidFrom, pf.ValidFrom = "", ""
 		f.Evidence, pf.Evidence = ev, ev
+		// The fields the store assigns itself are not the user's
+		// words: the proposal's values are kept, so an edit of only
+		// those changes nothing (v1, re-review).
+		f.Row, f.Status, f.ValidTo, f.Supersedes, f.LastChecked =
+			pf.Row, pf.Status, pf.ValidTo, pf.Supersedes, pf.LastChecked
 		if sameProposal(f, pf) {
 			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
 		}
@@ -1905,6 +1910,10 @@ func approveEditedTx(tx *sql.Tx, id int64, edited []byte, now time.Time) (string
 		r.DecidedBy, pr.DecidedBy = "user", "user"
 		r.ValidFrom, pr.ValidFrom = "", ""
 		r.Evidence, pr.Evidence = ev, ev
+		// The fields the store assigns itself are not the user's
+		// words: the proposal's values are kept, so an edit of only
+		// those changes nothing (v1, re-review).
+		r.Row, r.Status, r.ValidTo, r.Supersedes = pr.Row, pr.Status, pr.ValidTo, pr.Supersedes
 		if sameProposal(r, pr) {
 			return "", nil, errors.New("memorai: the edit changes nothing; approve or reject the proposal as proposed")
 		}

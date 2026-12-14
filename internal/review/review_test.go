@@ -2581,6 +2581,73 @@ func TestApproveEditedRefusesMetadataOnlyEdit(t *testing.T) {
 	})
 }
 
+// TestApproveEditedRefusesStoreManagedOnlyEdit (v1, re-review): the
+// fields the store assigns itself (row, status, valid_to, supersedes,
+// and a fact's last_checked) are not the user's words, so an edit of
+// only those changes nothing: refused, item open, no audit row.
+func TestApproveEditedRefusesStoreManagedOnlyEdit(t *testing.T) {
+	d := newDB(t)
+	now := time.Now()
+	refused := func(t *testing.T, id int64, edited []byte) {
+		t.Helper()
+		before := auditCount(t, d)
+		_, err := ApproveEdited(d, id, edited, now)
+		if err == nil || !strings.Contains(err.Error(), "the edit changes nothing") {
+			t.Fatalf("ApproveEdited = %v, want the changes-nothing refusal", err)
+		}
+		if after := auditCount(t, d); after != before {
+			t.Fatalf("audit rows %d -> %d, want unchanged", before, after)
+		}
+		got, err := Get(d, id)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.State != "open" {
+			t.Fatalf("item state = %q, want open", got.State)
+		}
+	}
+
+	t.Run("record", func(t *testing.T) {
+		it, err := ProposeRecord(d, store.Config{}, "mcp", proposedNote("managed.edited.note", "Run tests"), now)
+		if err != nil {
+			t.Fatalf("ProposeRecord: %v", err)
+		}
+		body, err := EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var rec records.Record
+		if err := json.Unmarshal(body, &rec); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		rec.Row, rec.Status, rec.ValidTo, rec.Supersedes = 99, "retracted", "2030-01-01T00:00:00Z", 7
+		edited, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		refused(t, it.ID, edited)
+	})
+
+	t.Run("fact", func(t *testing.T) {
+		it := mustPropose(t, d, store.Config{}, "mcp", proposedFact("managed.edited.port", "8081", "guessed in session"), now)
+		body, err := EditableJSON(it)
+		if err != nil {
+			t.Fatalf("EditableJSON: %v", err)
+		}
+		var f facts.Fact
+		if err := json.Unmarshal(body, &f); err != nil {
+			t.Fatalf("unmarshal the editable JSON: %v", err)
+		}
+		f.Row, f.Status, f.ValidTo, f.Supersedes = 99, "verified", "2030-01-01T00:00:00Z", 7
+		f.LastChecked = now.UTC().Format(time.RFC3339)
+		edited, err := json.Marshal(f)
+		if err != nil {
+			t.Fatalf("marshal the edited JSON: %v", err)
+		}
+		refused(t, it.ID, edited)
+	})
+}
+
 // TestApproveEditedRefusesCurrentValue (v1, task 3b, L): an edit equal
 // to what is already stored would be a no-op store, yet the item would
 // close as replaced and point at the old row: it is refused, nothing
