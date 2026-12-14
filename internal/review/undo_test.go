@@ -709,6 +709,36 @@ func TestUndoResetsBucket(t *testing.T) {
 	}
 }
 
+// TestUndoEditedLeavesBucketCooldown (v1, task 3b follow-up): an edit
+// undo is the user taking back their own words, so it starts no
+// cooldown on the agent's bucket and moves no reset — the rejection
+// the edit recorded is the bucket's only reset.
+func TestUndoEditedLeavesBucketCooldown(t *testing.T) {
+	d := newDB(t)
+	cfg := policyCfg()
+	cfg.CooldownDays = 7
+	moveLedgerSince(t, d)
+	it, err := ProposeRecord(d, cfg, "mcp", proposedDecision("ub.edited", "which runner", "the race runner"), undoNow)
+	if err != nil {
+		t.Fatalf("ProposeRecord: %v", err)
+	}
+	editRecord(t, d, it, "the race runner, fixed", undoNow)
+	later := undoNow.Add(time.Hour)
+	if _, err := Undo(d, cfg, "decision-"+strconv.FormatInt(it.ID, 10), "typo", later); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	st, err := BucketState(d.SQL(), cfg, it.Bucket, later)
+	if err != nil {
+		t.Fatalf("BucketState: %v", err)
+	}
+	if !st.CooldownEnd.IsZero() {
+		t.Fatalf("CooldownEnd = %v, want none (an edit undo is the user's own words)", st.CooldownEnd)
+	}
+	if !st.LastReset.Equal(undoNow) {
+		t.Fatalf("LastReset = %v, want the edit's rejection %v", st.LastReset, undoNow)
+	}
+}
+
 // proposedDecision is an S3 agent decision for the undo tests.
 func proposedDecision(key, question, text string) records.Record {
 	return records.Record{

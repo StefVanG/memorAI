@@ -269,9 +269,11 @@ memorai restore --check
   must not match a secret pattern, and is stored with the undo and
   the lesson; a refusal — not approved or an edit, already undone,
   changed nothing, or no longer current — commits nothing. The undo
-  costs the item's ledger bucket its autonomy: the clean count
-  resets and a cooldown of `cooldown_days` runs before its
-  approvals count again (the **approval model** below).
+  of an approval costs the item's ledger bucket its autonomy: the
+  clean count resets and a cooldown of `cooldown_days` runs before
+  its approvals count again (the **approval model** below). The
+  undo of an edit starts no cooldown: the edit's rejection already
+  reset the bucket.
 - `query` answers a question from the stored memory: an exact key
   match over facts and records first, then the full-text records
   search and the fact keys and values (case-insensitive), at most 10
@@ -991,7 +993,7 @@ serialised as always. It is never pushed.
 | `live_config_dirs` | Folders treated as live configuration: a change whose file-locating evidence (`repo_file` or `home_file`) points into one is protected, and its ledger bucket is floored at the ask level forever (the protected-path hard floor); evidence of any other kind does not locate a file. `~` allowed. |
 | `graduation_threshold` | The N the autonomy ledger graduates on: a bucket is `ask` under N clean approvals, `trial` from N, `auto` from 2N (default 10; a value below 1 turns the ledger off). |
 | `clean_window_days` | The minimum age of an approval for the ledger, and the time the row it wrote must stay current: it counts as clean only once it is at least this old and the row left the current view (a correction, or the undo that resets the bucket) no earlier than the end of the window (default 7; 0 counts an approval as clean at once; a negative value is a config error). |
-| `cooldown_days` | How long a ledger bucket stays at the ask level after an undo of one of its approved changes — any undo, whatever the decider: it resets the bucket and starts the cooldown, approvals made during it never count, even once mature, and the undo does not erase the bucket's history (default 7; 0 means no cooldown — approvals count from the reset at once; a negative value is a config error). |
+| `cooldown_days` | How long a ledger bucket stays at the ask level after an undo of one of its approved changes — any such undo, whatever the decider (the undo of an `approve --edit` starts none): it resets the bucket and starts the cooldown, approvals made during it never count, even once mature, and the undo does not erase the bucket's history (default 7; 0 means no cooldown — approvals count from the reset at once; a negative value is a config error). |
 | `autonomy_floors` | The ledger buckets that never reach auto: each entry is `field=value`, field one of the seven bucket fields (`op`, `kind`, `source`, `scope`, `repo_class`, `sensitivity`, `proposer`); a bucket matching any entry is held at ask. The built-in floors (deletions, model output, mined items, undo lessons, protected paths, unknown repo roles, unknown labels) need no entry. An entry without a `=value`, with an empty value or with a field outside the seven is a config error, named by index (default: `kind=rule` — a rule is never auto-approved; a list that is absent or `null` keeps the default). |
 | `private_terms` | Strings the publishing guard must not find in a repo being made public. |
 | `guard_ignore_terms` | The public words the guard's derived terms (fact values, tracked repo base names) must not become: a derived term equal to one of them (case-insensitive) is dropped. A word `private_terms` names is never dropped, whatever this list says. Default: empty. |

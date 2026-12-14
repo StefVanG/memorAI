@@ -2516,13 +2516,16 @@ func evidenceLocator(e facts.Evidence) string {
 // approval wrote a row (result_tbl facts, records or edges) carries
 // that row's valid_to as LeftAt: zero while the row is still
 // current, and zero for a no-op approval (result_tbl "none"), which
-// wrote nothing. The table name comes from that fixed set, so it is
+// wrote nothing. Only an approval's undo is joined: the undo of an
+// approve --edit (a rejected item) is the user taking back their own
+// words, so it moves no reset and starts no cooldown — the rejection
+// already reset the bucket (v1, task 3b follow-up). The table name comes from that fixed set, so it is
 // safe to splice into the query; the store is the only writer of it.
 func BucketDecisions(q facts.Querier, bucket string) ([]ledger.Decision, error) {
 	rows, err := q.Query(
 		`SELECT ri.id, ri.state, COALESCE(ri.decided_by, ''), COALESCE(ri.checked, ''), `+
 			`ri.decided_at, ri.result_tbl, ri.result_row, COALESCE(u.at, '') `+
-			`FROM review_items AS ri LEFT JOIN undos AS u ON u.item_id = ri.id `+
+			`FROM review_items AS ri LEFT JOIN undos AS u ON u.item_id = ri.id AND ri.state = 'approved' `+
 			`WHERE ri.state IN ('approved','rejected') AND ri.bucket = ? `+
 			`ORDER BY ri.id`, bucket)
 	if err != nil {
