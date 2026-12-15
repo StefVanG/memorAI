@@ -65,9 +65,16 @@ const PreambleV1 = "memorAI is this user's shared memory. Call memorai_brief at 
 // Preamble is the fixed first paragraph of the MCP instructions and
 // of the setup snippet (task 4): it tells an agent what to do with
 // memorAI even when it ignores the server instructions (design §3
-// keeps it as the fallback for such agents), and names the impact
-// call — what a change touches — before a plan is made (design §5).
-const Preamble = PreambleV1 + " Call memorai_impact before planning a change."
+// keeps it as the fallback for such agents), names the impact call —
+// what a change touches — before a plan is made (design §5), and
+// names the two picture calls: agents call the tools this text names
+// and few others (in clients that load tool descriptions on demand,
+// a description is not read until the tool is chosen), and the
+// picture went unused in every repo whose briefs did not ask for it
+// (2026-12-15). Every version starts with PreambleV1, so mining's
+// check for PreambleV1 skips every pasted version.
+const Preamble = PreambleV1 + " Call memorai_impact before planning a change." +
+	" At the start of a task call memorai_picture with the files it names, and at the end memorai_picture_update for the code you read."
 
 // Answer is one hit of a query: either a current record (any
 // kind) or a current fact. Chain holds the full history of the

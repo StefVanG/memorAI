@@ -678,9 +678,11 @@ func TestRestoreExitsOneOnDoctorProblem(t *testing.T) {
 }
 
 // TestSessionStartQuietWhenNothing: an initialized home with no
-// proposals and no drift prints nothing and exits 0.
+// proposals and no drift prints nothing and exits 0. It runs outside
+// every repo: inside one the report always carries the picture line.
 func TestSessionStartQuietWhenNothing(t *testing.T) {
 	setTestIdentity(t)
+	t.Chdir(t.TempDir())
 	now := time.Now()
 	home := t.TempDir()
 	t.Setenv("MEMORAI_HOME", home)
@@ -736,6 +738,9 @@ func TestSessionStartNeverFails(t *testing.T) {
 // line).
 func TestSessionStartReportsThePendingOnce(t *testing.T) {
 	home, _, now := mainEnv(t)
+	// Outside every repo: inside one the report also carries the
+	// picture line, which this test is not about.
+	t.Chdir(t.TempDir())
 	var out, errOut bytes.Buffer
 
 	// Queue 45 review items: the pending count is 45.

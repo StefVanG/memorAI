@@ -965,3 +965,19 @@ func TestBriefDecidedScoped(t *testing.T) {
 		t.Fatalf("the %s brief's mined count is not its own:\n%s", repoB, b)
 	}
 }
+
+// TestPreambleNamesPicture: the preamble — the one text every agent
+// surely receives — names both picture calls and when to make them;
+// without it the picture went unused in every repo whose briefs did
+// not ask for it (2026-12-15). It keeps the older preambles as its
+// beginning, so mining still skips every pasted version.
+func TestPreambleNamesPicture(t *testing.T) {
+	for _, want := range []string{"memorai_picture ", "memorai_picture_update"} {
+		if !strings.Contains(Preamble, want) {
+			t.Errorf("Preamble %q does not name %s", Preamble, want)
+		}
+	}
+	if !strings.HasPrefix(Preamble, PreambleV1+" Call memorai_impact before planning a change.") {
+		t.Errorf("Preamble %q does not keep the impact preamble as its beginning", Preamble)
+	}
+}

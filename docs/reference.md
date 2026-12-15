@@ -812,7 +812,7 @@ lesson leaves the impact the moment it is superseded; `memorai
 query` keeps its chain.
 
 The recall preamble says when to call it: the MCP `instructions`
-end with *Call memorai_impact before planning a change.*
+name it with *Call memorai_impact before planning a change.*
 
 ## Shared picture
 
@@ -876,6 +876,14 @@ piling up. Sections are superseded, never deleted.
   in it; `read` lists only the bound files read in this session. The
   text passes the secret filter before storage; dropped spans and
   unknown Go identifiers are reported back.
+
+The recall preamble names both calls (*At the start of a task call
+memorai_picture with the files it names, and at the end
+memorai_picture_update for the code you read.*), and the
+session-start report carries the picture line above: agents call the
+tools their always-present instructions name, and without that line
+the picture stayed unused in every repo whose task briefs did not ask
+for it.
 
 Both refuse outside a repo (`the picture is per repo`). The same two
 operations are at the CLI for the orchestrator's scripts: `memorai
@@ -1288,8 +1296,12 @@ qwen mcp add -s user memorai /path/to/memorai mcp
 
 `memorai session-start` reports the brief for the working
 directory's scopes (the current rules, decisions and lessons, what
-the reviewer agent decided for you, the two pending counts), then
-the drift count, in at most 40 lines. It never fails a session: any
+the reviewer agent decided for you, the two pending counts), then,
+inside a repo, one line on its shared picture (`picture: none yet for
+this repo; …` or `picture: <n> sections, <m> stale; call
+memorai_picture …`), then the drift count, in at most 40 lines: a
+longer brief is cut with a `… <n> more: run memorai brief` line, the
+picture and drift lines never are. It never fails a session: any
 error is one line on stdout and the exit code stays 0, so register
 it as a session-start hook as plain stdout. The `--client <name>`
 flag records a receiving sighting for that client and the working

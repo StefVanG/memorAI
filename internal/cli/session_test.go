@@ -9,12 +9,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/StefVanG/memorai/internal/cli"
 	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/picture"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/sightings"
 )
@@ -179,5 +182,100 @@ func TestSessionStartWriteFailureIsError(t *testing.T) {
 	}
 	if err := cli.SessionStart(d, home, failingWriter{}, now); err == nil {
 		t.Fatal("SessionStart into a failing writer returned nil, want the write error")
+	}
+}
+
+// TestSessionStartPictureLine: inside a repo the report says what the
+// shared picture holds for it — none yet, or the current sections and
+// how many are stale — so every agent learns the picture exists from
+// the one text it surely receives. Outside a repo there is no line:
+// the picture is per repo.
+func TestSessionStartPictureLine(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	t.Chdir(repoPath)
+	report := func() string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("session-start exited %d: %s%s", rc, out.String(), errOut.String())
+		}
+		return out.String()
+	}
+	if got := report(); !strings.Contains(got, "picture: none yet for this repo") {
+		t.Fatalf("report without sections = %q, want the none-yet picture line", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(repoPath, "layout.txt"), []byte("one file at the top\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoPath, "add", "layout.txt")
+	runGit(t, repoPath, "commit", "-q", "-m", "layout")
+	d := openDB(t, home)
+	id, err := repos.Identity(repoPath, nil)
+	if err != nil {
+		t.Fatalf("repos.Identity: %v", err)
+	}
+	if _, err := picture.Update(d, repoPath, id, "claude", []picture.SectionInput{
+		{Title: "notes", Text: "notes.txt holds the port.", Files: []string{"notes.txt"}, Read: []string{"notes.txt"}},
+		{Title: "layout", Text: "One file at the top.", Files: []string{"layout.txt"}, Read: []string{"layout.txt"}},
+	}, now); err != nil {
+		t.Fatalf("picture.Update: %v", err)
+	}
+	d.Close()
+	if got := report(); !strings.Contains(got, "picture: 2 sections, 0 stale") {
+		t.Fatalf("report with fresh sections = %q, want \"picture: 2 sections, 0 stale\"", got)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "notes.txt"), []byte("the port is 9090\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := report(); !strings.Contains(got, "picture: 2 sections, 1 stale") {
+		t.Fatalf("report after notes.txt changed = %q, want \"picture: 2 sections, 1 stale\"", got)
+	}
+
+	// One section reads in the singular.
+	d = openDB(t, home)
+	if _, err := picture.Update(d, repoPath, id, "claude", []picture.SectionInput{
+		{Title: "layout", Retire: true, Reason: "test: one section left"},
+	}, now); err != nil {
+		t.Fatalf("picture.Update retire: %v", err)
+	}
+	d.Close()
+	if got := report(); !strings.Contains(got, "picture: 1 section, 1 stale;") {
+		t.Fatalf("report with one section = %q, want \"picture: 1 section, 1 stale;\"", got)
+	}
+
+	t.Chdir(t.TempDir())
+	if got := report(); strings.Contains(got, "picture:") {
+		t.Fatalf("report outside a repo = %q, want no picture line", got)
+	}
+}
+
+// TestSessionStartPictureLineSurvivesCap: a brief long enough to hit
+// the line cap is cut, not the picture line: the cap keeps the report
+// short, the pointer sends the agent to the full brief, and the
+// picture line (like the drift line) still arrives.
+func TestSessionStartPictureLineSurvivesCap(t *testing.T) {
+	_, repoPath, now := mainEnv(t)
+	for i := 0; i < 60; i++ {
+		var out, errOut bytes.Buffer
+		key := fmt.Sprintf("rule-%02d", i)
+		if rc := cli.Run([]string{"rule", key, "Always do thing " + key + "."}, &out, &errOut, now); rc != 0 {
+			t.Fatalf("rule exited %d: %s", rc, errOut.String())
+		}
+	}
+	t.Chdir(repoPath)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("session-start exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) > 40 {
+		t.Fatalf("report has %d lines, want at most 40", len(lines))
+	}
+	if !strings.Contains(out.String(), "more: run memorai brief") {
+		t.Fatalf("report = %q, want the brief cut with its pointer", out.String())
+	}
+	if !strings.Contains(out.String(), "picture: none yet for this repo") {
+		t.Fatalf("report = %q, want the picture line kept under the cap", out.String())
 	}
 }

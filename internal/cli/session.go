@@ -15,6 +15,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
+	"github.com/StefVanG/memorai/internal/picture"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/sightings"
@@ -83,6 +84,9 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		return err
 	}
 	var lines []string
+	// tail holds the lines the cap never cuts: the picture line and
+	// the drift line are one line each, and nothing else carries them.
+	var tail []string
 	// The standing memory comes first: the rules and the current
 	// decisions and lessons for the repo of the working directory
 	// (plus global), so a session starts from what is always true
@@ -93,6 +97,11 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		scopes := []string{"global"}
 		if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
 			scopes = append(scopes, "repo:"+id)
+			l, err := pictureLine(d, wd, id)
+			if err != nil {
+				return err
+			}
+			tail = append(tail, l)
 		}
 		// A brief that cannot be read is a failed report, not an
 		// empty one: the caller prints the error and records no
@@ -111,16 +120,17 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 	// the report carries it.
 	drift, _ := facts.Drift(d)
 	if len(drift) > 0 {
-		lines = append(lines, fmt.Sprintf("drift: %d", len(drift)))
+		tail = append(tail, fmt.Sprintf("drift: %d", len(drift)))
 	}
-	if len(lines) > maxSessionStartLines {
+	if room := maxSessionStartLines - len(tail); len(lines) > room {
 		// The overflow is the brief's own lines (its sections are
 		// not all bounded), so the pointer is the brief, not the
 		// queue.
-		hidden := len(lines) - (maxSessionStartLines - 1)
-		lines = append(lines[:maxSessionStartLines-1],
+		hidden := len(lines) - (room - 1)
+		lines = append(lines[:room-1],
 			fmt.Sprintf("… %d more: run memorai brief", hidden))
 	}
+	lines = append(lines, tail...)
 	// A report that could not be written was not delivered.
 	for _, l := range lines {
 		if _, err := fmt.Fprintln(stdout, l); err != nil {
@@ -128,4 +138,30 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 		}
 	}
 	return nil
+}
+
+// pictureLine is the session report's line about the shared picture
+// of the repo at wd (identity repo): none yet, or how many current
+// sections it holds and how many are stale against this checkout. It
+// names the two calls, so an agent learns the picture exists from the
+// one text every session surely receives.
+func pictureLine(d *db.DB, wd, repo string) (string, error) {
+	secs, err := picture.Current(d, repo)
+	if err != nil {
+		return "", err
+	}
+	if len(secs) == 0 {
+		return "picture: none yet for this repo; at the end of a task, write what you learned with memorai_picture_update", nil
+	}
+	stale := 0
+	for _, s := range secs {
+		if picture.Check(wd, s).State != "fresh" {
+			stale++
+		}
+	}
+	noun := "sections"
+	if len(secs) == 1 {
+		noun = "section"
+	}
+	return fmt.Sprintf("picture: %d %s, %d stale; call memorai_picture with your task's files before reading code", len(secs), noun, stale), nil
 }
