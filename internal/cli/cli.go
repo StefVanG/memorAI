@@ -2840,9 +2840,9 @@ func connectTools(pos []string, env connect.Env) ([]connect.Tool, error) {
 	return out, nil
 }
 
-// connectStatus prints one line per tool: the two checks from the
-// sightings, the repo by its logical name, the tool's memorai skill
-// state, and the tool's calls of memorAI's MCP tools over the 7
+// connectStatus prints two lines per tool: the two checks from the
+// sightings, the repo by its logical name; then the tool's memorai
+// skill state and the tool's calls of memorAI's MCP tools over the 7
 // days before now. A skill-read or count-read error is printed in
 // its part of the line and does not fail the status.
 func connectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Time, stdout, stderr io.Writer) int {
@@ -2854,9 +2854,13 @@ func connectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Tim
 	// keeps the raw id.
 	byID, _ := repos.Load(d)
 	for i, t := range tools {
-		fmt.Fprintf(stdout, "%-11s  %s · %s · %s · %s", sts[i].Tool,
+		// Two lines per tool: the connection, then the skill and the
+		// use under it, aligned with the checks — one line ran past
+		// 250 characters and wrapped mid-part in a terminal.
+		fmt.Fprintf(stdout, "%-11s  %s · %s\n%13s%s · %s", sts[i].Tool,
 			statusCheck("connected", sts[i].Connected, byID),
 			statusCheck("receiving", sts[i].Receiving, byID),
+			"",
 			skillStatusPart(env, t),
 			usageUsedPart(d, t, now))
 		if never := usageNeverPart(d, t, now); never != "" {

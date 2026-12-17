@@ -214,12 +214,15 @@ func TestCLIConnectPlanErrorExitsOne(t *testing.T) {
 	}
 }
 
-// statusLine returns the connect --status line of the tool id.
+// statusLine returns the two connect --status lines of the tool id,
+// joined by a newline: the connection checks, then the indented
+// skill and use line under them.
 func statusLine(t *testing.T, output, tool string) string {
 	t.Helper()
-	for _, line := range strings.Split(output, "\n") {
-		if strings.HasPrefix(line, tool) {
-			return line
+	lines := strings.Split(output, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, tool) && i+1 < len(lines) {
+			return line + "\n" + lines[i+1]
 		}
 	}
 	t.Fatalf("status output has no line for %s:\n%s", tool, output)
@@ -316,6 +319,15 @@ func TestConnectStatusShowsSkillAndUse(t *testing.T) {
 		if !strings.Contains(codex, want) {
 			t.Errorf("codex status line lacks %q:\n%s", want, codex)
 		}
+	}
+	// The layout: the connection checks on the tool's line, the
+	// skill and the use on the next one, indented under the checks.
+	first, second, _ := strings.Cut(codex, "\n")
+	if strings.Contains(first, "skill") || strings.Contains(first, "used:") {
+		t.Errorf("the codex connection line carries the skill or use part:\n%s", first)
+	}
+	if !strings.HasPrefix(second, strings.Repeat(" ", 13)+"skill ✓ · used: ") {
+		t.Errorf("the codex second line is not the indented skill and use line:\n%q", second)
 	}
 	claude := statusLine(t, s, "claude-code")
 	if !strings.Contains(claude, "skill outdated: run memorai connect") {

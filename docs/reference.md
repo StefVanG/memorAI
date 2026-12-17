@@ -1445,10 +1445,12 @@ you can retry.
 `memorai connect --status` reports, per tool, the two checks from
 the sightings memorAI records locally at the moment they happen
 (never a model call), the state of the tool's memorai skill, and
-the tool's calls of memorAI's MCP tools over the last 7 days:
+the tool's calls of memorAI's MCP tools over the last 7 days, in
+two lines per tool (the connection, then the skill and the use):
 
 ```
-claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting for first session · skill ✓ · used: 5 calls in 7 days (query 3, brief 2) · never: picture, picture_update, impact, note, decision, lesson, rule, find
+claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting for first session
+             skill ✓ · used: 5 calls in 7 days (query 3, brief 2) · never: picture, picture_update, impact, note, decision, lesson, rule, find
 ```
 
 - **connected**: the tool reached memorAI's MCP server (its
@@ -1474,6 +1476,8 @@ claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting
   least one call and unused tools are left. The counts are stored
   by the MCP server locally (per client, repo, tool and UTC day,
   kept 90 days); they hold counts only, never arguments or results.
+  A call of a tool the server does not have is refused and not
+  counted; a call that fails on its arguments is still a use.
 
 Until the first such session the check prints `waiting for first
 session`. connect never writes another tool's trust or consent
