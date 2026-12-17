@@ -2923,7 +2923,11 @@ func usageUsedPart(d *db.DB, t connect.Tool, now time.Time) string {
 	for _, u := range uses {
 		parts = append(parts, fmt.Sprintf("%s %d", u.name, u.n))
 	}
-	return fmt.Sprintf("used: %d calls in %d days (%s)", total, usageWindow, strings.Join(parts, ", "))
+	calls := "calls"
+	if total == 1 {
+		calls = "call"
+	}
+	return fmt.Sprintf("used: %d %s in %d days (%s)", total, calls, usageWindow, strings.Join(parts, ", "))
 }
 
 // usageNeverPart is the never part of one status line: the skill

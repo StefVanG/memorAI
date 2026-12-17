@@ -274,6 +274,10 @@ func TestConnectStatusShowsSkillAndUse(t *testing.T) {
 			t.Fatalf("record the brief call: %v", err)
 		}
 	}
+	// One call for claude's client: the singular "1 call".
+	if err := toolusage.Record(d, "claude-code", "global", "memorai_brief", now); err != nil {
+		t.Fatalf("record claude's brief call: %v", err)
+	}
 	if err := d.Close(); err != nil {
 		t.Fatalf("close the store: %v", err)
 	}
@@ -316,6 +320,9 @@ func TestConnectStatusShowsSkillAndUse(t *testing.T) {
 	claude := statusLine(t, s, "claude-code")
 	if !strings.Contains(claude, "skill outdated: run memorai connect") {
 		t.Errorf("claude status line lacks the outdated skill line:\n%s", claude)
+	}
+	if !strings.Contains(claude, "used: 1 call in 7 days (brief 1)") {
+		t.Errorf("claude status line lacks the singular used part:\n%s", claude)
 	}
 }
 
