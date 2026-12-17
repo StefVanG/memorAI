@@ -1341,6 +1341,19 @@ installed (their CLI on PATH). For each tool it plans the changes:
   and `<bin>` is quoted for the shell when it holds a character
   outside `A-Za-z0-9/._+-`; the registration commands pass argv and
   are never quoted.
+- the tool's memorai skill: a whole file the tool loads from its own
+  user skills folder — `~/.claude/skills/memorai/SKILL.md`,
+  `~/.codex/skills/memorai/SKILL.md` or
+  `~/.qwen/skills/memorai/SKILL.md`, each under the same override —
+  teaching the agent when to call memorAI's tools, so they are used
+  even in clients that ignore MCP server instructions. The preview
+  says `install the memorai skill: <path>` for a missing file and
+  `update the memorai skill: <path>` for an older memorAI one.
+  memorAI recognises its own file by a marker comment it writes in
+  the body, not the frontmatter: a `SKILL.md` at the path without the
+  marker — one the user or the tool wrote — is refused, left
+  byte-identical, and the plan fails for that tool, as with a
+  foreign hook.
 
 The preview starts nothing: whether a tool has the registration is
 read from the tool's own config — for Claude Code `~/.claude.json`
@@ -1410,12 +1423,24 @@ undo and keeps the manifest, instead of reading a broken config as
 session-start` without `--client`) is put back to its old command,
 not deleted — and only when that command is in the connect's own
 backup of the file, so an edited manifest cannot install a command
-memorAI never saw. Undo reverses only the last connect of a tool,
-not the history: the latest connect is the newest backup folder
-holding a manifest in either form, and a repeated `--undo` prints
-`nothing to undo (the last connect is already undone)` and exits 0
-without touching the older connects. A clean undo marks its
-manifest done; a failed one keeps its manifest, so you can retry.
+memorAI never saw. The skill is undone the same way: when the
+connect replaced an older memorAI skill, the backup's text is
+restored — and only when that backup carries the marker, so an
+edited manifest or a lost backup cannot make the undo restore text
+memorAI never saw; a fresh install is removed — the `SKILL.md` and
+the `skills/memorai/` folder only when the undo emptied it, files
+the user put next to the skill stay; and a `SKILL.md` the user
+rewrote without the marker is left in place. Undo reverses only the
+last connect of a tool, not the history: the latest connect is the
+newest backup folder holding a manifest in either form, and a
+repeated `--undo` prints `nothing to undo (the last connect is
+already undone)` and exits 0 without touching the older connects.
+The limit, in practice: a user connected before the skill existed
+plans only the skill on the next `connect --yes`, so that
+connect's manifest holds only the skill and the next `--undo`
+removes the skill, not the older registration and hook. A clean
+undo marks its manifest done; a failed one keeps its manifest, so
+you can retry.
 
 `memorai connect --status` reports the two checks per tool, from
 the sightings memorAI records locally at the moment they happen

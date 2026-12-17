@@ -35,6 +35,7 @@ var toolSpecs = []Tool{
 					[]string{"claude", "mcp", "remove", serverName, "-s", "user"},
 					[]string{claudeJSONPath(env)}),
 				hookAction("claude-code", filepath.Join(dir, "settings.json"), "startup", "claude-code", env),
+				skillAction("claude-code", filepath.Join(dir, "skills", "memorai", "SKILL.md")),
 			}, nil
 		},
 	},
@@ -56,6 +57,7 @@ var toolSpecs = []Tool{
 					[]string{"codex", "mcp", "remove", serverName},
 					[]string{filepath.Join(dir, "config.toml")}),
 				hookAction("codex", filepath.Join(dir, "hooks.json"), "startup|resume", "codex", env),
+				skillAction("codex", filepath.Join(dir, "skills", "memorai", "SKILL.md")),
 			}, nil
 		},
 	},
@@ -78,6 +80,7 @@ var toolSpecs = []Tool{
 					[]string{"qwen", "mcp", "remove", serverName},
 					[]string{filepath.Join(dir, "settings.json")}),
 				hookAction("qwen-code", filepath.Join(dir, "settings.json"), "startup", "qwen-code", env),
+				skillAction("qwen-code", filepath.Join(dir, "skills", "memorai", "SKILL.md")),
 			}, nil
 		},
 	},
@@ -125,5 +128,20 @@ func hookAction(tool, file, matcher, client string, env Env) Action {
 		Unpatch:     unpatch,
 		Restore:     restore,
 		HookCommand: command,
+	}
+}
+
+// skillAction is the tool's memorai skill: a whole-file action at
+// <config dir>/skills/memorai/SKILL.md — the same config dir the hook
+// uses, so the tool's own override (CLAUDE_CONFIG_DIR, CODEX_HOME,
+// QWEN_HOME) moves it with the rest of the connection. Plan decides
+// install, update or the refusal of a foreign skill; Apply writes the
+// skill text; Undo removes it or restores the older memorAI text.
+func skillAction(tool, file string) Action {
+	return Action{
+		Tool:     tool,
+		Describe: "install the memorai skill: " + file,
+		File:     file,
+		Skill:    true,
 	}
 }

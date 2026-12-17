@@ -22,12 +22,13 @@ import (
 // manifestActionTest is one manifest action the 4d tests read back
 // and edit.
 type manifestActionTest struct {
-	Describe string   `json:"describe"`
-	Command  []string `json:"command"`
-	UndoCmd  []string `json:"undo_command"`
-	File     string   `json:"file"`
-	Replaced string   `json:"replaced"`
-	Touches  []string `json:"touches"`
+	Describe      string   `json:"describe"`
+	Command       []string `json:"command"`
+	UndoCmd       []string `json:"undo_command"`
+	File          string   `json:"file"`
+	Replaced      string   `json:"replaced"`
+	ReplacedSkill bool     `json:"replaced_skill"`
+	Touches       []string `json:"touches"`
 }
 
 // manifestForTest is the manifest shape the 4d tests read back and
@@ -79,10 +80,10 @@ func TestUndoChecksWholeManifestFirst(t *testing.T) {
 	beforeSettings := mustRead(t, settings)
 	beforeClaude := mustRead(t, claudeJSON)
 
-	// An action memorAI does not know, next to the two good ones.
+	// An action memorAI does not know, next to the three good ones.
 	m := readManifest(t, f, "claude-code")
-	if len(m.Actions) != 2 {
-		t.Fatalf("the manifest lists %d actions, want 2", len(m.Actions))
+	if len(m.Actions) != 3 {
+		t.Fatalf("the manifest lists %d actions, want 3", len(m.Actions))
 	}
 	m.Actions = append(m.Actions, manifestActionTest{Describe: "x"})
 	writeManifest(t, f, "claude-code", m)
@@ -336,8 +337,8 @@ func TestUndoOnlyLatestConnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Plan: %v", err)
 	}
-	if len(acts) != 2 {
-		t.Fatalf("the first plan returns %d actions, want 2: %#v", len(acts), acts)
+	if len(acts) != 3 {
+		t.Fatalf("the first plan returns %d actions, want 3: %#v", len(acts), acts)
 	}
 	if err := connect.Apply(f.env(), acts, now1); err != nil {
 		t.Fatalf("first Apply: %v", err)

@@ -313,8 +313,8 @@ func backupDir(t *testing.T, f *testEnv, tool string) string {
 }
 
 // TestPlanClaudeCodeFresh: on a fresh user home, the claude-code plan
-// is exactly the mcp add command (with its undo command) and the
-// settings.json hook patch, in that order.
+// is exactly the mcp add command (with its undo command), the
+// settings.json hook patch and the skill install, in that order.
 func TestPlanClaudeCodeFresh(t *testing.T) {
 	f := newTestEnv(t)
 	cc := toolWithID(t, "claude-code")
@@ -322,8 +322,8 @@ func TestPlanClaudeCodeFresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if len(acts) != 2 {
-		t.Fatalf("Plan returns %d actions, want 2: %#v", len(acts), acts)
+	if len(acts) != 3 {
+		t.Fatalf("Plan returns %d actions, want 3: %#v", len(acts), acts)
 	}
 	wantAdd := []string{"claude", "mcp", "add", "-s", "user", "memorai", "--", f.bin, "mcp"}
 	if strings.Join(acts[0].Command, " ") != strings.Join(wantAdd, " ") {
@@ -350,6 +350,15 @@ func TestPlanClaudeCodeFresh(t *testing.T) {
 	if len(cmds) != 1 || cmds[0] != wantHook {
 		t.Errorf("the fresh patch carries hook commands %q, want exactly %q", cmds, wantHook)
 	}
+	// The skill install is the whole-file action at the tool's user
+	// skills folder.
+	if !acts[2].Skill {
+		t.Errorf("action 2 is not the skill action: %#v", acts[2])
+	}
+	wantSkill := filepath.Join(f.home, ".claude", "skills", "memorai", "SKILL.md")
+	if acts[2].File != wantSkill {
+		t.Errorf("action 2 file = %q, want %q", acts[2].File, wantSkill)
+	}
 }
 
 func mustParse(t *testing.T, data []byte) map[string]any {
@@ -370,8 +379,8 @@ func TestConnectIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Plan: %v", err)
 	}
-	if len(acts) != 2 {
-		t.Fatalf("first Plan returns %d actions, want 2", len(acts))
+	if len(acts) != 3 {
+		t.Fatalf("first Plan returns %d actions, want 3", len(acts))
 	}
 	if err := connect.Apply(f.env(), acts, time.Now()); err != nil {
 		t.Fatalf("Apply: %v", err)
@@ -407,8 +416,8 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if len(acts) != 2 {
-		t.Fatalf("Plan returns %d actions, want 2", len(acts))
+	if len(acts) != 3 {
+		t.Fatalf("Plan returns %d actions, want 3", len(acts))
 	}
 	now := time.Date(2026, 12, 14, 10, 2, 3, 0, time.UTC)
 	if err := connect.Apply(f.env(), acts, now); err != nil {
@@ -446,8 +455,8 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 	if m.Tool != "claude-code" {
 		t.Errorf("the manifest tool = %q, want claude-code", m.Tool)
 	}
-	if len(m.Actions) != 2 {
-		t.Fatalf("the manifest lists %d actions, want 2: %#v", len(m.Actions), m.Actions)
+	if len(m.Actions) != 3 {
+		t.Fatalf("the manifest lists %d actions, want 3: %#v", len(m.Actions), m.Actions)
 	}
 	if m.Actions[0].Command == nil || m.Actions[0].File != "" {
 		t.Errorf("the manifest's first action is not the command action: %#v", m.Actions[0])
@@ -457,6 +466,9 @@ func TestApplyBacksUpAndWritesManifest(t *testing.T) {
 	}
 	if m.Actions[1].File != settings {
 		t.Errorf("the manifest's second action file = %q, want %q", m.Actions[1].File, settings)
+	}
+	if wantSkill := filepath.Join(f.home, ".claude", "skills", "memorai", "SKILL.md"); m.Actions[2].File != wantSkill {
+		t.Errorf("the manifest's third action file = %q, want the skill %q", m.Actions[2].File, wantSkill)
 	}
 
 	// The edited file keeps the user's key and carries the hook.
@@ -888,8 +900,8 @@ func TestUndoRestoresUpgradedHook(t *testing.T) {
 	}
 	// The manifest's file action records the old command.
 	acts2 := mustReadManifest(t, f, "claude-code")
-	if len(acts2) != 2 {
-		t.Fatalf("the manifest lists %d actions, want 2: %#v", len(acts2), acts2)
+	if len(acts2) != 3 {
+		t.Fatalf("the manifest lists %d actions, want 3: %#v", len(acts2), acts2)
 	}
 	if acts2[1].File != settings {
 		t.Fatalf("the manifest's second action is not the file action: %#v", acts2[1])

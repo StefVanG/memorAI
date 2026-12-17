@@ -277,7 +277,7 @@ func TestHookCommandQuotesBin(t *testing.T) {
 	}
 	var hook *connect.Action
 	for i := range acts {
-		if acts[i].File != "" {
+		if acts[i].HookCommand != "" {
 			hook = &acts[i]
 		}
 	}
@@ -316,7 +316,7 @@ func TestDescribeShowsHookCommand(t *testing.T) {
 	}
 	var describe string
 	for _, a := range acts {
-		if a.File != "" {
+		if a.HookCommand != "" {
 			describe = a.Describe
 		}
 	}
@@ -334,7 +334,7 @@ func TestDescribeShowsHookCommand(t *testing.T) {
 	}
 	describe = ""
 	for _, a := range acts {
-		if a.File != "" {
+		if a.HookCommand != "" {
 			describe = a.Describe
 		}
 	}

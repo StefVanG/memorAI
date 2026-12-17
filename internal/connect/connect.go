@@ -21,6 +21,7 @@ import (
 	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/sightings"
+	"github.com/StefVanG/memorai/internal/skill"
 )
 
 // Env carries everything connect needs from the outside. Home is the
@@ -41,7 +42,9 @@ type Env struct {
 // patch (File, with Patch adding memorAI's entry, Unpatch removing it
 // and Restore putting back a hook it upgraded). A Patch must be
 // idempotent: applying it to a file that already carries the entry
-// leaves the file unchanged. HookCommand names the session-start
+// leaves the file unchanged. A Skill action is a whole file instead
+// of a patch: the tool's memorai skill, written as a unit, never
+// edited in place. HookCommand names the session-start
 // command a file action installs; Apply uses it to record the older
 // command it upgraded, so undo can restore it. Touches names the
 // files a command action's CLI call itself rewrites (the tool's own
@@ -56,6 +59,7 @@ type Action struct {
 	Unpatch     func(cur []byte) (new []byte, err error)
 	Restore     func(cur []byte, old string) (new []byte, err error)
 	HookCommand string
+	Skill       bool
 	UndoCmd     []string
 	Touches     []string
 }
@@ -138,6 +142,25 @@ func Plan(env Env, t Tool) ([]Action, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The skill is a whole file: install, update or the refusal
+		// of a foreign skill, decided by the marker, before any of
+		// the JSON hook code below.
+		if a.Skill {
+			if cur == nil {
+				out = append(out, a)
+				continue
+			}
+			if bytes.Equal(cur, skill.Text()) {
+				// The installed skill is current: nothing to do.
+				continue
+			}
+			if !skill.Owned(cur) {
+				return nil, fmt.Errorf("not edited: %s: a skill memorAI did not write", a.File)
+			}
+			a.Describe = "update the memorai skill: " + a.File
+			out = append(out, a)
+			continue
+		}
 		if cur != nil {
 			doc, err := jsonDoc(cur)
 			if err != nil {
@@ -204,6 +227,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 	var applied []manifestAction
 	for _, a := range acts {
 		replaced := ""
+		replacedSkill := false
 		if a.File != "" {
 			cur, err := readExistingFile(a.File)
 			if err != nil {
@@ -214,22 +238,39 @@ func Apply(env Env, acts []Action, now time.Time) error {
 					return applyErr(tool, applied, len(acts), err)
 				}
 			}
-			// Detect the upgrade before patching: the older memorAI
-			// command the patch will replace in place, so undo can
-			// restore it.
-			if a.HookCommand != "" {
-				replaced = upgradedCommand(cur, a.HookCommand)
-			}
-			neu, err := a.Patch(cur)
-			if err != nil {
-				return applyErr(tool, applied, len(acts), err)
-			}
-			if !bytes.Equal(neu, cur) {
-				if err := os.MkdirAll(filepath.Dir(a.File), 0o755); err != nil {
+			if a.Skill {
+				// The whole-file action: the older memorAI skill it
+				// replaces, so undo can restore it instead of
+				// deleting it.
+				if cur != nil && skill.Owned(cur) {
+					replacedSkill = true
+				}
+				if !bytes.Equal(cur, skill.Text()) {
+					if err := os.MkdirAll(filepath.Dir(a.File), 0o755); err != nil {
+						return applyErr(tool, applied, len(acts), err)
+					}
+					if err := writeAtomic(a.File, skill.Text(), 0o644); err != nil {
+						return applyErr(tool, applied, len(acts), err)
+					}
+				}
+			} else {
+				// Detect the upgrade before patching: the older
+				// memorAI command the patch will replace in place,
+				// so undo can restore it.
+				if a.HookCommand != "" {
+					replaced = upgradedCommand(cur, a.HookCommand)
+				}
+				neu, err := a.Patch(cur)
+				if err != nil {
 					return applyErr(tool, applied, len(acts), err)
 				}
-				if err := writeAtomic(a.File, neu, fileMode(a.File)); err != nil {
-					return applyErr(tool, applied, len(acts), err)
+				if !bytes.Equal(neu, cur) {
+					if err := os.MkdirAll(filepath.Dir(a.File), 0o755); err != nil {
+						return applyErr(tool, applied, len(acts), err)
+					}
+					if err := writeAtomic(a.File, neu, fileMode(a.File)); err != nil {
+						return applyErr(tool, applied, len(acts), err)
+					}
 				}
 			}
 		} else if a.Command != nil {
@@ -256,12 +297,13 @@ func Apply(env Env, acts []Action, now time.Time) error {
 			}
 		}
 		applied = append(applied, manifestAction{
-			Describe: a.Describe,
-			Command:  a.Command,
-			UndoCmd:  a.UndoCmd,
-			File:     a.File,
-			Replaced: replaced,
-			Touches:  a.Touches,
+			Describe:      a.Describe,
+			Command:       a.Command,
+			UndoCmd:       a.UndoCmd,
+			File:          a.File,
+			Replaced:      replaced,
+			ReplacedSkill: replacedSkill,
+			Touches:       a.Touches,
 		})
 		if err := writeAtomic(filepath.Join(dir, "manifest.json"),
 			manifestJSON(tool, now, applied), 0o600); err != nil {
@@ -394,6 +436,66 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 			cur, err := readExistingFile(ma.File)
 			if err != nil {
 				fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+				continue
+			}
+			if a.Skill {
+				if cur == nil {
+					lines = append(lines, ma.File+": no skill to remove (file missing)")
+					continue
+				}
+				if ma.ReplacedSkill {
+					// checkManifest verified the connect's own
+					// backup carries the marker: the earlier
+					// memorAI skill goes back, byte for byte.
+					data, err := os.ReadFile(filepath.Join(latestDir, backupName(ma.File, env.Home)))
+					if err != nil {
+						fail(fmt.Sprintf("%s: not restored: %v", ma.File, err), err)
+						continue
+					}
+					d, err := ensureBackupDir()
+					if err != nil {
+						fail(fmt.Sprintf("%s: not restored: %v", ma.File, err), err)
+						continue
+					}
+					if err := backupFile(d, ma.File, env.Home, cur); err != nil {
+						fail(fmt.Sprintf("%s: not restored: %v", ma.File, err), err)
+						continue
+					}
+					if err := writeAtomic(ma.File, data, 0o644); err != nil {
+						fail(fmt.Sprintf("%s: not restored: %v", ma.File, err), err)
+						continue
+					}
+					lines = append(lines, ma.File+": restored the earlier memorai skill")
+					continue
+				}
+				if !skill.Owned(cur) {
+					// The user rewrote the skill without the
+					// marker: it is no longer memorAI's, so the
+					// undo leaves it exactly in place.
+					lines = append(lines, ma.File+": left in place (no longer memorAI's)")
+					continue
+				}
+				d, err := ensureBackupDir()
+				if err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+					continue
+				}
+				if err := backupFile(d, ma.File, env.Home, cur); err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+					continue
+				}
+				if err := os.Remove(ma.File); err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+					continue
+				}
+				// The folder is removed only when the undo emptied
+				// it: files the user put next to the SKILL.md keep
+				// it. Never RemoveAll.
+				if err := removeDirIfEmpty(filepath.Dir(ma.File)); err != nil {
+					fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+					continue
+				}
+				lines = append(lines, ma.File+": removed the memorai skill")
 				continue
 			}
 			if cur == nil {
@@ -546,6 +648,13 @@ func checkManifest(toolID, dir string, env Env, acts []Action, mas []manifestAct
 				!replacedInBackup(dir, ma.File, ma.Replaced, env.Home)) {
 				return fmt.Errorf("%s: the connect manifest's replaced hook for %s is not in its backup; not undone", toolID, ma.File)
 			}
+			// The restored skill must be memorAI's own older text:
+			// the connect's own backup of the file must carry the
+			// marker, so an edited manifest or a lost backup cannot
+			// make the undo restore text memorAI never saw.
+			if ma.ReplacedSkill && !replacedSkillInBackup(dir, ma.File, env.Home) {
+				return fmt.Errorf("%s: the replaced skill for %s is not in its backup; not undone", toolID, ma.File)
+			}
 		}
 		if ma.Command != nil {
 			sa, ok := specCommandAction(acts)
@@ -599,6 +708,76 @@ func replacedInBackup(dir, file, command, home string) bool {
 		}
 	}
 	return false
+}
+
+// replacedSkillInBackup reports whether the connect's own backup of
+// the file — in the connect's backup folder dir, named by backupName —
+// carries the skill marker: it alone decides whether a replaced_skill
+// undo can restore the backup's text (the skill's counterpart of
+// replacedInBackup).
+func replacedSkillInBackup(dir, file, home string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, backupName(file, home)))
+	if err != nil {
+		return false
+	}
+	return skill.Owned(data)
+}
+
+// removeDirIfEmpty removes dir when it holds no entries: the skill
+// undo removes the memorai folder only when the undo emptied it, and
+// a folder with the user's own files stays. A missing dir is not an
+// error.
+func removeDirIfEmpty(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(entries) != 0 {
+		return nil
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// SkillState reports one tool's installed skill: "installed" — the
+// file holds the current text, "outdated" — it holds an older memorAI
+// text (the marker is there), "missing" — no file at the path, "not
+// memorAI's" — a file without the marker. A symlink or an unreadable
+// file is the readExistingFile refusal. The status line of
+// `memorai connect --status` prints it.
+func SkillState(env Env, t Tool) (string, error) {
+	acts, err := t.Actions(env)
+	if err != nil {
+		return "", err
+	}
+	var file string
+	for _, a := range acts {
+		if a.Skill {
+			file = a.File
+			break
+		}
+	}
+	if file == "" {
+		return "", fmt.Errorf("the tool %s has no skill action", t.ID)
+	}
+	cur, err := readExistingFile(file)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case cur == nil:
+		return "missing", nil
+	case bytes.Equal(cur, skill.Text()):
+		return "installed", nil
+	case skill.Owned(cur):
+		return "outdated", nil
+	}
+	return "not memorAI's", nil
 }
 
 // Status is the two checks of one tool, from the sightings:
@@ -715,15 +894,18 @@ func backupFile(dir, path, home string, cur []byte) error {
 // manifestAction is one applied action in the connect manifest.
 // Replaced records the older memorAI hook command a file action
 // upgraded in place, so undo restores it instead of deleting it; it is
-// empty when the action added a fresh entry. Touches records the files
-// a command action's CLI call rewrites.
+// empty when the action added a fresh entry. ReplacedSkill marks a
+// skill action that replaced an older memorAI skill, so undo restores
+// the backup's text instead of removing the file. Touches records the
+// files a command action's CLI call rewrites.
 type manifestAction struct {
-	Describe string   `json:"describe"`
-	Command  []string `json:"command,omitempty"`
-	UndoCmd  []string `json:"undo_command,omitempty"`
-	File     string   `json:"file,omitempty"`
-	Replaced string   `json:"replaced,omitempty"`
-	Touches  []string `json:"touches,omitempty"`
+	Describe      string   `json:"describe"`
+	Command       []string `json:"command,omitempty"`
+	UndoCmd       []string `json:"undo_command,omitempty"`
+	File          string   `json:"file,omitempty"`
+	Replaced      string   `json:"replaced,omitempty"`
+	ReplacedSkill bool     `json:"replaced_skill,omitempty"`
+	Touches       []string `json:"touches,omitempty"`
 }
 
 // manifestJSON is the manifest of one connect run, written after
