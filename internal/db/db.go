@@ -378,11 +378,11 @@ func (d *DB) Write(ctx context.Context, fn func(tx *sql.Tx) ([]Event, error)) er
 // its at timestamp, overwriting the previous at in place only when
 // the new one is later: two sessions racing to the store must not
 // move the row back in time. at is compared as text, so callers pass
-// a fixed-width UTC stamp (sightings.Record does). It is the
-// only write outside Write's audit rule: a sighting is an
-// observation log, not memory, and auditing every session start
-// would grow the audit by one row per session. It may touch only
-// the sightings table.
+// a fixed-width UTC stamp (sightings.Record does). It is one of the
+// two writes outside Write's audit rule, with WriteToolCall (the
+// tool call counts): a sighting is an observation log, not memory,
+// and auditing every session start would grow the audit by one row
+// per session. It may touch only the sightings table.
 func (d *DB) WriteSighting(ctx context.Context, client, kind, repo, at string) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -403,6 +403,42 @@ func (d *DB) WriteSighting(ctx context.Context, client, kind, repo, at string) e
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("memorai: commit sighting: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// WriteToolCall increments the tool call count for (client, repo,
+// tool, day), creating the row with n=1 when it is absent, and drops
+// every row whose day is strictly before pruneBefore — the retention
+// pruning — in the same transaction. day and pruneBefore are fixed-
+// width UTC days (YYYY-MM-DD), compared as text. It is one of the
+// two writes outside Write's audit rule, with WriteSighting: a tool
+// call count is an observation count, not memory, and auditing every
+// call would grow the audit by one row per call. It may touch only
+// the tool_calls table.
+func (d *DB) WriteToolCall(ctx context.Context, client, repo, tool, day, pruneBefore string) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("memorai: begin tool call: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tx.Rollback()
+		}
+	}()
+	if _, err := tx.Exec(
+		`INSERT INTO tool_calls(client, repo, tool, day, n) VALUES (?, ?, ?, ?, 1)
+		 ON CONFLICT(client, repo, tool, day) DO UPDATE SET n = n + 1`,
+		client, repo, tool, day); err != nil {
+		return fmt.Errorf("memorai: tool call: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM tool_calls WHERE day < ?`, pruneBefore); err != nil {
+		return fmt.Errorf("memorai: tool call prune: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("memorai: commit tool call: %w", err)
 	}
 	committed = true
 	return nil

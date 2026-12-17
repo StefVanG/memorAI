@@ -3,8 +3,9 @@
 // MCP server) and which session received a repo's rules (receiving,
 // a session start).
 // Sightings are an observation log, not memory: a row is overwritten
-// in place on the next sighting, they are the only unaudited write
-// (db.WriteSighting), and they never enter recall, brief or rules.
+// in place on the next sighting, they are unaudited writes
+// (db.WriteSighting, alongside the tool call counts, db.WriteToolCall),
+// and they never enter recall, brief or rules.
 package sightings
 
 import (

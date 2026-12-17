@@ -31,6 +31,7 @@ import (
 	"github.com/StefVanG/memorai/internal/sightings"
 	"github.com/StefVanG/memorai/internal/skill"
 	"github.com/StefVanG/memorai/internal/store"
+	"github.com/StefVanG/memorai/internal/usage"
 )
 
 // setTestIdentity pins the git identity and disables commit signing
@@ -2177,6 +2178,41 @@ func TestMCPSessionStartToolRecordsReceiving(t *testing.T) {
 				t.Fatalf("receiving sightings = %d among %#v, want 1", n, all)
 			}
 		})
+	}
+}
+
+// TestToolCallsCounted (agent adoption, task 3, review focus 3): a
+// client that is none of the three connected tools — a desktop app —
+// calls the server's tools: every call is counted under its own name
+// per tool, and the counting leaves the calls' results unchanged.
+func TestToolCallsCounted(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connectAs(t, home, repoPath, "some-desktop-app", d)
+	for i := 0; i < 2; i++ {
+		text, isErr := callTool(t, ctx, cs, "memorai_brief", nil)
+		if isErr {
+			t.Fatalf("memorai_brief returned a tool error: %s", text)
+		}
+		if text == "" {
+			t.Fatalf("memorai_brief returned no text")
+		}
+	}
+	text, isErr := callTool(t, ctx, cs, "memorai_query", map[string]any{"text": "app.port"})
+	if isErr {
+		t.Fatalf("memorai_query returned a tool error: %s", text)
+	}
+	got, err := usage.Counts(d, []string{"some-desktop-app"}, time.Now(), 7)
+	if err != nil {
+		t.Fatalf("usage.Counts: %v", err)
+	}
+	want := map[string]int{"memorai_brief": 2, "memorai_query": 1}
+	if len(got) != len(want) {
+		t.Fatalf("Counts = %#v, want %#v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("Counts[%q] = %d, want %d", k, got[k], v)
+		}
 	}
 }
 

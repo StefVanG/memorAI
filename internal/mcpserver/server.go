@@ -56,6 +56,7 @@ import (
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/sightings"
 	"github.com/StefVanG/memorai/internal/store"
+	"github.com/StefVanG/memorai/internal/usage"
 )
 
 // Version is the build version the server reports. Override at build
@@ -260,16 +261,26 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	// 2026-07-28 protocol has no initialized notification and
 	// identifies per request — its server/discover carries the
 	// clientInfo in _meta before the session state stores it, so
-	// the middleware reads it from there.
+	// the middleware reads it from there. The resolved name is
+	// kept per session (a stored name means the session is seen),
+	// so the tool call count uses the same name as the connected
+	// sighting under both protocols — clientName(req) would give
+	// "mcp" under the newer protocol, where the session state has
+	// no initialize params.
 	var (
 		connectedMu   sync.Mutex
-		connectedSeen = make(map[*mcp.ServerSession]bool)
+		connectedName = make(map[*mcp.ServerSession]string)
 	)
 	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if ss, ok := req.GetSession().(*mcp.ServerSession); ok {
+			var (
+				ss   *mcp.ServerSession
+				tool string
+			)
+			if s, ok := req.GetSession().(*mcp.ServerSession); ok {
+				ss = s
 				connectedMu.Lock()
-				if !connectedSeen[ss] {
+				if _, seen := connectedName[ss]; !seen {
 					var name string
 					if p := ss.InitializeParams(); p != nil {
 						name = initializeClientName(p)
@@ -277,7 +288,7 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 						name = reservedName(n)
 					}
 					if name != "" {
-						connectedSeen[ss] = true
+						connectedName[ss] = name
 						// The recording error is dropped: a
 						// sighting must never fail the session.
 						_ = sightings.Record(d, name, sightings.Connected,
@@ -286,10 +297,28 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 				}
 				connectedMu.Unlock()
 			}
+			if method == "tools/call" {
+				tool = req.GetParams().(*mcp.CallToolParamsRaw).Name
+			}
 			res, err := next(ctx, method, req)
 			if method != "tools/call" {
 				return res, err
 			}
+			// The tool call count (agent adoption, task 3): one
+			// per call, whatever the result — a failed call is
+			// still a use — under the session's resolved name,
+			// "mcp" when the client never identified itself. The
+			// error is dropped: counting must never fail or
+			// change a tool call.
+			name := "mcp"
+			if ss != nil {
+				connectedMu.Lock()
+				if n := connectedName[ss]; n != "" {
+					name = n
+				}
+				connectedMu.Unlock()
+			}
+			_ = usage.Record(d, name, sightingRepo(serverRepo), tool, time.Now())
 			if err != nil {
 				return res, errors.New(redactErrorText(err.Error()))
 			}

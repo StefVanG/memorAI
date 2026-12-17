@@ -712,6 +712,49 @@ func TestMigration13PassModel(t *testing.T) {
 	}
 }
 
+// TestMigration15ToolCalls (agent adoption, task 3): a version-14
+// database opened by the current code runs migration 15 — the
+// tool_calls table — and lands fully current.
+func TestMigration15ToolCalls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m14.db")
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 14; i++ {
+		if _, err := sqlDB.Exec(migrations[i]); err != nil {
+			sqlDB.Close()
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := sqlDB.Exec("PRAGMA user_version=14"); err != nil {
+		sqlDB.Close()
+		t.Fatalf("set user_version: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	var version int
+	if err := d.SQL().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if version != len(migrations) {
+		t.Fatalf("user_version = %d, want %d (the v14 database opens fully current)", version, len(migrations))
+	}
+
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM tool_calls`).Scan(&n); err != nil {
+		t.Fatalf("read tool_calls: %v", err)
+	}
+}
+
 func TestOpenWhileRestoreHoldsLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "m.db")
 	d, err := Open(path)

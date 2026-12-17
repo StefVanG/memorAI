@@ -329,10 +329,21 @@ ALTER TABLE pass2 ADD COLUMN model TEXT NOT NULL DEFAULT '';
 	// identifies the client to the MCP server) and which session
 	// received a repo's rules (receiving, a session start). An
 	// observation log, not memory: the row is overwritten in place
-	// on the next sighting (WriteSighting, the only unaudited
-	// write), and the table never enters recall, brief or rules.
+	// on the next sighting (WriteSighting, an unaudited write
+	// alongside the tool call counts, WriteToolCall), and the table
+	// never enters recall, brief or rules.
 	`
 CREATE TABLE sightings(client TEXT NOT NULL, kind TEXT NOT NULL, repo TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(client, kind, repo));
+`,
+	// Migration 15: the tool call counts (agent adoption, task 3):
+	// how often each agent client called each memorai tool in each
+	// repo, per UTC day. An observation count, not memory: counts
+	// only — never arguments, results or text — the table never
+	// enters recall, brief or rules, and rows older than 90 days
+	// are pruned by the next write (WriteToolCall, an unaudited
+	// write alongside the sightings, WriteSighting).
+	`
+CREATE TABLE tool_calls(client TEXT NOT NULL, repo TEXT NOT NULL, tool TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(client, repo, tool, day));
 `,
 }
 
