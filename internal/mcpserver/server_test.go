@@ -2216,6 +2216,29 @@ func TestToolCallsCounted(t *testing.T) {
 	}
 }
 
+// TestUnknownToolNotCounted: a call of a tool the server does not
+// have is refused by the SDK and stores nothing — otherwise any
+// client could write names of its choosing into the counts — while a
+// call of a real tool that fails on its arguments is still a use and
+// is counted.
+func TestUnknownToolNotCounted(t *testing.T) {
+	home, repoPath, d := newEnv(t)
+	cs, ctx := connectAs(t, home, repoPath, "some-desktop-app", d)
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "memorai_no_such_tool"}); err == nil {
+		t.Fatalf("calling an unknown tool returned no error")
+	}
+	if _, isErr := callTool(t, ctx, cs, "memorai_query", map[string]any{}); !isErr {
+		t.Fatalf("memorai_query without text did not fail")
+	}
+	got, err := usage.Counts(d, []string{"some-desktop-app"}, time.Now(), 7)
+	if err != nil {
+		t.Fatalf("usage.Counts: %v", err)
+	}
+	if len(got) != 1 || got["memorai_query"] != 1 {
+		t.Fatalf("Counts = %#v, want only memorai_query: 1", got)
+	}
+}
+
 // TestMCPFailedSessionStartRecordsNoReceiving: when the session-start
 // report fails (an unreadable config), the tool still answers without
 // an error, but no receiving sighting is recorded: no rules reached

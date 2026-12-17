@@ -305,20 +305,26 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 				return res, err
 			}
 			// The tool call count (agent adoption, task 3): one
-			// per call, whatever the result — a failed call is
-			// still a use — under the session's resolved name,
-			// "mcp" when the client never identified itself. The
-			// error is dropped: counting must never fail or
-			// change a tool call.
-			name := "mcp"
-			if ss != nil {
-				connectedMu.Lock()
-				if n := connectedName[ss]; n != "" {
-					name = n
+			// per call of a tool the server has, whatever its
+			// result — a call that fails on its arguments is still
+			// a use, and comes back as an error result — under the
+			// session's resolved name, "mcp" when the client never
+			// identified itself. A protocol error (err) means the
+			// SDK refused the call, an unknown tool among them: it
+			// is not counted, or any client could store tool names
+			// of its choosing. The recording error is dropped:
+			// counting must never fail or change a tool call.
+			if err == nil {
+				name := "mcp"
+				if ss != nil {
+					connectedMu.Lock()
+					if n := connectedName[ss]; n != "" {
+						name = n
+					}
+					connectedMu.Unlock()
 				}
-				connectedMu.Unlock()
+				_ = usage.Record(d, name, sightingRepo(serverRepo), tool, time.Now())
 			}
-			_ = usage.Record(d, name, sightingRepo(serverRepo), tool, time.Now())
 			if err != nil {
 				return res, errors.New(redactErrorText(err.Error()))
 			}
