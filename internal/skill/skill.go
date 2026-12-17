@@ -43,7 +43,7 @@ var table = []row{
 	{"unsure what the user already decided", "memorai_query", "the question"},
 	{"starting a task in a repo, after brief", "memorai_picture", "the files the task names"},
 	{"after working out how code works", "memorai_picture_update", "sections for the code you read; read = the files you read this session"},
-	{"before planning a change", "memorai_impact", "the change you are planning"},
+	{"before planning a change", "memorai_impact", "target: the file you will change (path, or path#SETTING for one setting) or repo:path"},
 	{"the user states a preference", "memorai_note", "the preference, said_by: user; your own observations said_by: agent"},
 	{"the user states a decision", "memorai_decision", "the decision, said_by: user"},
 	{"the user states a lesson", "memorai_lesson", "the lesson, said_by: user"},
