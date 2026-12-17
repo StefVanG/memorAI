@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">memorAI</h1>
-<p align="center"><b>Local memory for coding agents that you govern</b><br>Claude Code, Codex and Qwen Code share one reviewed memory. One Go binary, offline core.</p>
+<p align="center"><b><i>You only say it once!</i></b><br><b>Local memory for coding agents that you govern</b><br>Claude Code, Codex and Qwen Code share one reviewed memory. One Go binary, offline core.</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
