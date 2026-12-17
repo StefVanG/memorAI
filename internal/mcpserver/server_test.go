@@ -29,6 +29,7 @@ import (
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/sightings"
+	"github.com/StefVanG/memorai/internal/skill"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -315,6 +316,30 @@ func TestListsEveryTool(t *testing.T) {
 	for _, n := range want {
 		if !seen[n] {
 			t.Errorf("missing tool %q (have %v)", n, names)
+		}
+	}
+}
+
+// TestSkillToolsAreRegistered (agent adoption, task 1): the skill's
+// table is the list of tools an agent should call unprompted, so
+// every name in it must be a registered MCP tool — a skill line
+// that points at a tool the server does not offer is a broken
+// promise.
+func TestSkillToolsAreRegistered(t *testing.T) {
+	home, _, d := newEnv(t)
+	cs, ctx := connect(t, home, d)
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, tool := range res.Tools {
+		seen[tool.Name] = true
+	}
+	for _, name := range skill.Tools() {
+		if !seen[name] {
+			t.Errorf("the skill names %s, which the server does not register", name)
 		}
 	}
 }
