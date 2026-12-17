@@ -114,18 +114,30 @@ memorai init --roots ~/code,~/work # the same without asking (non-interactive): 
 
 The config stays a plain file a power user may edit: `~/.memorai/config.json`.
 
-Connect your agents. `memorai connect` detects which of Claude Code, Codex and Qwen Code are installed, shows exactly what it would change — the MCP registration and the session-start hook in each tool's config — and writes only after you confirm:
+Connect your agents. `memorai connect` detects which of Claude Code, Codex and Qwen Code are installed, shows exactly what it would change — the MCP registration and the session-start hook in each tool's config, and a `memorai` skill that tells the agent when to use memorAI's tools — and writes only after you confirm:
 
 ```sh
 memorai connect            # preview; on a terminal it asks, otherwise rerun with --yes
-memorai connect --yes      # apply: register the MCP server, install the session-start hook
-memorai connect --status   # the two checks: connected (reaches memorAI), receiving (a session got the rules)
+memorai connect --yes      # apply: register the MCP server, install the session-start hook and the skill
+memorai connect --status   # connected, receiving the rules, the skill, and the tool calls of the last 7 days
 memorai connect --undo     # remove only memorAI's entries; your later edits stay
 ```
 
-memorAI writes outside its data home only when you confirm a `memorai connect`, plus the backup file you name: agent tool configs and a tool's global instruction file, never into your repos. Every file connect edits is backed up in the data home before the edit. `memorai setup <agent>` still prints the registration and the startup snippet for a manual setup; it never writes anything.
+memorAI writes outside its data home only when you confirm a `memorai connect`, plus the backup file you name: agent tool configs, a tool's `skills/memorai/SKILL.md` and a tool's global instruction file, never into your repos. Every file connect edits is backed up in the data home before the edit. `memorai setup <agent>` still prints the registration and the startup snippet for a manual setup; it never writes anything.
 
 From then on every session starts with the current rules, decisions and lessons for that repo, and the agents can record what you tell them.
+
+### Is it working?
+
+- In your agent's session you see it call `memorai_*` tools: `memorai_brief` at the start, `memorai_query` before it answers from memory, `memorai_picture` before it reads code.
+- `memorai connect --status` shows, for each tool, whether it is connected and receiving the rules, whether its skill is current, and which memorAI tools it called in the last 7 days:
+
+```
+claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving ✓ 2026-12-14 10:02 (repo webshop)
+             skill ✓ · used: 41 calls in 7 days (brief 12, query 11, picture 9, note 5, impact 4) · never: decision, lesson, rule, find
+```
+
+- A tool under `never` is one your agent does not use yet. That is not an error, just where to look if you expected it to. memorAI counts only how many calls, per tool and day, kept 90 days: never what was asked or answered.
 
 ## The daily loop
 
