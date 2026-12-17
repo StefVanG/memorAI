@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/StefVanG/memorai/internal/connect"
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/skill"
+	toolusage "github.com/StefVanG/memorai/internal/usage"
 )
 
 // TestCLIConnectNoTTYNoYes: without a TTY and without --yes, connect
@@ -208,5 +211,144 @@ func TestCLIConnectPlanErrorExitsOne(t *testing.T) {
 	}
 	if s := out.String(); strings.Contains(s, "nothing to do") {
 		t.Errorf("stdout says nothing to do after a failed plan:\n%s", s)
+	}
+}
+
+// statusLine returns the connect --status line of the tool id.
+func statusLine(t *testing.T, output, tool string) string {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasPrefix(line, tool) {
+			return line
+		}
+	}
+	t.Fatalf("status output has no line for %s:\n%s", tool, output)
+	return ""
+}
+
+// statusStatusEnv is the hermetic connect env the --status tests
+// share: the agent home is a temp dir, every tool is found on PATH,
+// and no tool CLI is ever run (the status reads files and the store
+// only).
+func statusEnv(t *testing.T, home, fhome string) func() {
+	t.Helper()
+	oldEnv, oldTTY := connectBuildEnv, connectTTY
+	connectBuildEnv = func() (connect.Env, error) {
+		return connect.Env{
+			Home:     fhome,
+			DataHome: home,
+			Bin:      "/opt/memorai",
+			LookPath: func(string) (string, error) { return "/usr/bin/tool", nil },
+			Run:      func(string, ...string) ([]byte, error) { return nil, errors.New("no such server") },
+		}, nil
+	}
+	connectTTY = func(io.Reader) bool { return false }
+	return func() { connectBuildEnv, connectTTY = oldEnv, oldTTY }
+}
+
+// TestConnectStatusShowsSkillAndUse: --status reports the skill state
+// and the 7-day tool use per tool: the current skill says skill ✓,
+// the outdated one says run memorai connect, the used list is by
+// count descending, names without the memorai_ prefix, and never
+// lists the unused skill-table tools in table order.
+func TestConnectStatusShowsSkillAndUse(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	// Seed the 7-day counts for codex's client.
+	d, err := db.Open(filepath.Join(home, "memorai.db"))
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := toolusage.Record(d, "codex-mcp-client", "global", "memorai_query", now); err != nil {
+			t.Fatalf("record the query call: %v", err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := toolusage.Record(d, "codex-mcp-client", "global", "memorai_brief", now); err != nil {
+			t.Fatalf("record the brief call: %v", err)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close the store: %v", err)
+	}
+	fhome := t.TempDir()
+	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME"} {
+		t.Setenv(k, "")
+	}
+	// codex's skill is current; claude's is an older memorAI one.
+	for _, dir := range []string{".codex", ".claude"} {
+		p := filepath.Join(fhome, dir, "skills", "memorai", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir the skill folder: %v", err)
+		}
+		data := skill.Text()
+		if dir == ".claude" {
+			data = []byte(skill.Marker + "\nolder memorai skill text\n")
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatalf("write the %s skill: %v", dir, err)
+		}
+	}
+	defer statusEnv(t, home, fhome)()
+
+	out.Reset()
+	errOut.Reset()
+	if rc := Run([]string{"connect", "--status"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("connect --status exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	codex := statusLine(t, s, "codex")
+	for _, want := range []string{
+		"skill ✓",
+		"used: 5 calls in 7 days (query 3, brief 2)",
+		"never: picture, picture_update, impact, note, decision, lesson, rule, find",
+	} {
+		if !strings.Contains(codex, want) {
+			t.Errorf("codex status line lacks %q:\n%s", want, codex)
+		}
+	}
+	claude := statusLine(t, s, "claude-code")
+	if !strings.Contains(claude, "skill outdated: run memorai connect") {
+		t.Errorf("claude status line lacks the outdated skill line:\n%s", claude)
+	}
+}
+
+// TestConnectStatusNoCalls: a store with no counts at all (review
+// focus 5) prints used: no calls in 7 days for every tool and no
+// never line, exit 0 — a fresh migration store never errors here.
+func TestConnectStatusNoCalls(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	home := t.TempDir()
+	t.Setenv("MEMORAI_HOME", home)
+	var out, errOut bytes.Buffer
+	if rc := Run([]string{"init"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errOut.String())
+	}
+	fhome := t.TempDir()
+	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME"} {
+		t.Setenv(k, "")
+	}
+	defer statusEnv(t, home, fhome)()
+
+	out.Reset()
+	errOut.Reset()
+	if rc := Run([]string{"connect", "--status"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("connect --status exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	s := out.String()
+	for _, tool := range []string{"claude-code", "codex", "qwen-code"} {
+		line := statusLine(t, s, tool)
+		if !strings.Contains(line, "used: no calls in 7 days") {
+			t.Errorf("%s status line lacks 'used: no calls in 7 days':\n%s", tool, line)
+		}
+	}
+	if strings.Contains(s, "never:") {
+		t.Errorf("status prints a never line with no calls:\n%s", s)
 	}
 }

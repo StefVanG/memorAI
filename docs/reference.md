@@ -1442,12 +1442,13 @@ removes the skill, not the older registration and hook. A clean
 undo marks its manifest done; a failed one keeps its manifest, so
 you can retry.
 
-`memorai connect --status` reports the two checks per tool, from
+`memorai connect --status` reports, per tool, the two checks from
 the sightings memorAI records locally at the moment they happen
-(never a model call):
+(never a model call), the state of the tool's memorai skill, and
+the tool's calls of memorAI's MCP tools over the last 7 days:
 
 ```
-claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting for first session
+claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting for first session · skill ✓ · used: 5 calls in 7 days (query 3, brief 2) · never: picture, picture_update, impact, note, decision, lesson, rule, find
 ```
 
 - **connected**: the tool reached memorAI's MCP server (its
@@ -1458,6 +1459,21 @@ claude-code  connected ✓ 2026-12-14 10:02 (repo webshop) · receiving: waiting
   instructions into the model context (Claude Code, Qwen Code), the
   connected sighting also counts: the initialize reply already
   carried the repo's rules.
+- **skill**: the state of the tool's memorai skill file —
+  `skill ✓` — the current text is installed;
+  `skill outdated: run memorai connect` — an older memorAI text is
+  installed; `skill missing: run memorai connect` — the file is not
+  there; `skill: not memorAI's (left alone)` — a `SKILL.md` the user
+  or the tool wrote sits at the path, and connect does not touch it.
+- **used**: the calls of memorAI's MCP tools the tool's client
+  recorded over the last 7 days, per tool by count descending,
+  names without the `memorai_` prefix — or `used: no calls in 7
+  days` when the store holds none for the tool. A tool listed under
+  **never** is one the skill's table names but the tool has not
+  called in the window; **never** prints only when the tool has at
+  least one call and unused tools are left. The counts are stored
+  by the MCP server locally (per client, repo, tool and UTC day,
+  kept 90 days); they hold counts only, never arguments or results.
 
 Until the first such session the check prints `waiting for first
 session`. connect never writes another tool's trust or consent

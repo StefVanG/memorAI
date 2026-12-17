@@ -48,7 +48,9 @@ import (
 	"github.com/StefVanG/memorai/internal/review"
 	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/sightings"
+	"github.com/StefVanG/memorai/internal/skill"
 	"github.com/StefVanG/memorai/internal/store"
+	toolusage "github.com/StefVanG/memorai/internal/usage"
 	"golang.org/x/term"
 )
 
@@ -2735,7 +2737,7 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 		}
 	}
 	if *status {
-		return connectStatus(d, tools, stdout, stderr)
+		return connectStatus(d, tools, env, now, stdout, stderr)
 	}
 	if *undo {
 		return connectUndo(env, tools, stdout, stderr, now)
@@ -2839,8 +2841,11 @@ func connectTools(pos []string, env connect.Env) ([]connect.Tool, error) {
 }
 
 // connectStatus prints one line per tool: the two checks from the
-// sightings, the repo by its logical name.
-func connectStatus(d *db.DB, tools []connect.Tool, stdout, stderr io.Writer) int {
+// sightings, the repo by its logical name, the tool's memorai skill
+// state, and the tool's calls of memorAI's MCP tools over the 7
+// days before now. A skill-read or count-read error is printed in
+// its part of the line and does not fail the status.
+func connectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Time, stdout, stderr io.Writer) int {
 	sts, err := connect.StatusOf(d, tools)
 	if err != nil {
 		return fail(err, stderr)
@@ -2848,12 +2853,106 @@ func connectStatus(d *db.DB, tools []connect.Tool, stdout, stderr io.Writer) int
 	// The repo ids become their logical names; a lookup failure
 	// keeps the raw id.
 	byID, _ := repos.Load(d)
-	for i := range sts {
-		fmt.Fprintf(stdout, "%-11s  %s · %s\n", sts[i].Tool,
+	for i, t := range tools {
+		fmt.Fprintf(stdout, "%-11s  %s · %s · %s · %s", sts[i].Tool,
 			statusCheck("connected", sts[i].Connected, byID),
-			statusCheck("receiving", sts[i].Receiving, byID))
+			statusCheck("receiving", sts[i].Receiving, byID),
+			skillStatusPart(env, t),
+			usageUsedPart(d, t, now))
+		if never := usageNeverPart(d, t, now); never != "" {
+			fmt.Fprintf(stdout, " · %s", never)
+		}
+		fmt.Fprintln(stdout)
 	}
 	return 0
+}
+
+// skillStatusPart is the skill part of one status line: the tool's
+// installed memorai skill as connect.SkillState reports it, or the
+// read error in its place.
+func skillStatusPart(env connect.Env, t connect.Tool) string {
+	state, err := connect.SkillState(env, t)
+	if err != nil {
+		return "skill: " + err.Error()
+	}
+	switch state {
+	case "installed":
+		return "skill ✓"
+	case "outdated":
+		return "skill outdated: run memorai connect"
+	case "missing":
+		return "skill missing: run memorai connect"
+	}
+	return "skill: not memorAI's (left alone)"
+}
+
+// usageWindow is the days of tool use the status reports.
+const usageWindow = 7
+
+// usageUsedPart is the used part of one status line: the tool's
+// calls of memorAI's MCP tools over the 7-day window, per tool by
+// count descending (name ascending on ties), names without the
+// memorai_ prefix. A read error is printed in place.
+func usageUsedPart(d *db.DB, t connect.Tool, now time.Time) string {
+	counts, err := toolusage.Counts(d, t.ClientNames, now, usageWindow)
+	if err != nil {
+		return "used: " + err.Error()
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	if total == 0 {
+		return fmt.Sprintf("used: no calls in %d days", usageWindow)
+	}
+	type toolUse struct {
+		name string
+		n    int
+	}
+	uses := make([]toolUse, 0, len(counts))
+	for name, n := range counts {
+		uses = append(uses, toolUse{strings.TrimPrefix(name, "memorai_"), n})
+	}
+	sort.Slice(uses, func(i, j int) bool {
+		if uses[i].n != uses[j].n {
+			return uses[i].n > uses[j].n
+		}
+		return uses[i].name < uses[j].name
+	})
+	parts := make([]string, 0, len(uses))
+	for _, u := range uses {
+		parts = append(parts, fmt.Sprintf("%s %d", u.name, u.n))
+	}
+	return fmt.Sprintf("used: %d calls in %d days (%s)", total, usageWindow, strings.Join(parts, ", "))
+}
+
+// usageNeverPart is the never part of one status line: the skill
+// table's tools the tool's clients never called in the 7-day window,
+// in table order, names without the prefix. It prints only when the
+// tool has at least one call in the window and the list is non-empty.
+// A read error prints nothing: the used part already carries it.
+func usageNeverPart(d *db.DB, t connect.Tool, now time.Time) string {
+	counts, err := toolusage.Counts(d, t.ClientNames, now, usageWindow)
+	if err != nil {
+		return ""
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	if total == 0 {
+		return ""
+	}
+	var unused []string
+	for _, name := range skill.Tools() {
+		if counts[name] == 0 {
+			unused = append(unused, strings.TrimPrefix(name, "memorai_"))
+		}
+	}
+	if len(unused) == 0 {
+		return ""
+	}
+	return "never: " + strings.Join(unused, ", ")
 }
 
 // statusCheck is one check of a status line: the time and the repo a
