@@ -233,6 +233,12 @@ func Apply(env Env, acts []Action, now time.Time) error {
 			if err != nil {
 				return applyErr(tool, applied, len(acts), err)
 			}
+			// The plan refused a foreign skill, but one can appear
+			// between the preview and the confirm: refuse it here
+			// too, or the undo would delete it as memorAI's.
+			if a.Skill && cur != nil && !skill.Owned(cur) {
+				return applyErr(tool, applied, len(acts), fmt.Errorf("not edited: %s: a skill memorAI did not write", a.File))
+			}
 			if cur != nil {
 				if err := backupFile(dir, a.File, env.Home, cur); err != nil {
 					return applyErr(tool, applied, len(acts), err)
@@ -443,6 +449,14 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 					lines = append(lines, ma.File+": no skill to remove (file missing)")
 					continue
 				}
+				if !skill.Owned(cur) {
+					// The user rewrote the skill without the
+					// marker: it is no longer memorAI's, so the
+					// undo leaves it exactly in place, whether
+					// the connect installed or upgraded it.
+					lines = append(lines, ma.File+": left in place (no longer memorAI's)")
+					continue
+				}
 				if ma.ReplacedSkill {
 					// checkManifest verified the connect's own
 					// backup carries the marker: the earlier
@@ -466,13 +480,6 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 						continue
 					}
 					lines = append(lines, ma.File+": restored the earlier memorai skill")
-					continue
-				}
-				if !skill.Owned(cur) {
-					// The user rewrote the skill without the
-					// marker: it is no longer memorAI's, so the
-					// undo leaves it exactly in place.
-					lines = append(lines, ma.File+": left in place (no longer memorAI's)")
 					continue
 				}
 				d, err := ensureBackupDir()

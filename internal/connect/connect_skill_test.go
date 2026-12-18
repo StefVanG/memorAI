@@ -411,3 +411,68 @@ func TestSkillState(t *testing.T) {
 		t.Errorf("SkillState = %q, want installed", state)
 	}
 }
+
+// TestUndoAfterUpgradeLeavesUserRewrittenSkill: the connect upgraded
+// an older memorAI skill, then the user rewrote it without the
+// marker; the undo leaves the user's file in place byte for byte
+// instead of restoring the older skill over it.
+func TestUndoAfterUpgradeLeavesUserRewrittenSkill(t *testing.T) {
+	f := newTestEnv(t)
+	cc := toolWithID(t, "claude-code")
+	skillFile := filepath.Join(f.home, ".claude", "skills", "memorai", "SKILL.md")
+	mustSeed(t, skillFile, olderSkill(t))
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	if err := connect.Apply(f.env(), acts, now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	rewritten := "---\nname: memorai\ndescription: \"my own skill\"\n---\nmy own body\n"
+	mustSeed(t, skillFile, rewritten)
+
+	lines, err := connect.Undo(f.env(), "claude-code", now)
+	if err != nil {
+		t.Fatalf("Undo: %v (lines %q)", err, lines)
+	}
+	if got := mustRead(t, skillFile); !bytes.Equal(got, []byte(rewritten)) {
+		t.Errorf("the undo replaced the user's skill:\n%s", got)
+	}
+	found := false
+	for _, l := range lines {
+		if l == skillFile+": left in place (no longer memorAI's)" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the Undo lines lack the left-in-place line: %#v", lines)
+	}
+}
+
+// TestApplyRefusesForeignSkillAfterPlan: a skill memorAI did not
+// write appears between the preview and the confirm; the apply
+// refuses it and leaves the file untouched, as the plan would have.
+func TestApplyRefusesForeignSkillAfterPlan(t *testing.T) {
+	f := newTestEnv(t)
+	cc := toolWithID(t, "claude-code")
+	skillFile := filepath.Join(f.home, ".claude", "skills", "memorai", "SKILL.md")
+	acts, err := connect.Plan(f.env(), cc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	foreign := "---\nname: memorai\ndescription: \"someone else's\"\n---\nbody\n"
+	mustSeed(t, skillFile, foreign)
+
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	err = connect.Apply(f.env(), acts, now)
+	if err == nil {
+		t.Fatalf("Apply succeeded, want the foreign skill refused")
+	}
+	if !strings.Contains(err.Error(), "a skill memorAI did not write") {
+		t.Errorf("the error is not the foreign-skill refusal: %v", err)
+	}
+	if got := mustRead(t, skillFile); !bytes.Equal(got, []byte(foreign)) {
+		t.Errorf("the apply changed the foreign skill:\n%s", got)
+	}
+}
