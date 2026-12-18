@@ -46,7 +46,7 @@ class Memorai < Formula
   desc "Local memory for coding agents that you govern"
   homepage "https://github.com/StefVanG/memorAI"
   version "${ver}"
-  license "AGPL-3.0-only"
+  license "AGPL-3.0-or-later"
 
   on_macos do
     on_arm do
@@ -76,7 +76,10 @@ class Memorai < Formula
 
   test do
     ENV["MEMORAI_HOME"] = (testpath/"mh").to_s
-    system bin/"memorai", "init"
+    # On a terminal init asks which folders hold your repos; brew test
+    # may run on one, so stdin is empty and init takes the defaults.
+    shell_output("#{bin}/memorai init </dev/null")
+    assert_path_exists testpath/"mh/config.json"
     assert_match version.to_s, shell_output("#{bin}/memorai version")
   end
 end
