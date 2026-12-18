@@ -22,6 +22,13 @@ if [ ! -f "$sums" ]; then
   exit 1
 fi
 
+# The tag and the sums go into Ruby source: accept only a release
+# tag and 64-hex digests, never arbitrary text.
+if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+  echo "brew-formula: not a release tag: $tag" >&2
+  exit 1
+fi
+
 ver=${tag#v}
 base="https://github.com/StefVanG/memorAI/releases/download"
 
@@ -31,6 +38,10 @@ get_sum() {
   sum=$(awk -v name="$1" '$2 == name { print $1; exit }' "$sums")
   if [ -z "$sum" ]; then
     echo "brew-formula: $sums has no checksum for $1" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$sum" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "brew-formula: $sums has no valid sha256 for $1" >&2
     exit 1
   fi
   printf '%s\n' "$sum"

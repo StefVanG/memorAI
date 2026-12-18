@@ -17,9 +17,6 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      # gh release create needs a token; the default one has the
-      # workflow's contents:write permission and nothing else.
-      GH_TOKEN: ${{ github.token }}
       # The tag reaches the scripts as an environment variable, never
       # pasted into them by the expression syntax: a ref name is
       # data, not shell.
@@ -28,6 +25,11 @@ jobs:
       - name: Checkout
         # v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # The write token must not sit in .git/config while the
+          # tests, the SBOM tool and the scripts run: only the last
+          # step gets it.
+          persist-credentials: false
 
       - name: Set up Go
         # v7.1.0
@@ -88,13 +90,17 @@ jobs:
 
       - name: Release notes (the CHANGELOG section for this tag)
         # A release without notes is a mistake: the script fails
-        # when the tag has no CHANGELOG section.
-        run: scripts/release-notes.sh "$TAG" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+        # when the tag has no CHANGELOG section. A prerelease
+        # (v0.2.0-rc.1) uses its version's section (## v0.2.0).
+        run: scripts/release-notes.sh "${TAG%%-*}" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
 
       - name: Create the draft release
         # Draft: the owner publishes it by hand. --verify-tag makes
         # gh re-check the tag against the remote; a tag with a dash
-        # (v0.2.0-rc.1) is a prerelease.
+        # (v0.2.0-rc.1) is a prerelease. The token (contents:write)
+        # is given to this step only.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           args=(--draft --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md")
           case "$TAG" in

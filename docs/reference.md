@@ -657,8 +657,10 @@ memorai version
   `restore --check`.
 - `version` (also `--version`) prints the build version —
   `memorai <version>` — and exits 0: the release binaries print
-  their tag (`memorai v0.2.0`), a `go install` build prints its
-  version, a source build prints `dev`. It needs no initialized
+  their tag (`memorai v0.2.0`); otherwise the version Go embedded
+  in the build (a `go install …@v0.2.0` build prints `v0.2.0`, a
+  build from a checkout may print a pseudo-version); `dev` when
+  there is none. It needs no initialized
   home and creates nothing.
 
 ## Writing memory
@@ -1548,19 +1550,22 @@ A version tag builds the release; nothing is published by itself.
    (`scripts/release-notes.sh <tag> CHANGELOG.md` shows what it
    will use).
 2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`. A tag
-   with a dash (`v0.3.0-rc.1`) becomes a prerelease.
+   with a dash (`v0.3.0-rc.1`) becomes a prerelease and uses its
+   version's section (`## v0.3.0`) for the notes.
 3. `.github/workflows/release.yml` runs the gate, builds the four
    static binaries (`CGO_ENABLED=0`; darwin and linux, arm64 and
    amd64) with the tag as `memorai version`, and creates a **draft**
    release holding `memorai_<ver>_<os>_<arch>.tar.gz`, `SHA256SUMS`
    and `sbom.cdx.json`.
-4. Check the draft (download an archive, `shasum -a 256 -c
-   SHA256SUMS --ignore-missing`, run `memorai version`), then
-   publish it on GitHub.
-5. Write the formula from the published sums and push it to the
-   tap repository `StefVanG/homebrew-memorai` as
+4. Check the draft in a fresh folder: `gh release download vX.Y.Z
+   -D "$(mktemp -d)"`, then there `shasum -a 256 -c SHA256SUMS`,
+   extract your platform's archive and run `./memorai version` (the
+   extracted binary, not the one on your PATH): it must print
+   `memorai vX.Y.Z`. Then publish the draft on GitHub.
+5. Write the formula from the published sums, in a fresh folder, and
+   push it to the tap repository `StefVanG/homebrew-memorai` as
    `Formula/memorai.rb`:
-   `gh release download vX.Y.Z -p SHA256SUMS && scripts/brew-formula.sh vX.Y.Z SHA256SUMS > memorai.rb`.
+   `d=$(mktemp -d) && gh release download vX.Y.Z -p SHA256SUMS -D "$d" && scripts/brew-formula.sh vX.Y.Z "$d/SHA256SUMS" > memorai.rb`.
    Users then get it with `brew upgrade`.
 
 The binaries are not signed: a `brew` install runs as is, a

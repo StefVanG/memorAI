@@ -3,13 +3,13 @@
 ## v0.2.0 — connect your agents without editing config
 
 - Install without Go: `brew install StefVanG/memorai/memorai`, or a prebuilt archive for macOS and Linux (arm64, amd64) with `SHA256SUMS` and an SBOM on each release. `memorai version` prints the build version.
-- `memorai connect` registers memorAI with Claude Code, Codex and Qwen Code. It shows a preview, asks before it writes, backs up every file it changes, and `--undo` removes only memorAI's own entries. It never writes into your repos.
+- `memorai connect` registers memorAI with Claude Code, Codex and Qwen Code. It shows a preview, asks before it writes, backs up every file it changes, and `--undo` removes only memorAI's own entries. It writes only to the agent tools' own config folders, never into your projects.
 - `connect` also installs a short `memorai` skill for each tool, so agents know when to call memorAI without being told. A skill you wrote yourself at that path is never overwritten.
 - `memorai connect --status` shows, per tool, whether it reached memorAI, whether a session received your repo's rules, whether the skill is installed, and which memorAI tools it called in the last 7 days.
-- The MCP server counts its tool calls per client, repo, tool and day: names and numbers only, never arguments or results, kept 90 days, local like everything else.
+- The MCP server counts its tool calls per client, repo, tool and day: names and numbers only, never arguments or results; days older than 90 are dropped at the next count; local like everything else.
 - `memorai init` asks which folders hold your repos and registers the repos it finds.
 - `memorai approve --edit` lets you correct a proposal before it is stored; your edit becomes your own record and can be undone.
-- Fixes: the session-start report counts as delivered only when it was written; shared-picture hints for agents outside briefed repos; undo of your own edit starts no cooldown.
+- Fixes: a session-start report that could not be read or written no longer counts as delivered; shared-picture hints for agents outside briefed repos; undo of your own edit starts no cooldown.
 
 ## v0.1.0 — first public release
 

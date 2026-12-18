@@ -102,14 +102,15 @@ brew install StefVanG/memorai/memorai
 memorai version
 ```
 
-Or download the archive for your system from the [latest release](https://github.com/StefVanG/memorAI/releases/latest) (macOS and Linux, arm64 and amd64), check it against `SHA256SUMS`, and put `memorai` on your PATH:
+Or download from the [latest release](https://github.com/StefVanG/memorAI/releases/latest) the archive for your system, `memorai_<version>_<os>_<arch>.tar.gz` (`darwin` or `linux`, `arm64` or `amd64`), and `SHA256SUMS`. In the download folder:
 
 ```sh
-shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf memorai_*_darwin_arm64.tar.gz
-mkdir -p ~/.local/bin && mv memorai ~/.local/bin/
-xattr -d com.apple.quarantine ~/.local/bin/memorai 2>/dev/null   # macOS: a browser download is quarantined; the binary is not signed
+f=memorai_0.2.0_darwin_arm64.tar.gz                  # the archive you downloaded
+grep " $f\$" SHA256SUMS | shasum -a 256 -c - &&
+  tar -xzf "$f" && mkdir -p ~/.local/bin && mv memorai ~/.local/bin/
 ```
+
+On macOS a browser download is quarantined (the binary is not signed); clear it once with `xattr -d com.apple.quarantine ~/.local/bin/memorai`.
 
 Or build it with Go 1.27.3 or newer:
 
