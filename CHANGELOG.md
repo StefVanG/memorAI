@@ -9,6 +9,7 @@
 - The MCP server counts its tool calls per client, repo, tool and day: names and numbers only, never arguments or results; days older than 90 are dropped at the next count; local like everything else.
 - `memorai init` asks which folders hold your repos and registers the repos it finds.
 - `memorai approve --edit` lets you correct a proposal before it is stored; your edit becomes your own record and can be undone.
+- The shared-picture tools take an optional `repo` (a checkout's absolute path) for files of another repo than the one the session started in, such as a nested repo; an untracked-file error now names the checkout it checked.
 - Fixes: a session-start report that could not be read or written no longer counts as delivered; shared-picture hints for agents outside briefed repos; undo of your own edit starts no cooldown.
 
 ## v0.1.0 — first public release

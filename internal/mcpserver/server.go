@@ -120,7 +120,8 @@ func Serve(home string) error {
 // resolves against that repo's identity,
 // the read scope of the recall tools and of the initialize
 // instructions is global plus that repo, and the picture tools read
-// and write that repo's picture from the checkout at workdir. A
+// and write that repo's picture from the checkout at workdir (a call
+// may name another checkout by its absolute path, pictureTarget). A
 // workdir outside every repo makes scope repo unavailable, makes the
 // recall scope global-only and makes the picture tools refuse (the
 // picture is per repo). The decision rule does not look at the repo:
@@ -229,12 +230,12 @@ func New(d *db.DB, home, workdir string) *mcp.Server {
 	}, briefHandler(d, scopes, serverRepo))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_picture",
-		Description: "Return the shared picture of this repo: the map of tracked files (filtered to the paths you name and their packages), then each current understanding section with its fresh/stale state, who wrote it and when, and its text. Call it at the start of a task with the files the task names: trust the fresh sections, re-read the stale files (listed) and every file you will edit. Sections are the agent's account of the code — they orient you, they are never evidence.",
-	}, pictureHandler(d, workdir, serverRepo))
+		Description: "Return the shared picture of this repo: the map of tracked files (filtered to the paths you name and their packages), then each current understanding section with its fresh/stale state, who wrote it and when, and its text. Call it at the start of a task with the files the task names: trust the fresh sections, re-read the stale files (listed) and every file you will edit. Sections are the agent's account of the code — they orient you, they are never evidence. Paths are relative to the repo the session started in; to read another repo's picture (a nested repo inside the start folder, say), give repo: that checkout's absolute path.",
+	}, pictureHandler(d, workdir, serverRepo, names))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_picture_update",
-		Description: "Write, update or retire this repo's understanding sections by title, for the code you read or changed in the task you just finished. Call it at the end of a task, in the same session, while the code is still in your context. Each section gives its title, the bound files, its text, and read — the bound files you actually read in this session (only those get a fresh hash). To retire a section, set retire and give a reason. The text passes the secret filter before storage; dropped spans and unknown Go identifiers are reported back.",
-	}, pictureUpdateHandler(d, workdir, serverRepo))
+		Description: "Write, update or retire this repo's understanding sections by title, for the code you read or changed in the task you just finished. Call it at the end of a task, in the same session, while the code is still in your context. Each section gives its title, the bound files, its text, and read — the bound files you actually read in this session (only those get a fresh hash). To retire a section, set retire and give a reason. The text passes the secret filter before storage; dropped spans and unknown Go identifiers are reported back. Bound paths are relative to the repo the session started in; when the files belong to another repo (a nested repo inside the start folder, say), give repo: that checkout's absolute path.",
+	}, pictureUpdateHandler(d, workdir, serverRepo, names))
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "memorai_edge",
 		Description: "State an edge between two repo files: up and down are <repo>:<path>[:<line>][#SETTING] (a whole-repo end <repo>: is a template edge only, needs a note, and is stated by the user only), relation is image, template or setting. said_by user stores the edge verified now (S1); said_by agent queues it for review (S3), approved only while the lines memorAI quoted at proposal time still hold — and never by the proposer.",
@@ -1107,6 +1108,7 @@ func briefHandler(d *db.DB, scopes []string, serverRepo string) mcp.ToolHandlerF
 // paths to filter the map and the sections to (nil = the whole repo).
 type pictureReadIn struct {
 	Paths []string `json:"paths,omitempty"`
+	Repo  string   `json:"repo,omitempty"`
 }
 
 // pictureHandler is the memorai_picture tool (spec §6): it renders
@@ -1114,15 +1116,13 @@ type pictureReadIn struct {
 // (filtered to paths when given), then each current section with its
 // fresh/stale state, provenance and text. Outside a repo it refuses:
 // the picture is per repo.
-func pictureHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerFor[pictureReadIn, any] {
+func pictureHandler(d *db.DB, workdir, serverRepo string, names map[string]string) mcp.ToolHandlerFor[pictureReadIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in pictureReadIn) (*mcp.CallToolResult, any, error) {
-		if !picture.InRepo(workdir) {
-			return nil, nil, picture.ErrNotInRepo
+		dir, repo, err := pictureTarget(workdir, serverRepo, in.Repo, names)
+		if err != nil {
+			return nil, nil, err
 		}
-		if serverRepo == "" {
-			return nil, nil, picture.ErrNoCommit
-		}
-		text, err := picture.RenderPicture(d, workdir, serverRepo, in.Paths)
+		text, err := picture.RenderPicture(d, dir, repo, in.Paths)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1135,6 +1135,7 @@ func pictureHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerFor[pic
 // picture update reads from stdin.
 type pictureUpdateIn struct {
 	Sections []picture.SectionInput `json:"sections"`
+	Repo     string                 `json:"repo,omitempty"`
 }
 
 // pictureUpdateHandler is the memorai_picture_update tool (spec §4,
@@ -1142,20 +1143,52 @@ type pictureUpdateIn struct {
 // all-or-nothing write, with the client's name as the writer, and
 // reports what it did, the secret spans dropped, and the identifier
 // warnings. Outside a repo it refuses: the picture is per repo.
-func pictureUpdateHandler(d *db.DB, workdir, serverRepo string) mcp.ToolHandlerFor[pictureUpdateIn, any] {
+func pictureUpdateHandler(d *db.DB, workdir, serverRepo string, names map[string]string) mcp.ToolHandlerFor[pictureUpdateIn, any] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in pictureUpdateIn) (*mcp.CallToolResult, any, error) {
-		if !picture.InRepo(workdir) {
-			return nil, nil, picture.ErrNotInRepo
+		dir, repo, err := pictureTarget(workdir, serverRepo, in.Repo, names)
+		if err != nil {
+			return nil, nil, err
 		}
-		if serverRepo == "" {
-			return nil, nil, picture.ErrNoCommit
-		}
-		rep, err := picture.Update(d, workdir, serverRepo, clientName(req), in.Sections, time.Now())
+		rep, err := picture.Update(d, dir, repo, clientName(req), in.Sections, time.Now())
 		if err != nil {
 			return nil, nil, err
 		}
 		return textResult(picture.RenderUpdateReport(rep)), nil, nil
 	}
+}
+
+// pictureTarget returns the checkout and the repo identity the
+// picture tools work on. Without repo it is the session's own: the
+// checkout at workdir and the identity resolved at start-up. repo is
+// for the rare files of another repo: the server's workdir is fixed
+// when the session starts, so an agent that cd's into a nested repo
+// (its own .git inside the start folder, ignored by the parent) still
+// reaches the parent, whose tracked files do not hold the nested
+// one's. repo must be absolute — a relative one would resolve against
+// the server's workdir, not the agent's shell — and inside a checkout
+// with a commit; its identity uses the same repo_names as the
+// session's.
+func pictureTarget(workdir, serverRepo, repo string, names map[string]string) (dir, id string, err error) {
+	if repo == "" {
+		if !picture.InRepo(workdir) {
+			return "", "", picture.ErrNotInRepo
+		}
+		if serverRepo == "" {
+			return "", "", picture.ErrNoCommit
+		}
+		return workdir, serverRepo, nil
+	}
+	if !filepath.IsAbs(repo) {
+		return "", "", fmt.Errorf("memorai: repo must be an absolute path, got %q", secrets.Redact(repo))
+	}
+	if !picture.InRepo(repo) {
+		return "", "", fmt.Errorf("memorai: repo %s is not a git checkout", secrets.Redact(repo))
+	}
+	id, err = repos.Identity(repo, names)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %s", picture.ErrNoCommit, secrets.Redact(repo))
+	}
+	return repo, id, nil
 }
 
 // edgeIn is the input of memorai_edge: two ends in the CLI's form

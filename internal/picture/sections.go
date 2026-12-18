@@ -387,9 +387,10 @@ func currentStored(tx *sql.Tx, repo, title string) (storedSection, error) {
 
 // checkBoundPath validates a bound path against the Global
 // Constraints and returns it cleaned: repo-relative, no "..", a
-// tracked file of this checkout, openable without following
+// tracked file of the checkout at top, openable without following
 // symlinks (O_NOFOLLOW, regular file only). Every error names the
-// path as given.
+// path as given; the untracked one also names the checkout, so an
+// agent working in another repo than the session's sees why.
 func checkBoundPath(m RepoMap, top, p string) (string, error) {
 	cleaned := filepath.Clean(p)
 	switch {
@@ -399,7 +400,7 @@ func checkBoundPath(m RepoMap, top, p string) (string, error) {
 		return "", fmt.Errorf("memorai: bound path %s escapes the repo", p)
 	}
 	if !m.Has(cleaned) {
-		return "", fmt.Errorf("memorai: bound path %s is not a tracked file of this checkout", p)
+		return "", fmt.Errorf("memorai: bound path %s is not a tracked file of the checkout %s", p, top)
 	}
 	f, err := openInRepo(top, cleaned)
 	if err != nil {

@@ -1749,6 +1749,74 @@ func TestPictureToolsWithoutCommit(t *testing.T) {
 	}
 }
 
+// TestPictureToolsOtherRepo: a session started in a parent repo that
+// ignores its subfolders (/*/), each one its own repo. Without repo
+// the picture tools keep the session's repo, so a nested repo's file
+// is refused with an error naming the parent checkout; with repo set
+// to the nested checkout's absolute path the update stores the
+// section for the nested repo and the read shows it, while the
+// session's own picture stays without it. A relative repo and a
+// folder outside every checkout are refused.
+func TestPictureToolsOtherRepo(t *testing.T) {
+	home, _, d := newEnv(t)
+	parent := filepath.Join(t.TempDir(), "sites")
+	newRepo(t, parent, map[string]string{".gitignore": "/*/\n", "README.md": "sites\n"})
+	nested := filepath.Join(parent, "site-core")
+	newRepo(t, nested, map[string]string{"lib/tag-config.mjs": "export default {}\n"})
+	cs, ctx := connectAs(t, home, parent, "test", d)
+
+	section := []map[string]any{{
+		"title": "tag config", "text": "the tag config of site-core",
+		"files": []string{"lib/tag-config.mjs"}, "read": []string{"lib/tag-config.mjs"},
+	}}
+
+	// Without repo: the session's repo (the parent), whose error names it.
+	parentTop, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	text, isErr := callTool(t, ctx, cs, "memorai_picture_update", map[string]any{"sections": section})
+	if !isErr {
+		t.Fatalf("update of a nested repo's file without repo succeeded: %s", text)
+	}
+	if !strings.Contains(text, "not a tracked file of the checkout "+parentTop) {
+		t.Fatalf("update without repo = %q, want the error naming the checkout %s", text, parentTop)
+	}
+
+	// With repo: stored for the nested repo.
+	text, isErr = callTool(t, ctx, cs, "memorai_picture_update", map[string]any{"sections": section, "repo": nested})
+	if isErr || !strings.Contains(text, "written: 1") {
+		t.Fatalf("update with repo = %q (error %v), want written: 1", text, isErr)
+	}
+	text, isErr = callTool(t, ctx, cs, "memorai_picture", map[string]any{"repo": nested})
+	if isErr || !strings.Contains(text, "## tag config") || !strings.Contains(text, "fresh") {
+		t.Fatalf("picture with repo = %q (error %v), want the fresh section", text, isErr)
+	}
+	text, isErr = callTool(t, ctx, cs, "memorai_picture", nil)
+	if isErr {
+		t.Fatalf("picture without repo failed: %s", text)
+	}
+	if strings.Contains(text, "## tag config") {
+		t.Fatalf("the session's own picture carries the nested repo's section:\n%s", text)
+	}
+
+	// A relative repo and a folder outside every checkout are refused.
+	for _, bad := range []struct{ repo, want string }{
+		{"site-core", "absolute"},
+		{t.TempDir(), "not a git checkout"},
+	} {
+		for tool, args := range map[string]map[string]any{
+			"memorai_picture":        {"repo": bad.repo},
+			"memorai_picture_update": {"sections": section, "repo": bad.repo},
+		} {
+			text, isErr := callTool(t, ctx, cs, tool, args)
+			if !isErr || !strings.Contains(text, bad.want) {
+				t.Fatalf("%s with repo %q = %q (error %v), want an error with %q", tool, bad.repo, text, isErr, bad.want)
+			}
+		}
+	}
+}
+
 // TestEdgeTool: memorai_edge states the user's edge — stored
 // verified, S1, shown by the CLI's edge list — and queues the
 // agent's: an open review item with the quotes memorAI took from

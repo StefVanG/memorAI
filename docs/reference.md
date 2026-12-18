@@ -873,17 +873,25 @@ piling up. Sections are superseded, never deleted.
 
 **The tools.** Agents get and give the picture through two MCP tools:
 
-- `memorai_picture` (input `{paths?}`): the map — filtered to the
+- `memorai_picture` (input `{paths?, repo?}`): the map — filtered to the
   paths you name and their packages — then each current section with
   its fresh/stale state, provenance and text. Call it at the start of
   a task with the files the task names; trust the fresh sections,
   re-read the stale files and every file you will edit.
 - `memorai_picture_update` (input `{sections: [{title, text, files,
-  read, retire?, reason?}]}`): write, update or retire sections by
+  read, retire?, reason?}], repo?}`): write, update or retire sections by
   title. Call it at the end of a task, for the code read or changed
   in it; `read` lists only the bound files read in this session. The
   text passes the secret filter before storage; dropped spans and
   unknown Go identifiers are reported back.
+
+Both tools work on the repo the session started in. The MCP server
+picks that repo once, at start-up, so an agent that `cd`s into a
+nested repo (one with its own `.git` inside the start folder) still
+reaches the start folder's repo. For those files give `repo`: the
+nested checkout's absolute path. A relative path or a folder outside
+every checkout is refused, and an untracked bound path names the
+checkout it was checked against.
 
 The recall preamble names both calls (*At the start of a task call
 memorai_picture with the files it names, and at the end
