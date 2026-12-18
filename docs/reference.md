@@ -1539,4 +1539,32 @@ cp /path/to/memorai/scripts/pre-push .git/hooks/pre-push   # in the repo
 chmod +x .git/hooks/pre-push
 ```
 
-License: AGPL-3.0 (see `LICENSE` and `NOTICE`).
+## Releasing (maintainers)
+
+A version tag builds the release; nothing is published by itself.
+
+1. Add a `## vX.Y.Z` section to `CHANGELOG.md` and push it to `main`.
+   The release workflow refuses a tag without its section
+   (`scripts/release-notes.sh <tag> CHANGELOG.md` shows what it
+   will use).
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`. A tag
+   with a dash (`v0.3.0-rc.1`) becomes a prerelease.
+3. `.github/workflows/release.yml` runs the gate, builds the four
+   static binaries (`CGO_ENABLED=0`; darwin and linux, arm64 and
+   amd64) with the tag as `memorai version`, and creates a **draft**
+   release holding `memorai_<ver>_<os>_<arch>.tar.gz`, `SHA256SUMS`
+   and `sbom.cdx.json`.
+4. Check the draft (download an archive, `shasum -a 256 -c
+   SHA256SUMS --ignore-missing`, run `memorai version`), then
+   publish it on GitHub.
+5. Write the formula from the published sums and push it to the
+   tap repository `StefVanG/homebrew-memorai` as
+   `Formula/memorai.rb`:
+   `gh release download vX.Y.Z -p SHA256SUMS && scripts/brew-formula.sh vX.Y.Z SHA256SUMS > memorai.rb`.
+   Users then get it with `brew upgrade`.
+
+The binaries are not signed: a `brew` install runs as is, a
+browser download on macOS needs `xattr -d com.apple.quarantine`
+(see the README).
+
+License: AGPL-3.0-or-later (see `LICENSE` and `NOTICE`).

@@ -6,7 +6,7 @@
 <p align="center"><b><i>You only say it once!</i></b><br><b>Local memory for coding agents that you govern</b><br>Claude Code, Codex and Qwen Code share one reviewed memory. One Go binary, offline core.</p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue" alt="License: AGPL-3.0-or-later"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/go-1.27.3%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27.3+"></a>
   <a href="https://github.com/StefVanG/memorAI/actions/workflows/ci.yml"><img src="https://github.com/StefVanG/memorAI/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/StefVanG/memorAI/tags"><img src="https://img.shields.io/github/v/tag/StefVanG/memorAI?label=release" alt="Release"></a>
@@ -95,7 +95,23 @@ flowchart LR
 
 ## Install
 
-With Go 1.27.3 or newer:
+With Homebrew (macOS or Linux):
+
+```sh
+brew install StefVanG/memorai/memorai
+memorai version
+```
+
+Or download the archive for your system from the [latest release](https://github.com/StefVanG/memorAI/releases/latest) (macOS and Linux, arm64 and amd64), check it against `SHA256SUMS`, and put `memorai` on your PATH:
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf memorai_*_darwin_arm64.tar.gz
+mkdir -p ~/.local/bin && mv memorai ~/.local/bin/
+xattr -d com.apple.quarantine ~/.local/bin/memorai 2>/dev/null   # macOS: a browser download is quarantined; the binary is not signed
+```
+
+Or build it with Go 1.27.3 or newer:
 
 ```sh
 git clone https://github.com/StefVanG/memorAI && cd memorAI
@@ -210,4 +226,4 @@ memorAI stands on these open-source libraries:
 
 ## License
 
-AGPL-3.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+AGPL-3.0-or-later. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

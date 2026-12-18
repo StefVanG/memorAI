@@ -19,4 +19,4 @@ go test ./... -race
 
 ## License
 
-By contributing you agree that your contribution is licensed under the AGPL-3.0, like the rest of the project.
+By contributing you agree that your contribution is licensed under the AGPL-3.0-or-later, like the rest of the project.
