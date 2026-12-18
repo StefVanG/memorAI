@@ -174,6 +174,7 @@ memorai impact <path[#SETTING]|repo:path[:line][#SETTING]|repo>
 memorai backup <file>
 memorai restore <file> [--force]
 memorai restore --check
+memorai version
 ```
 
 - `fact set` stores the value (superseding any previous one) and
@@ -654,6 +655,11 @@ memorai restore --check
   machine change, in one command. It never demotes: a fact re-verified
   on the new machine stays verified through every later
   `restore --check`.
+- `version` (also `--version`) prints the build version —
+  `memorai <version>` — and exits 0: the release binaries print
+  their tag (`memorai v0.2.0`), a `go install` build prints its
+  version, a source build prints `dev`. It needs no initialized
+  home and creates nothing.
 
 ## Writing memory
 

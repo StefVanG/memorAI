@@ -143,6 +143,9 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runBackup(rest, stdout, stderr)
 	case "restore":
 		return runRestore(rest, stdout, stderr)
+	case "version", "--version":
+		fmt.Fprintf(stdout, "memorai %s\n", Version)
+		return 0
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -297,6 +300,7 @@ Usage:
   memorai backup <file>
   memorai restore <file> [--force]
   memorai restore --check
+  memorai version
 `)
 }
 
@@ -2485,6 +2489,13 @@ func runLedger(rest []string, stdout, stderr io.Writer, now time.Time) int {
 	}
 	return 0
 }
+
+// Version is the build version the version command prints. The main
+// command resolves it — the ldflags variable of internal/mcpserver
+// first, then the build info — and assigns it here: this package
+// cannot import internal/mcpserver directly (the import would cycle
+// — mcpserver calls SessionStart).
+var Version = "dev"
 
 // RunMCP runs the MCP server on stdin/stdout for the data home home.
 // It is set by the main command: this package cannot import
