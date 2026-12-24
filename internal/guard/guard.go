@@ -323,9 +323,7 @@ func isBinary(data []byte) bool {
 // that commit would transfer; for a tag, the tag object itself.
 func catObject(repo, typ, id string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", repo}, "cat-file", typ, id)...)
-	// No lazy fetch: in a partial clone a missing object is an error
-	// (the guard fails closed), never a fetch from the remote.
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1")
+	cmd.Env = guardLocalEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("memorai: guard: git cat-file %s: %v", typ, err)
@@ -405,11 +403,19 @@ func ObjectType(repo, id string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// gitOutput runs git in dir with the system config disabled and
+// guardLocalEnv is the environment of the guard's local reads: no
+// system config, and no lazy fetch — in a partial clone a missing
+// object is an error (the guard fails closed), never a fetch from the
+// remote (git 2.45+; older git ignores the setting).
+func guardLocalEnv() []string {
+	return append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1")
+}
+
+// gitOutput runs git in dir with the local-read environment and
 // returns its stdout.
 func gitOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = guardLocalEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("memorai: guard: git %s: %v (is %s a git repository?)",
@@ -435,10 +441,10 @@ func gitDestOutput(dir string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// gitExit runs git in dir with the system config disabled and reports
+// gitExit runs git in dir with the local-read environment and reports
 // whether it succeeded.
 func gitExit(dir string, args ...string) error {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = guardLocalEnv()
 	return cmd.Run()
 }

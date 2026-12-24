@@ -461,7 +461,7 @@ func GitEnv() []string {
 		"GIT_OPTIONAL_LOCKS=0",
 		// Never fetch a missing object from a partial clone's
 		// promisor remote: memorAI's git runs are read-only and
-		// local. shortcut: git 2.44+ only; older git ignores it,
+		// local. shortcut: git 2.45+ only; older git ignores it,
 		// and no version gate is built for that rare setup
 		// (SECURITY.md says so).
 		"GIT_NO_LAZY_FETCH=1",

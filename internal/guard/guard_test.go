@@ -436,3 +436,34 @@ func TestRemoteShasErrorOmitsURL(t *testing.T) {
 		t.Fatalf("the error echoes the destination URL: %v", err)
 	}
 }
+
+// TestObjectPresentNoLazyFetch: the guard's local reads never fetch.
+// In a partial clone a filtered blob is reported absent and stays
+// absent: the presence check did not pull it from the remote.
+func TestObjectPresentNoLazyFetch(t *testing.T) {
+	setTestIdentity(t)
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	if err := os.MkdirAll(origin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(origin, "big.txt"), []byte("a blob the clone leaves out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "add", "-A")
+	runGit(t, origin, "commit", "-q", "-m", "initial")
+	runGit(t, origin, "config", "uploadpack.allowFilter", "true")
+	blob := strings.TrimSpace(mustGit(t, origin, "rev-parse", "HEAD:big.txt"))
+	clone := filepath.Join(root, "clone")
+	runGit(t, root, "clone", "-q", "--no-checkout", "--filter=blob:none", "file://"+origin, clone)
+
+	if guard.ObjectPresent(clone, blob) {
+		t.Fatalf("ObjectPresent found the filtered blob: it was fetched")
+	}
+	check := exec.Command("git", "-C", clone, "cat-file", "-e", blob)
+	check.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1")
+	if err := check.Run(); err == nil {
+		t.Fatalf("the filtered blob is in the clone after the check: it was fetched")
+	}
+}
