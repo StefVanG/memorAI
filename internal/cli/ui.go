@@ -1,0 +1,466 @@
+// ui.go implements the memorai ui command: a local web page with
+// the Review and Memory areas (v1 plan C, tasks 3–4), on the same
+// data and Go operations as the CLI. The page listens on 127.0.0.1
+// on a random port, is entered through a one-time link, and stops on
+// Ctrl-C, on the page's Quit button, or after 15 minutes without a
+// request. It has no JavaScript, no file of its own and no network
+// asset: the templates and the stylesheet are embedded, and every
+// request the page makes stays on the loopback.
+package cli
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/StefVanG/memorai/internal/db"
+	"github.com/StefVanG/memorai/internal/store"
+)
+
+// uiCookieName is the page's session cookie.
+const uiCookieName = "memorai_ui"
+
+// uiIdle is the page's idle window: after this long without a
+// request the server stops (runUI's ticker checks it).
+const uiIdle = 15 * time.Minute
+
+// uiIdleCheck is the ticker period for the idle check: short enough
+// that a stop is felt, long enough that it never spins.
+const uiIdleCheck = 30 * time.Second
+
+// uiPostMax is the largest form body the page reads: a form past it
+// is refused by the lock, never parsed.
+const uiPostMax = 1 << 20 // 1 MiB
+
+// uiShutdown is the grace a stopping server gets to finish its
+// in-flight requests.
+const uiShutdown = 5 * time.Second
+
+// assets holds the page's templates and the stylesheet: embedded, so
+// the binary is the page's only file and its only transport is the
+// loopback (spec: no CDN asset, nothing of its own stored).
+//
+//go:embed uiassets
+var assets embed.FS
+
+// The page's templates parse into a set per render (the layout plus
+// the page being served: a page defines the layout's content
+// block). A syntax error in any of them is a build error, not a
+// runtime one: they are all parsed once at start, so the failure is
+// loud before the first request, not a 500 on the first page view.
+func init() { parseUITemplates() }
+
+func parseUITemplates() *template.Template {
+	t, err := template.ParseFS(assets, "uiassets/*.tmpl")
+	if err != nil {
+		panic("memorai: parse the ui templates: " + err.Error())
+	}
+	return t
+}
+
+// uiOpen opens url in the system's browser: macOS's open, Linux's
+// xdg-open, nothing on the other platforms (the link is already
+// printed there). Tests replace it.
+var uiOpen = func(url string) error {
+	var name string
+	switch runtime.GOOS {
+	case "darwin":
+		name = "open"
+	case "linux":
+		name = "xdg-open"
+	}
+	if name == "" {
+		return nil
+	}
+	cmd := exec.Command(name, url)
+	// The opener's own output is not the user's: a failure is
+	// reported by the caller as one line, not a browser error.
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Start()
+}
+
+// uiServer is the page's state: the store it serves, the origin it
+// locks to, and the three values that keep strangers out. The key
+// opens the door once, the session is the door held open, the csrf
+// stamp proves a form is the page's own.
+type uiServer struct {
+	d      *db.DB
+	home   string
+	origin string // the address the page answers for, with the scheme
+	host   string // the origin without the scheme: the only Host the locks accept
+
+	key     string // the one-time link's k: 32 random bytes, hex
+	session string // the cookie's value: 32 random bytes, hex
+	csrf    string // the forms' token: 32 random bytes, hex
+
+	mu      sync.Mutex
+	keyUsed bool
+	last    time.Time // the last request: the idle window's zero
+
+	now  func() time.Time
+	quit chan struct{} // the /quit POST fires it; runUI stops on it
+}
+
+// newUIServer builds the page's server for origin: it draws the
+// one-time key, the session value and the csrf token, each 32 bytes
+// from crypto/rand in hex, so no one can guess a door the page has
+// not printed.
+func newUIServer(d *db.DB, home, origin string, now func() time.Time) (*uiServer, error) {
+	key, err := uiToken()
+	if err != nil {
+		return nil, err
+	}
+	session, err := uiToken()
+	if err != nil {
+		return nil, err
+	}
+	csrf, err := uiToken()
+	if err != nil {
+		return nil, err
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &uiServer{
+		d:       d,
+		home:    home,
+		origin:  origin,
+		host:    strings.TrimPrefix(origin, "http://"),
+		key:     key,
+		session: session,
+		csrf:    csrf,
+		last:    now(),
+		now:     now,
+		quit:    make(chan struct{}, 1),
+	}, nil
+}
+
+// uiToken is a value the page never reuses: 32 bytes from
+// crypto/rand, hex.
+func uiToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("memorai: draw the ui token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// handler is the page's routes behind one wrapper: the locks run in
+// their order on every request, so a route added by a later task
+// cannot skip them. Any refusal is a one-line 403 — nothing past
+// the refused lock runs.
+func (s *uiServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleRoot)
+	mux.HandleFunc("/static/style.css", s.handleStatic)
+	mux.HandleFunc("/quit", s.handleQuit)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Every response carries the security headers, the
+		// refused ones as much as the rendered ones: the page
+		// must not leak, be embedded, be sniffed or cache
+		// anything, from anywhere but itself.
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+
+		// Lock 1: a Host that is not the page's own loopback
+		// name is a DNS-rebinding page — a foreign domain that
+		// resolves to 127.0.0.1 — or another machine entirely.
+		if r.Host != s.host {
+			s.forbid(w, "this page answers only for its loopback name: run memorai ui again")
+			return
+		}
+
+		// A request from the loopback is activity: it restarts
+		// the idle window.
+		s.touch()
+
+		// Lock 2: the one-time link: the only door, and it
+		// closes behind its opener (a second local user cannot
+		// reuse it).
+		if r.URL.Path == "/open" {
+			s.handleOpen(w, r)
+			return
+		}
+
+		// Lock 3: the session cookie: without it the request is
+		// another local user's browser.
+		if !s.hasSession(r) {
+			s.forbid(w, "this page needs its session: open the link memorai ui printed")
+			return
+		}
+
+		// Lock 4: a POST proves same-origin (a cross-site page
+		// cannot set the Origin) and carries the form's csrf
+		// token (a stale or forged form cannot). The body is
+		// capped before it is read.
+		if r.Method == http.MethodPost {
+			if r.Header.Get("Origin") != s.origin {
+				s.forbid(w, "this form comes from another origin: reload the page")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, uiPostMax)
+			if err := r.ParseForm(); err != nil {
+				s.forbid(w, "this form could not be read: reload the page")
+				return
+			}
+			if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(s.csrf)) != 1 {
+				s.forbid(w, "this form's stamp is stale: reload the page")
+				return
+			}
+		}
+
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// handleOpen is lock 2: the one-time link. A GET with the key while
+// it is unused marks it used, sets the session cookie and 303s to
+// the page; anything else — a used or a wrong key, a form — is the
+// same one-line 403, so the link never says which guess missed.
+func (s *uiServer) handleOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	k := r.URL.Query().Get("k")
+	s.mu.Lock()
+	fresh := !s.keyUsed && subtle.ConstantTimeCompare([]byte(k), []byte(s.key)) == 1
+	if fresh {
+		s.keyUsed = true
+	}
+	s.mu.Unlock()
+	if !fresh {
+		s.forbid(w, "this link was already used or is wrong: run memorai ui again")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     uiCookieName,
+		Value:    s.session,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// hasSession is lock 3: the request carries the server's session
+// value, compared in constant time.
+func (s *uiServer) hasSession(r *http.Request) bool {
+	c, err := r.Cookie(uiCookieName)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.session)) == 1
+}
+
+// touch records the request's time: the idle window's zero moves.
+func (s *uiServer) touch() {
+	s.mu.Lock()
+	s.last = s.now()
+	s.mu.Unlock()
+}
+
+// idle is runUI's ticker's check (every uiIdleCheck): true when the
+// whole idle window has passed since the last request, so the stop
+// is testable without a sleep.
+func (s *uiServer) idle() bool {
+	s.mu.Lock()
+	last := s.last
+	s.mu.Unlock()
+	return s.now().Sub(last) >= uiIdle
+}
+
+// handleRoot is the page's home: the layout with the two area links
+// (Review, Memory — the later tasks) and the Quit form.
+func (s *uiServer) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Path != "/" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	s.render(w, "root", nil)
+}
+
+// handleStatic serves the embedded stylesheet: the page's only
+// asset, from the binary, so it loads nothing from the network.
+func (s *uiServer) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b, err := assets.ReadFile("uiassets/style.css")
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	_, _ = w.Write(b)
+}
+
+// handleQuit is the page's stop button: a 303 back to the page and
+// the quit channel fired (non-blocking: a second Quit while
+// stopping is a no-op).
+func (s *uiServer) handleQuit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	select {
+	case s.quit <- struct{}{}:
+	default:
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// render executes the named page inside the layout: it parses the
+// layout and the page's template into one set (the page defines the
+// layout's content block), so every page shares the header, the
+// footer and the Quit form. The context always carries CSRF — every
+// form's token — and Data, the caller's page data, so no template
+// renders a form without its stamp.
+func (s *uiServer) render(w http.ResponseWriter, page string, data any) {
+	t, err := template.ParseFS(assets, "uiassets/layout.tmpl", "uiassets/"+page+".tmpl")
+	if err != nil {
+		// A page we name ourselves cannot be missing: a parse
+		// failure is our bug, not the user's.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, "render: %v\n", err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	ctx := map[string]any{"CSRF": s.csrf, "Data": data}
+	if err := t.ExecuteTemplate(w, "layout", ctx); err != nil {
+		// The headers went out; say so in the body, once.
+		fmt.Fprintf(w, "\nrender error: %v", err)
+	}
+}
+
+// forbid is a lock's refusal: a one-line text 403. Nothing past the
+// lock runs.
+func (s *uiServer) forbid(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	fmt.Fprintln(w, msg)
+}
+
+// runUI is memorai ui: it opens the store, listens on 127.0.0.1 on
+// a random port, prints the one-time link, opens a browser on it
+// (unless --no-open), and serves until SIGINT/SIGTERM, the page's
+// Quit button, or the idle window has fully passed (checked every
+// 30 s). Then it shuts the server down and exits 0.
+func runUI(rest []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("ui", stderr)
+	noOpen := fs.Bool("no-open", false, "print the link but do not open a browser")
+	pos, err := parseArgs(fs, rest)
+	if err != nil || len(pos) != 0 {
+		return usageErr(stderr, "usage: memorai ui [--no-open]")
+	}
+	home := store.Home()
+	d, err := openDB(home)
+	if err != nil {
+		// The same error the other commands give: the home
+		// must be initialized.
+		return fail(err, stderr)
+	}
+	defer d.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fail(err, stderr)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	origin := fmt.Sprintf("http://127.0.0.1:%d", port)
+	s, err := newUIServer(d, home, origin, time.Now)
+	if err != nil {
+		ln.Close()
+		return fail(err, stderr)
+	}
+	link := origin + "/open?k=" + s.key
+	fmt.Fprintf(stdout, "memorai ui: %s\n", link)
+	fmt.Fprintln(stdout, "(this link works once; Ctrl-C or Quit stops the page)")
+	if !*noOpen {
+		// A failed open is a line, not an error: the link is
+		// already printed and the page is reachable by hand.
+		if err := uiOpen(link); err != nil {
+			fmt.Fprintf(stdout, "could not open the browser: %v\n", err)
+		}
+	}
+	srv := &http.Server{Handler: s.handler()}
+	serveErr := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveErr <- err
+	}()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	ticker := time.NewTicker(uiIdleCheck)
+	defer ticker.Stop()
+	reason := ""
+loop:
+	for {
+		select {
+		case sig := <-sigCh:
+			// The only signals runUI watches: named the way the
+			// user sees them.
+			if sig == os.Interrupt {
+				reason = "stopped by Ctrl-C"
+			} else if sig == syscall.SIGTERM {
+				reason = "stopped by SIGTERM"
+			}
+		case <-s.quit:
+			reason = "stopped by the page's Quit button"
+		case err := <-serveErr:
+			if err != nil {
+				fmt.Fprintf(stderr, "memorai: serve: %v\n", unprefixed(err))
+				return 1
+			}
+			reason = "stopped: the server closed"
+		case <-ticker.C:
+			if s.idle() {
+				reason = "stopped after 15 minutes without a request"
+			}
+		}
+		if reason != "" {
+			break loop
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), uiShutdown)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		fmt.Fprintf(stderr, "memorai: shutdown: %v\n", unprefixed(err))
+		return 1
+	}
+	fmt.Fprintf(stdout, "memorai ui: %s\n", reason)
+	return 0
+}

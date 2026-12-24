@@ -143,6 +143,8 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 		return runBackup(rest, stdout, stderr)
 	case "restore":
 		return runRestore(rest, stdout, stderr)
+	case "ui":
+		return runUI(rest, stdout, stderr)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "memorai %s\n", Version)
 		return 0
@@ -300,6 +302,7 @@ Usage:
   memorai backup <file>
   memorai restore <file> [--force]
   memorai restore --check
+  memorai ui [--no-open]
   memorai version
 `)
 }

@@ -1,0 +1,29 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memorAI</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+<h1>memorAI</h1>
+<nav>
+<a href="/review">Review</a>
+<a href="/memory">Memory</a>
+</nav>
+</header>
+<main>
+{{block "content" .}}
+{{end}}
+</main>
+<footer>
+<form method="post" action="/quit">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button type="submit">Quit</button>
+</form>
+</footer>
+</body>
+</html>
+{{end}}

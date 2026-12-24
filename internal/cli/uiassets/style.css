@@ -1,0 +1,82 @@
+/* memorai ui's stylesheet: the page's only asset, embedded in the
+   binary. System font, one column, no network reference. */
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #1c1c1e;
+  background: #f5f5f4;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 24px;
+  padding: 16px 24px;
+  background: #ffffff;
+  border-bottom: 1px solid #d9d9d6;
+}
+
+h1 {
+  margin: 0;
+  font-size: 18px;
+}
+
+nav {
+  display: flex;
+  gap: 16px;
+}
+
+nav a {
+  color: #1c1c1e;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+nav a:hover {
+  text-decoration: underline;
+}
+
+main {
+  max-width: 760px;
+  margin: 24px auto;
+  padding: 0 24px;
+}
+
+footer {
+  max-width: 760px;
+  margin: 0 auto 32px;
+  padding: 0 24px;
+}
+
+form {
+  display: inline;
+}
+
+button {
+  font: inherit;
+  padding: 6px 14px;
+  border: 1px solid #d9d9d6;
+  border-radius: 6px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #ececea;
+}
+
+pre {
+  background: #ffffff;
+  border: 1px solid #d9d9d6;
+  border-radius: 6px;
+  padding: 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
