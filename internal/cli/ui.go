@@ -33,9 +33,6 @@ import (
 	"github.com/StefVanG/memorai/internal/store"
 )
 
-// uiCookieName is the page's session cookie.
-const uiCookieName = "memorai_ui"
-
 // uiIdle is the page's idle window: after this long without a
 // request the server stops (runUI's ticker checks it).
 const uiIdle = 15 * time.Minute
@@ -49,8 +46,10 @@ const uiIdleCheck = 30 * time.Second
 const uiPostMax = 1 << 20 // 1 MiB
 
 // uiShutdown is the grace a stopping server gets to finish its
-// in-flight requests.
-const uiShutdown = 2 * time.Second
+// in-flight requests: longer than the store's 5 s busy timeout, so a
+// decision being written when Quit is pressed still commits and
+// answers.
+const uiShutdown = 10 * time.Second
 
 // assets holds the page's templates and the stylesheet: embedded, so
 // the binary is the page's only file and its only transport is the
@@ -74,10 +73,13 @@ func parseUITemplates() *template.Template {
 	return t
 }
 
-// uiOpen opens url in the system's browser: macOS's open, Linux's
-// xdg-open, nothing on the other platforms (the link is already
-// printed there). Tests replace it.
-var uiOpen = func(url string) error {
+// uiOpen opens target — a file path, never the link — in the
+// system's browser: macOS's open, Linux's xdg-open, nothing on the
+// other platforms (the link is already printed there). The opener
+// is reaped in the background and a failure it reports is ignored
+// past its start: the printed link stays the way in. Tests replace
+// it.
+var uiOpen = func(target string) error {
 	var name string
 	switch runtime.GOOS {
 	case "darwin":
@@ -88,17 +90,63 @@ var uiOpen = func(url string) error {
 	if name == "" {
 		return nil
 	}
-	cmd := exec.Command(name, url)
+	cmd := exec.Command(name, target)
 	// The opener's own output is not the user's: a failure is
 	// reported by the caller as one line, not a browser error.
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reaped, so it does not linger as a zombie while the page runs.
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// uiOpenBrowser opens the one-time link in the browser without ever
+// putting it in a process's arguments — every account on the machine
+// can read those (ps, /proc) and could redeem the key first. The link
+// goes into a private file of the data home (0600, in the 0700 home)
+// that redirects to it, and the opener is handed the file's path. The
+// returned cleanup removes the file; a failure is one line on out,
+// never an error: the printed link stays the way in.
+func uiOpenBrowser(home, link string, out io.Writer) (cleanup func()) {
+	f, err := os.CreateTemp(home, "ui-open-*.html")
+	if err != nil {
+		fmt.Fprintf(out, "could not open the browser: %v\n", err)
+		return func() {}
+	}
+	path := f.Name()
+	cleanup = func() { _ = os.Remove(path) }
+	esc := template.HTMLEscapeString(link)
+	page := `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=` + esc +
+		`"><title>memorAI</title><p><a href="` + esc + `">Open memorAI</a></p>` + "\n"
+	if _, err := f.WriteString(page); err != nil {
+		f.Close()
+		cleanup()
+		fmt.Fprintf(out, "could not open the browser: %v\n", err)
+		return func() {}
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		fmt.Fprintf(out, "could not open the browser: %v\n", err)
+		return func() {}
+	}
+	if err := uiOpen(path); err != nil {
+		cleanup()
+		fmt.Fprintf(out, "could not open the browser: %v\n", err)
+		return func() {}
+	}
+	return cleanup
 }
 
 // uiServer is the page's state: the store it serves, the origin it
 // locks to, and the three values that keep strangers out. The key
-// opens the door once, the session is the door held open, the csrf
+// opens the door once, the session is the door held open — a secret
+// path segment, not a cookie: a browser sends a 127.0.0.1 cookie to
+// every port of 127.0.0.1, so another loopback service the user
+// visits would receive it (and a second memorai ui would overwrite
+// it), while a path goes only where its links point — and the csrf
 // stamp proves a form is the page's own.
 type uiServer struct {
 	d      *db.DB
@@ -107,12 +155,14 @@ type uiServer struct {
 	host   string // the origin without the scheme: the only Host the locks accept
 
 	key     string // the one-time link's k: 32 random bytes, hex
-	session string // the cookie's value: 32 random bytes, hex
+	session string // the secret path segment: 32 random bytes, hex
+	base    string // "/s/<session>": every page and link lives under it
 	csrf    string // the forms' token: 32 random bytes, hex
 
 	mu      sync.Mutex
 	keyUsed bool
 	last    time.Time // the last request: the idle window's zero
+	conns   map[net.Conn]http.ConnState
 
 	now  func() time.Time
 	quit chan struct{} // the /quit POST fires it; runUI stops on it
@@ -145,10 +195,12 @@ func newUIServer(d *db.DB, home, origin string, now func() time.Time) (*uiServer
 		host:    strings.TrimPrefix(origin, "http://"),
 		key:     key,
 		session: session,
+		base:    "/s/" + session,
 		csrf:    csrf,
 		last:    now(),
 		now:     now,
 		quit:    make(chan struct{}, 1),
+		conns:   map[net.Conn]http.ConnState{},
 	}, nil
 }
 
@@ -208,10 +260,6 @@ func (s *uiServer) handler() http.Handler {
 			return
 		}
 
-		// A request from the loopback is activity: it restarts
-		// the idle window.
-		s.touch()
-
 		// Lock 2: the one-time link: the only door, and it
 		// closes behind its opener (a second local user cannot
 		// reuse it).
@@ -220,12 +268,19 @@ func (s *uiServer) handler() http.Handler {
 			return
 		}
 
-		// Lock 3: the session cookie: without it the request is
-		// another local user's browser.
-		if !s.hasSession(r) {
+		// Lock 3: the session's secret path: without it the request
+		// is another local user's browser, or a page that guessed a
+		// route. The route is what follows the session segment.
+		rest, ok := s.sessionPath(r.URL.Path)
+		if !ok {
 			s.forbid(w, "this page needs its session: open the link memorai ui printed")
 			return
 		}
+		r.URL.Path, r.URL.RawPath = rest, ""
+
+		// Only an admitted request is activity: a refused one must
+		// not keep the page — and the store it holds open — alive.
+		s.touch()
 
 		// Lock 4: a POST proves same-origin (a cross-site page
 		// cannot set the Origin) and carries the form's csrf
@@ -272,24 +327,50 @@ func (s *uiServer) handleOpen(w http.ResponseWriter, r *http.Request) {
 		s.forbid(w, "this link was already used or is wrong: run memorai ui again")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     uiCookieName,
-		Value:    s.session,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	s.touch()
+	http.Redirect(w, r, s.base+"/", http.StatusSeeOther)
 }
 
-// hasSession is lock 3: the request carries the server's session
-// value, compared in constant time.
-func (s *uiServer) hasSession(r *http.Request) bool {
-	c, err := r.Cookie(uiCookieName)
-	if err != nil {
-		return false
+// sessionPath is lock 3: path is "/s/<session>" or "/s/<session>/…"
+// with the server's session, compared in constant time; rest is the
+// route after it ("/" for the bare session path).
+func (s *uiServer) sessionPath(path string) (rest string, ok bool) {
+	after, found := strings.CutPrefix(path, "/s/")
+	if !found {
+		return "", false
 	}
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.session)) == 1
+	seg, tail, _ := strings.Cut(after, "/")
+	if subtle.ConstantTimeCompare([]byte(seg), []byte(s.session)) != 1 {
+		return "", false
+	}
+	return "/" + tail, true
+}
+
+// trackConn is the server's ConnState hook: it keeps each open
+// connection's state, so a stop can close the ones carrying no
+// request.
+func (s *uiServer) trackConn(c net.Conn, st http.ConnState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st == http.StateClosed || st == http.StateHijacked {
+		delete(s.conns, c)
+		return
+	}
+	s.conns[c] = st
+}
+
+// closeSpareConns closes the connections that carry no request: a
+// browser keeps one open in reserve, and Shutdown would count it idle
+// only after about 5 s (seen in a real browser run after Quit,
+// 2026-12-24). The connections serving a request are left to finish.
+func (s *uiServer) closeSpareConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c, st := range s.conns {
+		if st == http.StateNew || st == http.StateIdle {
+			_ = c.Close()
+		}
+	}
 }
 
 // touch records the request's time: the idle window's zero moves.
@@ -378,7 +459,7 @@ func (s *uiServer) render(w http.ResponseWriter, page string, data any) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	ctx := map[string]any{"CSRF": s.csrf, "Data": data}
+	ctx := map[string]any{"CSRF": s.csrf, "Base": s.base, "Data": data}
 	if err := t.ExecuteTemplate(w, "layout", ctx); err != nil {
 		// The headers went out; say so in the body, once.
 		fmt.Fprintf(w, "\nrender error: %v", err)
@@ -429,12 +510,12 @@ func runUI(rest []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "(this link works once; Ctrl-C or Quit stops the page)")
 	if !*noOpen {
 		// A failed open is a line, not an error: the link is
-		// already printed and the page is reachable by hand.
-		if err := uiOpen(link); err != nil {
-			fmt.Fprintf(stdout, "could not open the browser: %v\n", err)
-		}
+		// already printed and the page is reachable by hand. The
+		// redirect file lives until the page stops (the browser may
+		// read it a moment after the opener returns).
+		defer uiOpenBrowser(home, link, stdout)()
 	}
-	srv := &http.Server{Handler: s.handler()}
+	srv := &http.Server{Handler: s.handler(), ConnState: s.trackConn}
 	serveErr := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)
@@ -479,14 +560,31 @@ loop:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), uiShutdown)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		// A browser keeps a spare connection open with no request
-		// on it; Shutdown counts it idle only after about 5 s, so
-		// past the grace the connections still open are closed: the
-		// page's requests are local and long finished (seen in a
-		// real browser run after Quit, 2026-12-24).
-		if !errors.Is(err, context.DeadlineExceeded) {
-			fmt.Fprintf(stderr, "memorai: shutdown: %v\n", unprefixed(err))
+	// Shutdown stops new connections and waits for the requests in
+	// flight; the browser's spare connections are closed at once.
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- srv.Shutdown(ctx) }()
+	// The sweep repeats until Shutdown returns: a spare connection
+	// opened while the listener was closing is caught on the next
+	// pass instead of holding the stop for 5 s.
+	sweep := time.NewTicker(100 * time.Millisecond)
+	defer sweep.Stop()
+	s.closeSpareConns()
+	var stopErr error
+wait:
+	for {
+		select {
+		case stopErr = <-shutdown:
+			break wait
+		case <-sweep.C:
+			s.closeSpareConns()
+		}
+	}
+	if stopErr != nil {
+		// Past the grace (a request stuck longer than the store's
+		// own timeout) the connections still open are closed.
+		if !errors.Is(stopErr, context.DeadlineExceeded) {
+			fmt.Fprintf(stderr, "memorai: shutdown: %v\n", unprefixed(stopErr))
 			return 1
 		}
 		if err := srv.Close(); err != nil {

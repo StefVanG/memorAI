@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>memorAI</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="{{$.Base}}/static/style.css">
 </head>
 <body>
 <header>
 <h1>memorAI</h1>
 <nav>
-<a href="/review">Review</a>
-<a href="/memory">Memory</a>
+<a href="{{$.Base}}/review">Review</a>
+<a href="{{$.Base}}/memory">Memory</a>
 </nav>
 </header>
 <main>
@@ -19,7 +19,7 @@
 {{end}}
 </main>
 <footer>
-<form method="post" action="/quit">
+<form method="post" action="{{$.Base}}/quit">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button type="submit">Quit</button>
 </form>

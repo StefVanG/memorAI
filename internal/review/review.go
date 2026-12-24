@@ -2157,7 +2157,9 @@ func DecidedByUser(d *db.DB, since time.Time) ([]Item, error) {
 			`EXISTS(SELECT 1 FROM undos WHERE undos.item_id = review_items.id) ` +
 			`FROM review_items ` +
 			`WHERE state IN ('approved','rejected') AND decided_by = 'user' ` +
-			`ORDER BY id DESC`)
+			// The last decision first: an older proposal decided
+			// later is the more recent thing the user did.
+			`ORDER BY decided_at DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("memorai: list user-decided review items: %w", err)
 	}

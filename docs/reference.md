@@ -1548,14 +1548,18 @@ written twice; a refused edit keeps your text in the box.
 - connected agents, the same lines as `memorai connect --status`.
 
 **Who can open it.** The page listens on `127.0.0.1` only, on a random
-port. The printed link works once: it sets a session cookie in that
-browser and is then spent, so another user on the machine, another
-browser or a copied link gets "403". A request that does not name
+port. The printed link works once: it takes that browser to the
+page's secret address and is then spent, so another user on the
+machine, another browser or a copied link gets "403". The session is
+that secret address, not a cookie (a browser would send a cookie to
+every other service on `127.0.0.1` too). A request that does not name
 the page's own loopback address is refused (a website cannot reach
 it through a name that resolves to your machine), every form carries
-a token, and a form posted from another site is refused. The page
-has no JavaScript and loads nothing from the network: its HTML and
-its stylesheet are inside the binary.
+a token, and a form posted from another site is refused. To open your
+browser, memorAI hands it a private file in the data home that leads
+to the link, never the link itself (other accounts can read a
+program's arguments). The page has no JavaScript and loads nothing
+from the network: its HTML and its stylesheet are inside the binary.
 
 **When it stops.** Ctrl-C, the Quit button, or 15 minutes without a
 request. While it runs it holds the store open like any other

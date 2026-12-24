@@ -677,3 +677,30 @@ func TestRootIDDeterministicWithTwoRoots(t *testing.T) {
 		t.Errorf("RootID = %s then %s, want a deterministic ID", got, again)
 	}
 }
+
+// TestGitEnvNoLazyFetch: memorAI's git runs are read-only and local.
+// In a partial clone a lookup of a missing object would fetch it from
+// the promisor remote (network, and a write into the checkout);
+// GitEnv turns that off, so the object stays missing.
+func TestGitEnvNoLazyFetch(t *testing.T) {
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin")
+	newRepo(t, origin, map[string]string{"big.txt": "a blob the clone leaves out\n"})
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	blob := git(t, origin, "rev-parse", "HEAD:big.txt")
+	clone := filepath.Join(root, "clone")
+	git(t, root, "clone", "--quiet", "--no-checkout", "--filter=blob:none", "file://"+origin, clone)
+
+	// The lookup under memorAI's environment: the blob is not here.
+	cmd := exec.Command("git", "-C", clone, "cat-file", "-e", blob)
+	cmd.Env = GitEnv()
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("cat-file -e found the filtered blob under GitEnv: it was fetched")
+	}
+	// And it is still not here afterwards: nothing was fetched.
+	check := exec.Command("git", "-C", clone, "cat-file", "-e", blob)
+	check.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1")
+	if err := check.Run(); err == nil {
+		t.Fatalf("the filtered blob is in the clone after the lookup: it was fetched")
+	}
+}

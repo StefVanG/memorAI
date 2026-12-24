@@ -7,6 +7,8 @@
 package cli
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"html/template"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/StefVanG/memorai/internal/db"
 	"github.com/StefVanG/memorai/internal/facts"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/review"
@@ -154,7 +157,7 @@ func TestUIApprove(t *testing.T) {
 		t.Fatalf("approve: %d, want 303: %s", rec.Code, rec.Body.String())
 	}
 	loc := rec.Header().Get("Location")
-	if !strings.HasPrefix(loc, "/review?") || !strings.Contains(loc, "done=approved") {
+	if !strings.HasPrefix(loc, s.base+"/review?") || !strings.Contains(loc, "done=approved") {
 		t.Errorf("approve: Location %q, want the tab with the flash line", loc)
 	}
 	it, err := review.GetByID(s.d, id)
@@ -292,7 +295,7 @@ func TestUIEditThenApprove(t *testing.T) {
 	// The edit is the user's own approval: Recent offers its undo,
 	// the same memorai undo <id> the CLI prints after approve --edit.
 	recent := uiRequest(t, s, http.MethodGet, "/review?tab=recent", "", uiCookie(s), "").Body.String()
-	if !strings.Contains(recent, `action="/review/undo"`) || !strings.Contains(recent, `value="`+id+`"`) {
+	if !strings.Contains(recent, `action="`+s.base+`/review/undo"`) || !strings.Contains(recent, `value="`+id+`"`) {
 		t.Fatalf("recent: no undo form for the edit %s:\n%s", id, recent)
 	}
 	// The edit reads as what it is: the proposal was replaced by the
@@ -411,5 +414,39 @@ func TestUIEscapesAgentText(t *testing.T) {
 		if strings.Contains(body, "<script>") {
 			t.Errorf("%s: the raw tag is in the body: %s", target, body)
 		}
+	}
+}
+
+// TestUIRedactsStoredSecrets: a store imported or edited by hand can
+// hold a secret the write gate never saw. The card shows the proposer
+// through the same redaction the CLI's lines use, and the edit page
+// refuses to put a proposal holding a secret into its text box.
+func TestUIRedactsStoredSecrets(t *testing.T) {
+	s, _ := newTestUIServer(t)
+	decision, _, _, _ := uiReviewSeed(t, s)
+	id := uiItemID(decision)
+	// A synthetic key, built at run time so no source line holds one.
+	key := "AKIA" + strings.Repeat("Q", 16)
+	if err := s.d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		_, err := tx.Exec(`UPDATE review_items SET proposer = ?, proposal = replace(proposal, 'modernc', ?) WHERE id = ?`,
+			"mcp:"+key, key, decision.ID)
+		return []db.Event{{Actor: "test", Op: "update", Table: "review_items", RecordID: strconv.FormatInt(decision.ID, 10)}}, err
+	}); err != nil {
+		t.Fatalf("plant the secret: %v", err)
+	}
+
+	for what, target := range map[string]string{
+		"the queue":     "/review",
+		"the edit page": "/item/" + id + "?edit=1",
+		"the details":   "/item/" + id,
+	} {
+		rec := uiRequest(t, s, http.MethodGet, target, "", uiCookie(s), "")
+		if strings.Contains(rec.Body.String(), key) {
+			t.Errorf("%s shows the stored secret: %s", what, rec.Body.String())
+		}
+	}
+	rec := uiRequest(t, s, http.MethodGet, "/item/"+id+"?edit=1", "", uiCookie(s), "")
+	if strings.Contains(rec.Body.String(), "<textarea") {
+		t.Errorf("the edit page offers a text box for a proposal holding a secret: %s", rec.Body.String())
 	}
 }

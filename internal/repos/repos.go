@@ -445,7 +445,9 @@ func cleanRemote(raw string) string {
 // the read-only guarantees — no system config (the machine's config
 // is not part of a read-only, bounded run), no credential prompt (a
 // prompt would hang the bound for nothing), no index locks (the
-// read-only runs must not touch the repo's working state). The
+// read-only runs must not touch the repo's working state), no lazy
+// fetch (a partial clone would fetch a missing object over the
+// network and write it into the repo). The
 // inherited environment is never part of it (Codex fix A.4): a
 // GIT_TRACE in the parent environment would make the run write into
 // a path the tool does not control, and nothing a read-only git run
@@ -457,6 +459,10 @@ func GitEnv() []string {
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
+		// Never fetch a missing object from a partial clone's
+		// promisor remote: memorAI's git runs are read-only and
+		// local (git 2.44+; older git ignores it).
+		"GIT_NO_LAZY_FETCH=1",
 	}
 }
 

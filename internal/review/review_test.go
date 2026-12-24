@@ -2853,3 +2853,30 @@ func TestDecidedByUser(t *testing.T) {
 		t.Fatalf("Undone = (%v, %v), want (false, false): no undos", got[0].Undone, got[1].Undone)
 	}
 }
+
+// TestDecidedByUserByDecisionTime: Recent lists what the user decided
+// last first — by the decision's time, not by when the item was
+// proposed: an older proposal decided later comes first.
+func TestDecidedByUserByDecisionTime(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	older := mustPropose(t, d, store.Config{}, "mcp", proposedFact("dbyu.first", "1", "the port"), now.Add(-3*time.Hour))
+	newer := mustPropose(t, d, store.Config{}, "mcp", proposedFact("dbyu.second", "2", "the port"), now.Add(-3*time.Hour))
+	if err := Approve(d, "user", "read it", newer.ID, now.Add(-2*time.Hour)); err != nil {
+		t.Fatalf("Approve (newer, first): %v", err)
+	}
+	if err := Approve(d, "user", "read it", older.ID, now.Add(-1*time.Hour)); err != nil {
+		t.Fatalf("Approve (older, last): %v", err)
+	}
+	got, err := DecidedByUser(d, now.Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("DecidedByUser: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != older.ID || got[1].ID != newer.ID {
+		ids := make([]int64, len(got))
+		for i := range got {
+			ids[i] = got[i].ID
+		}
+		t.Fatalf("DecidedByUser = %v, want [%d %d]: the last decision first", ids, older.ID, newer.ID)
+	}
+}

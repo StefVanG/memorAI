@@ -21,6 +21,7 @@ import (
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
+	"github.com/StefVanG/memorai/internal/secrets"
 )
 
 // errUnknownMemoryRepo is the 400 of /memory?repo=: the value is not
@@ -77,10 +78,11 @@ type uiMemoryData struct {
 // lines the CLI history commands print, and the refusal on an
 // unknown (or badly named) key.
 type uiRecordData struct {
-	Title   string
-	Render  string
-	History []string
-	Error   string
+	Title     string
+	Render    string
+	DecidedBy string
+	History   []string
+	Error     string
 }
 
 // memoryPageData is the /memory page's data for the repo value
@@ -179,10 +181,10 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 				v.Set("kind", a.Kind)
 				v.Set("key", a.Key)
 				v.Set("scope", a.Scope)
-				ans.Details = "/record?" + v.Encode()
+				ans.Details = s.base + "/record?" + v.Encode()
 			} else {
 				v.Set("key", a.Key)
-				ans.Details = "/fact?" + v.Encode()
+				ans.Details = s.base + "/fact?" + v.Encode()
 			}
 			data.Answers = append(data.Answers, ans)
 		}
@@ -205,9 +207,17 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 	// view's scopes, by the brief's one-line form of it — a global
 	// record is marked global, the repo's records repo; every other
 	// line (headers, counts, picture, drift) carries none.
-	marks := map[string]string{}
+	// The records are those of the report's own scopes — global only
+	// for "all", whose report is global-only. A line that a global and
+	// a repo record both render cannot be told apart by its text: it
+	// is marked global/repo, never one of them by chance.
+	sessionScopes := []string{"global"}
+	if repo != "all" {
+		sessionScopes = append(sessionScopes, "repo:"+repo)
+	}
+	marks := map[string]map[string]bool{}
 	for _, kind := range []string{"rule", "decision", "lesson"} {
-		cur, err := records.Current(s.d, kind, scopes)
+		cur, err := records.Current(s.d, kind, sessionScopes)
 		if err != nil {
 			return nil, err
 		}
@@ -216,12 +226,27 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 			if cur[i].Scope == "global" {
 				m = "global"
 			}
-			marks[recall.ShortLine(cur[i])] = m
+			l := recall.ShortLine(cur[i])
+			if marks[l] == nil {
+				marks[l] = map[string]bool{}
+			}
+			marks[l][m] = true
 		}
+	}
+	marker := func(l string) string {
+		switch m := marks[l]; {
+		case m["global"] && m["repo"]:
+			return "global/repo"
+		case m["global"]:
+			return "global"
+		case m["repo"]:
+			return "repo"
+		}
+		return ""
 	}
 	if sb.String() != "" {
 		for _, l := range strings.Split(strings.TrimRight(sb.String(), "\n"), "\n") {
-			data.Session = append(data.Session, uiSessionLine{Text: l, Marker: marks[l]})
+			data.Session = append(data.Session, uiSessionLine{Text: l, Marker: marker(l)})
 		}
 	}
 
@@ -291,13 +316,13 @@ func (s *uiServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 // row's fields, and for a decision or lesson its full chain, oldest
 // last (the "what was it before, and why did it change" lines
 // Render prints).
-func uiAnswerOf(d *db.DB, r *records.Record, f *facts.Fact) (recall.Answer, error) {
+func uiAnswerOf(d *db.DB, res *resolve.Resolver, r *records.Record, f *facts.Fact) (recall.Answer, error) {
 	a := recall.Answer{}
 	if r != nil {
 		a = recall.Answer{
 			Kind: r.Kind, Key: r.Key, Scope: r.Scope, Text: r.Text,
 			Status: r.Status, SourceClass: r.SourceClass, ValidFrom: r.ValidFrom,
-			Record: r,
+			Record: r, EvidenceStatus: uiEvidenceStatuses(res, r.Evidence),
 		}
 		if r.Kind == "decision" || r.Kind == "lesson" {
 			// The chain is the record's history, oldest last —
@@ -316,10 +341,24 @@ func uiAnswerOf(d *db.DB, r *records.Record, f *facts.Fact) (recall.Answer, erro
 		a = recall.Answer{
 			Kind: "fact", Key: f.Key, Scope: f.Scope, Text: f.Value,
 			Status: f.Status, SourceClass: f.SourceClass, ValidFrom: f.ValidFrom,
-			Fact: f,
+			Fact: f, EvidenceStatus: uiEvidenceStatuses(res, f.Evidence),
 		}
 	}
 	return a, nil
+}
+
+// uiEvidenceStatuses resolves each evidence the way the search does
+// (recall.Query with a resolver), so a source that changed or is gone
+// is marked on the details page as it is in the search.
+func uiEvidenceStatuses(res *resolve.Resolver, ev []facts.Evidence) []resolve.Status {
+	if len(ev) == 0 {
+		return nil
+	}
+	st := make([]resolve.Status, len(ev))
+	for i := range ev {
+		st[i] = res.Resolve(ev[i])
+	}
+	return st
 }
 
 // handleRecord is GET /record?kind=&key=&scope=: the current record
@@ -351,7 +390,12 @@ func (s *uiServer) handleRecord(w http.ResponseWriter, r *http.Request) {
 		s.renderStatus(w, "record", &uiRecordData{Title: kind + " " + key, Error: err.Error()}, status)
 		return
 	}
-	a, err := uiAnswerOf(s.d, &rec, nil)
+	res, err := resolve.NewResolver(s.d, s.home)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a, err := uiAnswerOf(s.d, res, &rec, nil)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -362,9 +406,10 @@ func (s *uiServer) handleRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, "record", &uiRecordData{
-		Title:   kind + " " + key,
-		Render:  recall.Render(a),
-		History: hist,
+		Title:     kind + " " + key,
+		Render:    recall.Render(a),
+		DecidedBy: secrets.Redact(rec.DecidedBy),
+		History:   hist,
 	})
 }
 
@@ -391,7 +436,12 @@ func (s *uiServer) handleFact(w http.ResponseWriter, r *http.Request) {
 		s.renderStatus(w, "record", &uiRecordData{Title: "fact " + key, Error: err.Error()}, status)
 		return
 	}
-	a, err := uiAnswerOf(s.d, nil, &f)
+	res, err := resolve.NewResolver(s.d, s.home)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a, err := uiAnswerOf(s.d, res, nil, &f)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

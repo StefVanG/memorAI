@@ -22,6 +22,7 @@ import (
 	"github.com/StefVanG/memorai/internal/recall"
 	"github.com/StefVanG/memorai/internal/records"
 	"github.com/StefVanG/memorai/internal/repos"
+	"github.com/StefVanG/memorai/internal/resolve"
 )
 
 // uiGit runs git in dir with the system config disabled.
@@ -216,7 +217,7 @@ func TestUIMemorySearch(t *testing.T) {
 	v.Set("scope", decision.Scope)
 	want := "/record?" + v.Encode()
 	// The href is HTML: the & of the query are &amp; on the page.
-	if !strings.Contains(body, `href="`+template.HTMLEscapeString(want)+`"`) {
+	if !strings.Contains(body, `href="`+template.HTMLEscapeString(s.base+want)+`"`) {
 		t.Errorf("the search: the details link is missing, want %s: %s", want, body)
 	}
 
@@ -319,5 +320,72 @@ func TestUIMemoryEscapes(t *testing.T) {
 		if want := template.HTMLEscapeString(text); !strings.Contains(body, want) {
 			t.Errorf("%s: the escaped text is missing, want %q: %s", what, want, body)
 		}
+	}
+}
+
+// TestUIMemoryMarkersSameLine: the markers come from the records the
+// report was built from. A global and a repo rule that render the
+// same line cannot be told apart by the text, so in the repo view the
+// line says global/repo, never one of them by chance; the all view's
+// report is global-only, so its line says global and nothing says
+// repo.
+func TestUIMemoryMarkersSameLine(t *testing.T) {
+	s, _ := newTestUIServer(t)
+	idA, _, _, rule, _ := uiMemorySeed(t, s)
+	twin := rule
+	twin.Scope = "repo:" + idA
+	if _, _, err := records.Add(s.d, "user", twin, uiReviewNow); err != nil {
+		t.Fatalf("store the twin rule: %v", err)
+	}
+
+	repoView := uiRequest(t, s, http.MethodGet, "/memory?repo="+idA, "", uiCookie(s), "").Body.String()
+	if !strings.Contains(repoView, `<span class="scope">global/repo</span>`) {
+		t.Errorf("the repo view: the twin line is not marked global/repo:\n%s", repoView)
+	}
+	allView := uiRequest(t, s, http.MethodGet, "/memory?repo=all", "", uiCookie(s), "").Body.String()
+	if strings.Contains(allView, `<span class="scope">repo</span>`) || strings.Contains(allView, `global/repo`) {
+		t.Errorf("the all view (global-only report) marks a line repo:\n%s", allView)
+	}
+	if !strings.Contains(allView, `<span class="scope">global</span>`) {
+		t.Errorf("the all view: the global rule is not marked global:\n%s", allView)
+	}
+}
+
+// TestUIRecordKeepsEvidenceState: the details page shows the record
+// the way the search shows it — the resolved state of each evidence
+// included (a source that changed since is marked) — and who decided
+// it.
+func TestUIRecordKeepsEvidenceState(t *testing.T) {
+	s, _ := newTestUIServer(t)
+	idA, _, _, _, _ := uiMemorySeed(t, s)
+	r := records.Record{Kind: "decision", Key: "ui.mem.port", Scope: "repo:" + idA,
+		Text: "8080", Question: "which port?", SourceClass: "S2", DecidedBy: "user",
+		Evidence: []facts.Evidence{{SourceClass: "S2", Kind: "repo_file", RepoID: idA, RelPath: "notes.txt",
+			Fingerprint: "sha256:" + strings.Repeat("0", 64), Summary: "the notes say so"}}}
+	if _, _, err := records.Add(s.d, "user", r, uiReviewNow); err != nil {
+		t.Fatalf("store the record: %v", err)
+	}
+	res, err := resolve.NewResolver(s.d, s.home)
+	if err != nil {
+		t.Fatalf("resolver: %v", err)
+	}
+	answers, err := recall.Query(s.d, "ui.mem.port", []string{"global", "repo:" + idA}, queryLimit, res)
+	if err != nil || len(answers) == 0 {
+		t.Fatalf("query: %v (%d answers)", err, len(answers))
+	}
+	want := recall.Render(answers[0])
+	if !strings.Contains(want, "[") {
+		t.Fatalf("the fixture's evidence is not marked by the search: %s", want)
+	}
+	v := url.Values{}
+	v.Set("kind", r.Kind)
+	v.Set("key", r.Key)
+	v.Set("scope", r.Scope)
+	body := uiRequest(t, s, http.MethodGet, "/record?"+v.Encode(), "", uiCookie(s), "").Body.String()
+	if !strings.Contains(body, template.HTMLEscapeString(want)) {
+		t.Errorf("the details page lost what the search shows:\nwant %s\n%s", want, body)
+	}
+	if !strings.Contains(body, "decided by: user") {
+		t.Errorf("the details page does not say who decided it:\n%s", body)
 	}
 }

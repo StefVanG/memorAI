@@ -20,6 +20,7 @@ import (
 
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/review"
+	"github.com/StefVanG/memorai/internal/secrets"
 	"github.com/StefVanG/memorai/internal/store"
 )
 
@@ -135,15 +136,15 @@ func (s *uiServer) reviewPageData(tab, done string) (*uiReviewData, error) {
 	switch tab {
 	case uiTabDecided:
 		for _, it := range decided {
-			cards = append(cards, uiCardOf(it, rs, now, false))
+			cards = append(cards, uiCardOf(it, rs, now, false, s.base))
 		}
 	case uiTabRecent:
 		for _, it := range recent {
-			cards = append(cards, uiCardOf(it, rs, now, false))
+			cards = append(cards, uiCardOf(it, rs, now, false, s.base))
 		}
 	default:
 		for _, it := range waiting {
-			cards = append(cards, uiCardOf(it, rs, now, true))
+			cards = append(cards, uiCardOf(it, rs, now, true, s.base))
 		}
 	}
 
@@ -189,22 +190,24 @@ func (s *uiServer) waitingItems() ([]review.Item, int, error) {
 // editable form), the edit link; decided items get their decision
 // and, while the approval (or the user's edit) wrote a row that is
 // not undone, the undo form.
-func uiCardOf(it review.Item, rs map[string]repos.Repo, now time.Time, open bool) uiCard {
+func uiCardOf(it review.Item, rs map[string]repos.Repo, now time.Time, open bool, base string) uiCard {
 	id := it.Target + "-" + strconv.FormatInt(it.ID, 10)
 	c := uiCard{
-		ID:       id,
-		Kind:     it.Kind,
-		Repo:     uiRepoName(it.Scope, rs),
-		Proposer: it.Proposer,
+		ID:   id,
+		Kind: it.Kind,
+		Repo: uiRepoName(it.Scope, rs),
+		// The stored proposer through the redaction the CLI's lines
+		// use: a hand-edited or imported store can hold anything.
+		Proposer: secrets.Redact(it.Proposer),
 		Age:      uiAge(it.CreatedAt, now),
 		Change:   review.Line(it, rs),
-		Details:  "/item/" + id,
+		Details:  base + "/item/" + id,
 		Open:     open,
 		Undone:   it.Undone,
 	}
 	if open {
 		if it.Target != "edge" {
-			c.EditLink = "/item/" + id + "?edit=1"
+			c.EditLink = base + "/item/" + id + "?edit=1"
 		}
 	} else {
 		c.Decision = it.State + " by " + it.DecidedBy
@@ -362,7 +365,7 @@ func (s *uiServer) handleReviewAction(w http.ResponseWriter, r *http.Request) {
 	q := url.Values{}
 	q.Set("tab", tab)
 	q.Set("done", done)
-	http.Redirect(w, r, "/review?"+q.Encode(), http.StatusSeeOther)
+	http.Redirect(w, r, s.base+"/review?"+q.Encode(), http.StatusSeeOther)
 }
 
 // refusal re-renders the page after a refused action, with the
@@ -464,6 +467,14 @@ func (s *uiServer) handleItem(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				s.renderStatus(w, "item", data, http.StatusInternalServerError)
 				return
+			}
+			// A proposal holding a recognized secret (an imported or
+			// hand-edited store; the write gate never stores one) is
+			// not put into a text box on a page: the refusal names
+			// the way out instead.
+			if secrets.Contains(string(b)) {
+				data.Error = "this proposal holds a value that looks like a secret, so the page does not show it for editing: reject it, or edit it with memorai approve " + id + " --edit"
+				break
 			}
 			data.CanEdit = true
 			data.Editable = string(b)

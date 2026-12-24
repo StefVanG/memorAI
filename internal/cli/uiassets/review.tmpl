@@ -2,7 +2,7 @@
 {{if .Data.Flash}}<p class="flash">{{.Data.Flash}}</p>
 {{end}}{{if .Data.Error}}<p class="error">{{.Data.Error}}</p>
 {{end}}<ul class="tabs">
-{{range .Data.Tabs}}<li{{if .Active}} class="active"{{end}}><a href="/review?tab={{.Name}}">{{.Title}}</a></li>
+{{range .Data.Tabs}}<li{{if .Active}} class="active"{{end}}><a href="{{$.Base}}/review?tab={{.Name}}">{{.Title}}</a></li>
 {{end}}</ul>
 {{if .Data.MinedLine}}<p class="hint">{{.Data.MinedLine}}</p>
 {{end}}{{range .Data.Cards}}<section class="card">
@@ -10,13 +10,13 @@
 <p class="meta">{{.Repo}} · proposed by {{.Proposer}}{{if .Age}} · {{.Age}}{{end}}</p>
 <p class="change">{{.Change}}</p>
 {{if .Open}}<div class="actions">
-<form method="post" action="/review/approve">
+<form method="post" action="{{$.Base}}/review/approve">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
 <input type="hidden" name="tab" value="{{$.Data.Tab}}">
 <button type="submit">Approve</button>
 </form>
-<form method="post" action="/review/reject">
+<form method="post" action="{{$.Base}}/review/reject">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
 <input type="hidden" name="tab" value="{{$.Data.Tab}}">
@@ -26,7 +26,7 @@
 </div>
 {{else}}<div class="actions">
 <span class="decided">{{.Decision}}</span>
-{{if .CanUndo}}<form method="post" action="/review/undo">
+{{if .CanUndo}}<form method="post" action="{{$.Base}}/review/undo">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
 <input type="hidden" name="tab" value="{{$.Data.Tab}}">
