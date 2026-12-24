@@ -2145,6 +2145,40 @@ func DecidedByOthers(d *db.DB, since time.Time) ([]Item, error) {
 	return out, rows.Err()
 }
 
+// DecidedByUser returns the items the user decided themselves in the
+// window — decided_at at or after since — approved and rejected
+// alike, newest first; open items are never listed. The same query
+// shape and scan as DecidedByOthers: the undos-table EXISTS sets the
+// derived Undone field, so an undone decision is still reported,
+// marked.
+func DecidedByUser(d *db.DB, since time.Time) ([]Item, error) {
+	rows, err := d.SQL().Query(
+		`SELECT ` + itemColumns + `, ` +
+			`EXISTS(SELECT 1 FROM undos WHERE undos.item_id = review_items.id) ` +
+			`FROM review_items ` +
+			`WHERE state IN ('approved','rejected') AND decided_by = 'user' ` +
+			`ORDER BY id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("memorai: list user-decided review items: %w", err)
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		it, err := scanItemUndone(rows)
+		if err != nil {
+			return nil, err
+		}
+		decided, err := time.Parse(time.RFC3339, it.DecidedAt)
+		if err != nil {
+			continue
+		}
+		if !decided.Before(since) {
+			out = append(out, it)
+		}
+	}
+	return out, rows.Err()
+}
+
 // DoneAlone returns the changes the ledger applied alone — the items
 // the policy decided by itself that wrote a row (result_tbl not
 // "none": a no-op approval is not a change) — decided at or after

@@ -395,7 +395,7 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 		}
 		all = append(all, header)
 		for i := range rs {
-			all = append(all, shortLine(rs[i]))
+			all = append(all, ShortLine(rs[i]))
 		}
 	}
 	addSection("Rules", rules)
@@ -550,11 +550,12 @@ func Brief(d *db.DB, scopes []string, maxBytes int, now time.Time) (string, erro
 	return b.String(), nil
 }
 
-// shortLine is one brief line: "- <key>: <text>" plus the record's
-// first evidence summary in brackets — the citation, kept on one
-// line. A lesson's text is "<tried> → <outcome>": the brief keeps
-// what was tried and what happened, not just the attempt.
-func shortLine(r records.Record) string {
+// ShortLine is the brief's one-line form: "- <key>: <text>" plus the
+// record's first evidence summary in brackets — the citation, kept
+// on one line. A lesson's text is "<tried> → <outcome>": the brief
+// keeps what was tried and what happened, not just the attempt. The
+// page marks the brief's lines by it.
+func ShortLine(r records.Record) string {
 	text := r.Text
 	if r.Kind == "lesson" && r.Outcome != "" {
 		text = r.Text + " → " + r.Outcome
@@ -595,7 +596,7 @@ func Instructions(d *db.DB, scopes []string) (string, error) {
 	if len(rules) > 0 {
 		b.WriteString("Rules:\n")
 		for i := range rules {
-			l := shortLine(rules[i])
+			l := ShortLine(rules[i])
 			if b.Len()+len(l)+1 > instructionsMaxBytes {
 				break
 			}

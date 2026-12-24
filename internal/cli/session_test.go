@@ -279,3 +279,49 @@ func TestSessionStartPictureLineSurvivesCap(t *testing.T) {
 		t.Fatalf("report = %q, want the picture line kept under the cap", out.String())
 	}
 }
+
+// TestSessionStartAtMatchesCwd (v1 plan C, task 1): SessionStartAt
+// with a wd is byte-identical to SessionStart with the process cwd
+// at the same wd — the page's session-start text is the hook's text,
+// whatever directory the page's process happens to sit in; and
+// wd == "" is outside every repo: the global rule shows, the repo's
+// rule and the picture line do not.
+func TestSessionStartAtMatchesCwd(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"rule", "ss.global.rule", "the global rule holds"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("global rule exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	if rc := cli.Run([]string{"rule", "ss.repo.rule", "the repo rule holds", "--repo", repoPath}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("repo rule exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	d := openDB(t, home)
+	t.Chdir(repoPath)
+	var cwdOut bytes.Buffer
+	if err := cli.SessionStart(d, home, &cwdOut, now); err != nil {
+		t.Fatalf("SessionStart: %v", err)
+	}
+	var atOut bytes.Buffer
+	if err := cli.SessionStartAt(d, home, repoPath, &atOut, now); err != nil {
+		t.Fatalf("SessionStartAt: %v", err)
+	}
+	if atOut.String() != cwdOut.String() {
+		t.Fatalf("SessionStartAt(wd) =\n%s\nwant the SessionStart output with the cwd at the same wd:\n%s", atOut.String(), cwdOut.String())
+	}
+	// Outside every repo: the global rule stays, the repo's rule and
+	// the picture line do not — whatever the process cwd is.
+	t.Chdir(t.TempDir())
+	var outside bytes.Buffer
+	if err := cli.SessionStartAt(d, home, "", &outside, now); err != nil {
+		t.Fatalf("SessionStartAt(\"\"): %v", err)
+	}
+	if !strings.Contains(outside.String(), "the global rule holds") {
+		t.Fatalf("report outside every repo = %q, want the global rule", outside.String())
+	}
+	if strings.Contains(outside.String(), "the repo rule holds") {
+		t.Fatalf("report outside every repo = %q, want no repo rule", outside.String())
+	}
+	if strings.Contains(outside.String(), "picture:") {
+		t.Fatalf("report outside every repo = %q, want no picture line", outside.String())
+	}
+}

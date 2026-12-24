@@ -841,14 +841,30 @@ func runFactHistory(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	rows, err := facts.History(d, pos[0])
+	lines, err := factHistoryLines(d, pos[0])
 	if err != nil {
 		return fail(err, stderr)
 	}
-	for _, f := range rows {
-		fmt.Fprintf(stdout, "%s %s %s\n", f.ValidFrom, f.Status, secrets.Redact(f.Value))
+	for _, l := range lines {
+		fmt.Fprintln(stdout, l)
 	}
 	return 0
+}
+
+// factHistoryLines is every row of the fact, newest first:
+// "<valid_from> <status> <value>", redacted. Supersede, never delete
+// (design §4): the current row comes first, then the rows it
+// superseded.
+func factHistoryLines(d *db.DB, key string) ([]string, error) {
+	rows, err := facts.History(d, key)
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, 0, len(rows))
+	for _, f := range rows {
+		lines = append(lines, fmt.Sprintf("%s %s %s", f.ValidFrom, f.Status, secrets.Redact(f.Value)))
+	}
+	return lines, nil
 }
 
 // --- note / decision / lesson / rule / record ---
@@ -1069,18 +1085,35 @@ func runRecordHistory(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	rows, err := records.History(d, pos[0], pos[1], scope)
+	lines, err := recordHistoryLines(d, pos[0], pos[1], scope)
 	if err != nil {
 		return fail(err, stderr)
 	}
+	for _, l := range lines {
+		fmt.Fprintln(stdout, l)
+	}
+	return 0
+}
+
+// recordHistoryLines is every row of the record (kind, key, scope),
+// newest first, one line per row: "<valid_from> <status> <text>",
+// redacted. A retracted row appends " — <why_changed>". Supersede,
+// never delete: the current row comes first, then the rows it
+// superseded.
+func recordHistoryLines(d *db.DB, kind, key, scope string) ([]string, error) {
+	rows, err := records.History(d, kind, key, scope)
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, 0, len(rows))
 	for _, r := range rows {
 		line := fmt.Sprintf("%s %s %s", r.ValidFrom, r.Status, secrets.Redact(r.Text))
 		if r.Status == "retracted" && r.WhyChanged != "" {
 			line += " — " + secrets.Redact(r.WhyChanged)
 		}
-		fmt.Fprintln(stdout, line)
+		lines = append(lines, line)
 	}
-	return 0
+	return lines, nil
 }
 
 // --- query / brief / summary ---
@@ -2851,15 +2884,26 @@ func connectTools(pos []string, env connect.Env) ([]connect.Tool, error) {
 	return out, nil
 }
 
-// connectStatus prints two lines per tool: the two checks from the
-// sightings, the repo by its logical name; then the tool's memorai
-// skill state and the tool's calls of memorAI's MCP tools over the 7
-// days before now. A skill-read or count-read error is printed in
-// its part of the line and does not fail the status.
+// connectStatus prints the connect status to stdout and keeps
+// today's exit behaviour: an error from writeConnectStatus goes to
+// stderr and exits 1, a printed status exits 0.
 func connectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Time, stdout, stderr io.Writer) int {
+	if err := writeConnectStatus(d, tools, env, now, stdout); err != nil {
+		return fail(err, stderr)
+	}
+	return 0
+}
+
+// writeConnectStatus writes the connect status to w: two lines per
+// tool, the two checks from the sightings (the repo by its logical
+// name), then the tool's memorai skill state and the tool's calls of
+// memorAI's MCP tools over the 7 days before now. A skill-read or
+// count-read error is printed in its part of the line and does not
+// fail the status; only StatusOf failing does.
+func writeConnectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Time, w io.Writer) error {
 	sts, err := connect.StatusOf(d, tools)
 	if err != nil {
-		return fail(err, stderr)
+		return err
 	}
 	// The repo ids become their logical names; a lookup failure
 	// keeps the raw id.
@@ -2868,18 +2912,18 @@ func connectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Tim
 		// Two lines per tool: the connection, then the skill and the
 		// use under it, aligned with the checks — one line ran past
 		// 250 characters and wrapped mid-part in a terminal.
-		fmt.Fprintf(stdout, "%-11s  %s · %s\n%13s%s · %s", sts[i].Tool,
+		fmt.Fprintf(w, "%-11s  %s · %s\n%13s%s · %s", sts[i].Tool,
 			statusCheck("connected", sts[i].Connected, byID),
 			statusCheck("receiving", sts[i].Receiving, byID),
 			"",
 			skillStatusPart(env, t),
 			usageUsedPart(d, t, now))
 		if never := usageNeverPart(d, t, now); never != "" {
-			fmt.Fprintf(stdout, " · %s", never)
+			fmt.Fprintf(w, " · %s", never)
 		}
-		fmt.Fprintln(stdout)
+		fmt.Fprintln(w)
 	}
-	return 0
+	return nil
 }
 
 // skillStatusPart is the skill part of one status line: the tool's

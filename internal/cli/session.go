@@ -77,6 +77,30 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 // (this package cannot be imported from mcpserver, so the function
 // is the shared surface).
 func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		// A working directory that cannot be resolved skips the
+		// brief entirely — the drift line only, the hook's
+		// behaviour before the split; wd == "" would mean outside
+		// every repo (a global-only brief), so the skip branches.
+		return sessionStartAt(d, home, "", false, stdout, now)
+	}
+	return SessionStartAt(d, home, wd, stdout, now)
+}
+
+// SessionStartAt is the session-start report for the working
+// directory wd: the brief for wd's scopes (global, plus the repo wd
+// is in when it is in one), wd's picture line, then the drift, at
+// most maxSessionStartLines lines. wd == "" is outside every repo:
+// the brief is global-only and there is no picture line — whatever
+// directory the process itself sits in. The page reports it for the
+// repo the user chose; SessionStart reports it for the working
+// directory.
+func SessionStartAt(d *db.DB, home, wd string, stdout io.Writer, now time.Time) error {
+	return sessionStartAt(d, home, wd, true, stdout, now)
+}
+
+func sessionStartAt(d *db.DB, home, wd string, brief bool, stdout io.Writer, now time.Time) error {
 	// An uninitialized (or unreadable) home is an error line, not a
 	// failing session.
 	cfg, err := store.LoadConfig(home)
@@ -88,20 +112,23 @@ func SessionStart(d *db.DB, home string, stdout io.Writer, now time.Time) error 
 	// the drift line are one line each, and nothing else carries them.
 	var tail []string
 	// The standing memory comes first: the rules and the current
-	// decisions and lessons for the repo of the working directory
-	// (plus global), so a session starts from what is always true
-	// here, not only from the queue. Outside every repo — or when
-	// the working directory cannot be resolved — the brief is
-	// global-only, not an error.
-	if wd, err := os.Getwd(); err == nil {
+	// decisions and lessons for the repo of wd (plus global), so a
+	// session starts from what is always true here, not only from
+	// the queue. Outside every repo the brief is global-only, not
+	// an error.
+	if brief {
 		scopes := []string{"global"}
-		if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
-			scopes = append(scopes, "repo:"+id)
-			l, err := pictureLine(d, wd, id)
-			if err != nil {
-				return err
+		// git -C "" resolves to the process cwd, so an empty wd is
+		// outside every repo by definition, not by lookup.
+		if wd != "" {
+			if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
+				scopes = append(scopes, "repo:"+id)
+				l, err := pictureLine(d, wd, id)
+				if err != nil {
+					return err
+				}
+				tail = append(tail, l)
 			}
-			tail = append(tail, l)
 		}
 		// A brief that cannot be read is a failed report, not an
 		// empty one: the caller prints the error and records no

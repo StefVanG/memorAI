@@ -2802,3 +2802,54 @@ func TestApproveFactChangeRefusedAfterUndo(t *testing.T) {
 		t.Fatalf("facts has %d rows, want 1 (the retracted add; the change added none)", n)
 	}
 }
+
+// TestDecidedByUser (v1 plan C, task 1): the items the user decided
+// themselves in the window — approved and rejected alike — newest
+// first; the reviewer agent's decisions and the user's decisions
+// older than the window stay out, the undos-table EXISTS sets the
+// derived Undone field.
+func TestDecidedByUser(t *testing.T) {
+	d := newDB(t)
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	// 1: approved by the user, inside the window.
+	it1 := mustPropose(t, d, store.Config{}, "mcp", proposedFact("dbyu.approved", "8080", "the port"), now)
+	if err := Approve(d, "user", "read it", it1.ID, now); err != nil {
+		t.Fatalf("Approve (user): %v", err)
+	}
+	// 2: rejected by the user, inside the window; the newest item.
+	it2 := mustPropose(t, d, store.Config{}, "mcp", proposedFact("dbyu.rejected", "9090", "the port"), now)
+	if err := Reject(d, "user", "not it", it2.ID, now); err != nil {
+		t.Fatalf("Reject (user): %v", err)
+	}
+	// 3: approved by the reviewer agent: not the user's decision.
+	it3 := mustPropose(t, d, store.Config{}, "mcp", proposedFact("dbyu.other", "7070", "the port"), now)
+	if err := Approve(d, "codex", "checked it", it3.ID, now); err != nil {
+		t.Fatalf("Approve (codex): %v", err)
+	}
+	// 4: the user's decision 8 days before now: outside the window.
+	older := now.AddDate(0, 0, -8)
+	it4 := mustPropose(t, d, store.Config{}, "mcp", proposedFact("dbyu.older", "6060", "the port"), older)
+	if err := Approve(d, "user", "read it", it4.ID, older); err != nil {
+		t.Fatalf("Approve (user, older): %v", err)
+	}
+	got, err := DecidedByUser(d, now.Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("DecidedByUser: %v", err)
+	}
+	if len(got) != 2 {
+		ids := make([]int64, len(got))
+		for i := range got {
+			ids[i] = got[i].ID
+		}
+		t.Fatalf("DecidedByUser = %d items %v, want the two user decisions in the window", len(got), ids)
+	}
+	if got[0].ID != it2.ID || got[1].ID != it1.ID {
+		t.Fatalf("DecidedByUser order = (%d, %d), want (%d, %d) newest first", got[0].ID, got[1].ID, it2.ID, it1.ID)
+	}
+	if got[0].State != "rejected" || got[1].State != "approved" {
+		t.Fatalf("states = (%q, %q), want (rejected, approved)", got[0].State, got[1].State)
+	}
+	if got[0].Undone || got[1].Undone {
+		t.Fatalf("Undone = (%v, %v), want (false, false): no undos", got[0].Undone, got[1].Undone)
+	}
+}
