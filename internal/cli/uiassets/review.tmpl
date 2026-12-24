@@ -1,0 +1,40 @@
+{{define "content"}}
+{{if .Data.Flash}}<p class="flash">{{.Data.Flash}}</p>
+{{end}}{{if .Data.Error}}<p class="error">{{.Data.Error}}</p>
+{{end}}<ul class="tabs">
+{{range .Data.Tabs}}<li{{if .Active}} class="active"{{end}}><a href="/review?tab={{.Name}}">{{.Title}}</a></li>
+{{end}}</ul>
+{{if .Data.MinedLine}}<p class="hint">{{.Data.MinedLine}}</p>
+{{end}}{{range .Data.Cards}}<section class="card">
+<h3>{{.ID}} <span class="kind">{{.Kind}}</span>{{if .Undone}} <span class="mark">(undone)</span>{{end}}</h3>
+<p class="meta">{{.Repo}} · proposed by {{.Proposer}}{{if .Age}} · {{.Age}}{{end}}</p>
+<p class="change">{{.Change}}</p>
+{{if .Open}}<p class="actions">
+<form method="post" action="/review/approve">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.ID}}">
+<input type="hidden" name="tab" value="{{$.Data.Tab}}">
+<button type="submit">Approve</button>
+</form>
+<form method="post" action="/review/reject">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.ID}}">
+<input type="hidden" name="tab" value="{{$.Data.Tab}}">
+<button type="submit">Reject</button>
+</form>
+{{if .EditLink}}<a class="edit" href="{{.EditLink}}">Edit then approve</a>{{end}}
+</p>
+{{else}}<p class="actions">
+<span class="decided">{{.State}} by {{.DecidedBy}}</span>
+{{if .CanUndo}}<form method="post" action="/review/undo">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.ID}}">
+<input type="hidden" name="tab" value="{{$.Data.Tab}}">
+<input type="text" name="reason" required placeholder="why is it undone?">
+<button type="submit">Undo</button>
+</form>{{end}}
+</p>
+{{end}}<p class="details"><a href="{{.Details}}">details</a></p>
+</section>
+{{end}}{{if not .Data.Cards}}<p class="empty">Nothing here.</p>
+{{end}}{{end}}

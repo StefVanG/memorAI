@@ -1,0 +1,14 @@
+{{define "content"}}
+{{if .Data.Error}}<p class="error">{{.Data.Error}}</p>
+{{end}}<h2>{{.Data.ID}}</h2>
+{{if .Data.Line}}<p class="change">{{.Data.Line}}</p>
+{{end}}{{if .Data.Detail}}<pre>{{.Data.Detail}}</pre>
+{{end}}{{if .Data.CanEdit}}<form method="post" action="/review/edit">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="id" value="{{.Data.ID}}">
+<input type="hidden" name="tab" value="{{.Data.Tab}}">
+<textarea name="edited" rows="14" cols="80">{{.Data.Editable}}</textarea>
+<button type="submit">Approve with my edit</button>
+</form>
+{{end}}<p class="details"><a href="/review?tab={{.Data.Tab}}">back to the queue</a></p>
+{{end}}

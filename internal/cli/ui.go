@@ -171,6 +171,15 @@ func (s *uiServer) handler() http.Handler {
 	mux.HandleFunc("/", s.handleRoot)
 	mux.HandleFunc("/static/style.css", s.handleStatic)
 	mux.HandleFunc("/quit", s.handleQuit)
+	// The Review area's routes (v1 plan C, task 3): the queue tab,
+	// the item page and the four actions — all through the wrapper
+	// above, so the locks hold for them as for every route.
+	mux.HandleFunc("/review", s.handleReview)
+	mux.HandleFunc("/review/approve", s.handleReviewAction)
+	mux.HandleFunc("/review/reject", s.handleReviewAction)
+	mux.HandleFunc("/review/edit", s.handleReviewAction)
+	mux.HandleFunc("/review/undo", s.handleReviewAction)
+	mux.HandleFunc("/item/", s.handleItem)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Every response carries the security headers, the
 		// refused ones as much as the rendered ones: the page

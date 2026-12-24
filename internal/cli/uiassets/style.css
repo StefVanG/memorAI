@@ -80,3 +80,129 @@ pre {
   overflow-x: auto;
   white-space: pre-wrap;
 }
+
+/* The Review area (v1 plan C, task 3): the tab bar, the cards and
+   the edit's textarea. */
+
+h2 {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 16px;
+}
+
+.tabs {
+  list-style: none;
+  display: flex;
+  gap: 16px;
+  padding: 0;
+  margin: 0 0 24px;
+  border-bottom: 1px solid #d9d9d6;
+}
+
+.tabs li {
+  margin: 0;
+}
+
+.tabs a {
+  display: inline-block;
+  padding: 8px 4px;
+  color: #6b6b66;
+  text-decoration: none;
+  font-weight: 600;
+  border-bottom: 2px solid transparent;
+}
+
+.tabs li.active a {
+  color: #1c1c1e;
+  border-bottom-color: #1c1c1e;
+}
+
+.card {
+  background: #ffffff;
+  border: 1px solid #d9d9d6;
+  border-radius: 6px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.card h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.kind {
+  font-weight: 400;
+  color: #6b6b66;
+}
+
+.mark {
+  font-weight: 400;
+  color: #b3261e;
+}
+
+.meta {
+  margin: 0 0 8px;
+  color: #6b6b66;
+  font-size: 13px;
+}
+
+.change {
+  margin: 0 0 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+.actions {
+  margin: 8px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.actions form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.decided {
+  color: #6b6b66;
+  font-size: 13px;
+}
+
+.hint {
+  margin: 0 0 16px;
+  color: #6b6b66;
+  font-size: 13px;
+}
+
+.flash {
+  margin: 0 0 16px;
+  color: #1a7f37;
+}
+
+.error {
+  margin: 0 0 16px;
+  color: #b3261e;
+}
+
+.empty {
+  color: #6b6b66;
+}
+
+.details {
+  margin: 8px 0 0;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 12px;
+  border: 1px solid #d9d9d6;
+  border-radius: 6px;
+  background: #ffffff;
+  margin-bottom: 8px;
+}
