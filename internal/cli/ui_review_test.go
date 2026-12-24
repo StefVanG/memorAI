@@ -192,6 +192,11 @@ func TestUIApproveTwiceIsRefused(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "is not open") {
 		t.Errorf("the second approve: the refusal text is missing: %s", rec.Body.String())
 	}
+	// A refusal page says what it is: the status goes out with the
+	// page's own content type, not one left to the browser's guess.
+	if ct := rec.Result().Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Errorf("the second approve: Content-Type %q, want text/html; charset=utf-8", ct)
+	}
 	hist, err := records.History(s.d, "decision", "ui.test.driver", "global")
 	if err != nil {
 		t.Fatalf("the record's history: %v", err)
@@ -282,6 +287,19 @@ func TestUIEditThenApprove(t *testing.T) {
 	}
 	if got.State != "rejected" || !strings.HasPrefix(got.Checked, "replaced by your edit: ") {
 		t.Errorf("the item: state %q checked %q, want rejected as replaced by the edit", got.State, got.Checked)
+	}
+
+	// The edit is the user's own approval: Recent offers its undo,
+	// the same memorai undo <id> the CLI prints after approve --edit.
+	recent := uiRequest(t, s, http.MethodGet, "/review?tab=recent", "", uiCookie(s), "").Body.String()
+	if !strings.Contains(recent, `action="/review/undo"`) || !strings.Contains(recent, `value="`+id+`"`) {
+		t.Fatalf("recent: no undo form for the edit %s:\n%s", id, recent)
+	}
+	if rec := uiPost(t, s, "/review/undo", uiForm(s, "id", id, "tab", "recent", "reason", "wrong edit")); rec.Code != http.StatusSeeOther {
+		t.Fatalf("the edit's undo: %d, want 303: %s", rec.Code, rec.Body.String())
+	}
+	if got, err := review.GetByID(s.d, id); err != nil || !got.Undone {
+		t.Errorf("the edit's undo: undone %v (err %v), want undone", got.Undone, err)
 	}
 }
 

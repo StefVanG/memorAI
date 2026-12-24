@@ -185,8 +185,8 @@ func (s *uiServer) waitingItems() ([]review.Item, int, error) {
 // uiCardOf renders one item as a card: open items get the approve
 // and reject forms and, for everything but an edge (which has no
 // editable form), the edit link; decided items get their decision
-// and, while the approval wrote a row that is not undone, the undo
-// form.
+// and, while the approval (or the user's edit) wrote a row that is
+// not undone, the undo form.
 func uiCardOf(it review.Item, rs map[string]repos.Repo, now time.Time, open bool) uiCard {
 	id := it.Target + "-" + strconv.FormatInt(it.ID, 10)
 	c := uiCard{
@@ -207,7 +207,12 @@ func uiCardOf(it review.Item, rs map[string]repos.Repo, now time.Time, open bool
 	} else {
 		c.State = it.State
 		c.DecidedBy = it.DecidedBy
-		c.CanUndo = !it.Undone && it.State == "approved" && it.ResultTbl != "" && it.ResultTbl != "none"
+		// Undo reverses an approval that wrote a row, and the
+		// user's own edit (closed as replaced by it, the row it
+		// wrote on the item) — what review.Undo accepts.
+		wrote := it.ResultTbl != "" && it.ResultTbl != "none"
+		edited := it.State == "rejected" && strings.HasPrefix(it.Checked, "replaced by your edit: ")
+		c.CanUndo = !it.Undone && wrote && (it.State == "approved" || edited)
 	}
 	return c
 }
@@ -468,6 +473,9 @@ func (s *uiServer) handleItem(w http.ResponseWriter, r *http.Request) {
 // it, 400 the input was bad, 404 the item is unknown), so the page
 // shows the refusal and the status says it too.
 func (s *uiServer) renderStatus(w http.ResponseWriter, page string, data any, status int) {
+	// The headers go out with the status: the content type is set
+	// before it, or the page would leave it to the browser's guess.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	s.render(w, page, data)
 }
