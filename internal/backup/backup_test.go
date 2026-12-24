@@ -57,6 +57,12 @@ func TestMain(m *testing.M) {
 	if home := os.Getenv(walWriterHomeEnv); home != "" {
 		os.Exit(walWriterChild(home))
 	}
+	// The package encrypts and decrypts with a low scrypt work
+	// factor: age's default costs seconds per archive and pushed this
+	// package's -race run past several minutes on CI. The shipped
+	// default (age's 18) is guarded by
+	// TestBackupUsesAgeDefaultScryptFactor.
+	backup.SetScryptWorkFactor(backup.TestScryptWorkFactor)
 	os.Exit(m.Run())
 }
 
@@ -112,6 +118,9 @@ func ageTar(t *testing.T, path, pass string, entries []tarEntry) {
 	if err != nil {
 		t.Fatalf("scrypt recipient: %v", err)
 	}
+	// The fixture pays the same cost as backup.Write: the low test
+	// work factor, not age's default.
+	r.SetWorkFactor(backup.TestScryptWorkFactor)
 	enc, err := age.Encrypt(f, r)
 	if err != nil {
 		t.Fatalf("age encrypt: %v", err)
@@ -459,6 +468,41 @@ func TestBackupFileHasNoPlaintext(t *testing.T) {
 	}
 	if bytes.Contains(data, []byte(marker)) {
 		t.Fatal("the backup file contains the stored marker in plaintext")
+	}
+}
+
+// TestBackupUsesAgeDefaultScryptFactor: with the test work factor
+// reset to 0, a backup must carry age's default scrypt work factor
+// (18) in its age header — the low-factor test speed-up must never
+// leak into the factor the shipped binary writes. The age header is
+// text: the scrypt stanza is the line starting "-> scrypt " and its
+// last field is the log2 work factor.
+func TestBackupUsesAgeDefaultScryptFactor(t *testing.T) {
+	backup.SetScryptWorkFactor(0)
+	defer backup.SetScryptWorkFactor(backup.TestScryptWorkFactor)
+	tmp := t.TempDir()
+	home := newHome(t, tmp)
+	out := filepath.Join(tmp, "backup.age")
+	if err := backup.Write(home, out, testPass); err != nil {
+		t.Fatalf("backup.Write: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factor := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "-> scrypt ") {
+			fields := strings.Fields(line)
+			factor = fields[len(fields)-1]
+			break
+		}
+	}
+	if factor == "" {
+		t.Fatal("no scrypt stanza in the backup's age header")
+	}
+	if factor != "18" {
+		t.Fatalf("scrypt work factor = %s, want 18 (age's default)", factor)
 	}
 }
 
@@ -1101,6 +1145,9 @@ func ageBytes(t *testing.T, path, pass string, data []byte) {
 	if err != nil {
 		t.Fatalf("scrypt recipient: %v", err)
 	}
+	// The fixture pays the same cost as backup.Write: the low test
+	// work factor, not age's default.
+	r.SetWorkFactor(backup.TestScryptWorkFactor)
 	enc, err := age.Encrypt(f, r)
 	if err != nil {
 		t.Fatalf("age encrypt: %v", err)

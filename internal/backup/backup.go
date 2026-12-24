@@ -87,6 +87,12 @@ type Report struct {
 // archive to prove the lock is the backup's concurrency guard.
 var afterStoreOpen func()
 
+// scryptWorkFactor is the log2 work factor the backup's scrypt
+// recipient uses: 0 keeps age's default (18). Only tests set it low:
+// age's default work factor makes every test backup cost seconds
+// (the write and every decrypt), and the shipped binary never sets it.
+var scryptWorkFactor int
+
 // Write writes the encrypted backup of the data home home to out
 // (mode 0600). It refuses an empty passphrase and an existing out
 // before anything is written, and it leaves no half-written file
@@ -160,6 +166,9 @@ func Write(home, out, passphrase string) error {
 	r, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return fmt.Errorf("memorai: scrypt recipient: %w", err)
+	}
+	if scryptWorkFactor != 0 {
+		r.SetWorkFactor(scryptWorkFactor)
 	}
 	enc, err := age.Encrypt(f, r)
 	if err != nil {
