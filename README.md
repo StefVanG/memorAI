@@ -47,7 +47,7 @@ What only memorAI does, among them:
 3. **Drift detection.** Bind a fact to its copies in files; `memorai check` prints every copy that disagrees, with `repo:file:line`.
 4. **Supersede, never delete.** Every change is a new version with an audit event in the same transaction: what it was before, why it changed, who decided.
 5. **Earned autonomy.** A category of changes moves from "ask" to "the reviewer decides" to "applied alone" only after enough clean, aged approvals; deletions and protected files always ask, and rules ask by default.
-6. **Offline and private by construction.** No listener, no telemetry, no network in the core. The data home is `0700`, outside every repo; known secret patterns are refused at write time and hidden on every output. Mining your chat histories with a model is optional, off by default, and only ever produces review candidates.
+6. **Offline and private by construction.** No telemetry, no network in the core, and no listener except the local page you open yourself (`memorai ui`, `127.0.0.1` only). The data home is `0700`, outside every repo; known secret patterns are refused at write time and hidden on every output. Mining your chat histories with a model is optional, off by default, and only ever produces review candidates.
 
 What it is not: not a team or cloud service (one person, one machine — portable with an encrypted backup), and not a vector search engine (exact keys and full-text search, deliberately).
 
@@ -67,7 +67,7 @@ flowchart LR
   S --> B["Every agent's next<br/>session brief"]
 ```
 
-**What talks to what.** One local binary between your agents and one private database; no server, no listener:
+**What talks to what.** One local binary between your agents and one private database; no server, no always-on listener:
 
 ```mermaid
 flowchart LR
@@ -168,6 +168,8 @@ memorai summary                   # what changed, what was decided for you, what
 memorai undo decision-40 --reason "wrong repo"
 memorai impact Dockerfile         # before a change: what it affects and inherits, and the lessons about it
 ```
+
+Prefer a page? `memorai ui` opens the same review and memory in your browser: local only (127.0.0.1, a one-time link), no JavaScript, nothing it can do that the CLI cannot. See [`docs/reference.md`](docs/reference.md#the-page-memorai-ui).
 
 An example configuration is in [`docs/example-config.json`](docs/example-config.json); keys it leaves out keep their defaults. Every command and configuration key is described in [`docs/reference.md`](docs/reference.md).
 

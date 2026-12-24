@@ -22,7 +22,8 @@ The complete reference: every command, the configuration keys, the approval mode
   pushed. Secrets matching known patterns are refused at write time
   and hidden as `[hidden]` on every output.
 - **Offline, one binary.** CLI, MCP server (stdio) and session-start
-  hook in a single Go binary. No listener, no telemetry.
+  hook in a single Go binary. No telemetry, and no listener except
+  the local page you open yourself (`memorai ui`, `127.0.0.1` only).
 
 ## Install
 
@@ -156,6 +157,7 @@ memorai session-start
 memorai mcp
 memorai setup <agent>
 memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
+memorai ui [--no-open]
 memorai guard <repo>
 memorai history survey
 memorai backfill [--max N]
@@ -1499,6 +1501,66 @@ Until the first such session the check prints `waiting for first
 session`. connect never writes another tool's trust or consent
 state; after applying it prints the one step only the user can take
 (Codex: approve the hook in `/hooks`; Qwen Code: trust the folder).
+
+## The page (`memorai ui`)
+
+`memorai ui` opens a local web page with two areas: **Review** (what
+waits for you, what was decided for you, what you decided) and
+**Memory** (what memorAI knows and what an agent gets at session
+start). It does nothing the CLI cannot do: every button is the same
+operation as a CLI command, with you as the decider, and the page
+stores nothing of its own. The config stays a file.
+
+```sh
+memorai ui            # prints a one-time link and opens it in your browser
+memorai ui --no-open  # prints the link only
+```
+
+**Review.** Three tabs:
+
+- **Waiting (n)**: your queue, the same as `memorai pending`. Each card
+  shows the item's id, kind, repo, who proposed it and how old it is,
+  the change, and a `details` link (the same text as `memorai show`).
+  Approve, Reject, and "Edit then approve" (the proposal's JSON in a
+  text box; your edit becomes your own record, as with
+  `memorai approve <id> --edit`). The mined candidates stay the
+  reviewer agent's (`memorai pending --mined`); the tab only counts
+  them.
+- **Decided for you (n)**: the last 7 days of what the ledger applied
+  alone and what the reviewer agent decided, as in `memorai summary`.
+- **Recent**: what you decided in the last 7 days.
+
+An approval that wrote something, and your own edit, carry **Undo**,
+which asks for a reason (as `memorai undo <id> --reason` does). If an
+item was decided elsewhere in the meantime (the CLI, an agent,
+another tab), the action is refused with the reason and nothing is
+written twice; a refused edit keeps your text in the box.
+
+**Memory.** Pick a repo or "all":
+
+- counts of rules, decisions, lessons and facts;
+- search, the same answers as `memorai query`, each with a `details`
+  link to the record's or fact's full history;
+- the session-start report an agent gets in that repo (the text the
+  session-start hook prints), each line from a record marked
+  `global` or `repo`; for "all", the global-only report;
+- drift, the same lines as `memorai check`;
+- connected agents, the same lines as `memorai connect --status`.
+
+**Who can open it.** The page listens on `127.0.0.1` only, on a random
+port. The printed link works once: it sets a session cookie in that
+browser and is then spent, so another user on the machine, another
+browser or a copied link gets "403". A request that does not name
+the page's own loopback address is refused (a website cannot reach
+it through a name that resolves to your machine), every form carries
+a token, and a form posted from another site is refused. The page
+has no JavaScript and loads nothing from the network: its HTML and
+its stylesheet are inside the binary.
+
+**When it stops.** Ctrl-C, the Quit button, or 15 minutes without a
+request. While it runs it holds the store open like any other
+memorAI process, so `memorai restore --force` is refused until you
+close it.
 
 ## Publishing guard
 

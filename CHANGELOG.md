@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `memorai ui`: a local page to review what waits for you (approve, reject, edit then approve, undo) and to see your memory per repo (counts, search, the exact session-start text, drift, connected agents). Loopback only, a one-time link, no JavaScript, nothing stored by the page; every action is the same operation as the CLI's.
+
 ## v0.2.0 — connect your agents without editing config
 
 - Install without Go: `brew install StefVanG/memorai/memorai`, or a prebuilt archive for macOS and Linux (arm64, amd64) with `SHA256SUMS` and an SBOM on each release. `memorai version` prints the build version.
