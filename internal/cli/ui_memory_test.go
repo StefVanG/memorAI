@@ -132,6 +132,11 @@ func TestUIMemoryCounts(t *testing.T) {
 			t.Fatalf("%s: %d, want 200: %s", what, rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
+		// The picker names every choice: "all" is a visible option,
+		// not a blank line.
+		if !strings.Contains(body, `<option value="all"`) || strings.Contains(body, `"all"></option>`) || strings.Contains(body, `"all" selected></option>`) {
+			t.Errorf("%s: the picker's all option has no label: %s", what, body)
+		}
 		for _, want := range []string{"Rules 1", "Decisions 1", "Facts 1"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("%s: the count is missing, want %s: %s", what, want, body)

@@ -147,7 +147,7 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 
 	// The picker: "all" first, then the tracked repos by identity,
 	// each by its logical name (the identity when none is stored).
-	data.Repos = append(data.Repos, uiMemoryRepo{Value: "all", Selected: repo == "all"})
+	data.Repos = append(data.Repos, uiMemoryRepo{Value: "all", Label: "all", Selected: repo == "all"})
 	for _, id := range ids {
 		label := rs[id].Name
 		if label == "" {
