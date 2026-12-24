@@ -51,19 +51,21 @@ type uiTab struct {
 // change, and the links and forms its state allows — the open
 // items' approve/reject/edit, the decided ones' undo.
 type uiCard struct {
-	ID        string
-	Kind      string
-	Repo      string
-	Proposer  string
-	Age       string
-	Change    string
-	Details   string
-	Open      bool
-	State     string
-	DecidedBy string
-	Undone    bool
-	EditLink  string
-	CanUndo   bool
+	ID       string
+	Kind     string
+	Repo     string
+	Proposer string
+	Age      string
+	Change   string
+	Details  string
+	Open     bool
+	// Decision is the decided card's line: "<state> by <decider>",
+	// or "replaced by your edit (<new id>)" for the user's own edit
+	// (stored as a rejection checked "replaced by your edit: …").
+	Decision string
+	Undone   bool
+	EditLink string
+	CanUndo  bool
 }
 
 // uiReviewData is the /review page: the tab bar with counts, the
@@ -205,13 +207,15 @@ func uiCardOf(it review.Item, rs map[string]repos.Repo, now time.Time, open bool
 			c.EditLink = "/item/" + id + "?edit=1"
 		}
 	} else {
-		c.State = it.State
-		c.DecidedBy = it.DecidedBy
+		c.Decision = it.State + " by " + it.DecidedBy
 		// Undo reverses an approval that wrote a row, and the
 		// user's own edit (closed as replaced by it, the row it
 		// wrote on the item) — what review.Undo accepts.
 		wrote := it.ResultTbl != "" && it.ResultTbl != "none"
 		edited := it.State == "rejected" && strings.HasPrefix(it.Checked, "replaced by your edit: ")
+		if edited {
+			c.Decision = "replaced by your edit (" + strings.TrimPrefix(it.Checked, "replaced by your edit: ") + ")"
+		}
 		c.CanUndo = !it.Undone && wrote && (it.State == "approved" || edited)
 	}
 	return c

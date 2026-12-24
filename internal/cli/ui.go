@@ -50,7 +50,7 @@ const uiPostMax = 1 << 20 // 1 MiB
 
 // uiShutdown is the grace a stopping server gets to finish its
 // in-flight requests.
-const uiShutdown = 5 * time.Second
+const uiShutdown = 2 * time.Second
 
 // assets holds the page's templates and the stylesheet: embedded, so
 // the binary is the page's only file and its only transport is the
@@ -194,7 +194,10 @@ func (s *uiServer) handler() http.Handler {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
+		// same-origin: the page's own forms post with their real Origin
+		// (the origin lock needs it; no-referrer makes a browser send
+		// Origin: null), and no referrer ever leaves for another site.
+		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Cache-Control", "no-store")
 
 		// Lock 1: a Host that is not the page's own loopback
@@ -338,7 +341,7 @@ func (s *uiServer) handleStatic(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
-// handleQuit is the page's stop button: a 303 back to the page and
+// handleQuit is the page's stop button: a short "stopped" page and
 // the quit channel fired (non-blocking: a second Quit while
 // stopping is a no-op).
 func (s *uiServer) handleQuit(w http.ResponseWriter, r *http.Request) {
@@ -351,7 +354,11 @@ func (s *uiServer) handleQuit(w http.ResponseWriter, r *http.Request) {
 	case s.quit <- struct{}{}:
 	default:
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	// A short page, not a redirect: a redirect back to the page lands
+	// on a server that is already shutting down, and the browser shows
+	// its own error page. The shutdown waits for this response.
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fmt.Fprintln(w, "memorAI stopped. You can close this tab; run memorai ui to open it again.")
 }
 
 // render executes the named page inside the layout: it parses the
@@ -473,8 +480,19 @@ loop:
 	ctx, cancel := context.WithTimeout(context.Background(), uiShutdown)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		fmt.Fprintf(stderr, "memorai: shutdown: %v\n", unprefixed(err))
-		return 1
+		// A browser keeps a spare connection open with no request
+		// on it; Shutdown counts it idle only after about 5 s, so
+		// past the grace the connections still open are closed: the
+		// page's requests are local and long finished (seen in a
+		// real browser run after Quit, 2026-12-24).
+		if !errors.Is(err, context.DeadlineExceeded) {
+			fmt.Fprintf(stderr, "memorai: shutdown: %v\n", unprefixed(err))
+			return 1
+		}
+		if err := srv.Close(); err != nil {
+			fmt.Fprintf(stderr, "memorai: shutdown: %v\n", unprefixed(err))
+			return 1
+		}
 	}
 	fmt.Fprintf(stdout, "memorai ui: %s\n", reason)
 	return 0

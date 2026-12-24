@@ -295,6 +295,11 @@ func TestUIEditThenApprove(t *testing.T) {
 	if !strings.Contains(recent, `action="/review/undo"`) || !strings.Contains(recent, `value="`+id+`"`) {
 		t.Fatalf("recent: no undo form for the edit %s:\n%s", id, recent)
 	}
+	// The edit reads as what it is: the proposal was replaced by the
+	// user's own record, not thrown away.
+	if !strings.Contains(recent, "replaced by your edit") || strings.Contains(recent, "rejected by user") {
+		t.Errorf("recent: the edit is not shown as replaced by your edit:\n%s", recent)
+	}
 	if rec := uiPost(t, s, "/review/undo", uiForm(s, "id", id, "tab", "recent", "reason", "wrong edit")); rec.Code != http.StatusSeeOther {
 		t.Fatalf("the edit's undo: %d, want 303: %s", rec.Code, rec.Body.String())
 	}

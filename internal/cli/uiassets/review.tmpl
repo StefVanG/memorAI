@@ -9,7 +9,7 @@
 <h3>{{.ID}} <span class="kind">{{.Kind}}</span>{{if .Undone}} <span class="mark">(undone)</span>{{end}}</h3>
 <p class="meta">{{.Repo}} · proposed by {{.Proposer}}{{if .Age}} · {{.Age}}{{end}}</p>
 <p class="change">{{.Change}}</p>
-{{if .Open}}<p class="actions">
+{{if .Open}}<div class="actions">
 <form method="post" action="/review/approve">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
@@ -23,9 +23,9 @@
 <button type="submit">Reject</button>
 </form>
 {{if .EditLink}}<a class="edit" href="{{.EditLink}}">Edit then approve</a>{{end}}
-</p>
-{{else}}<p class="actions">
-<span class="decided">{{.State}} by {{.DecidedBy}}</span>
+</div>
+{{else}}<div class="actions">
+<span class="decided">{{.Decision}}</span>
 {{if .CanUndo}}<form method="post" action="/review/undo">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
@@ -33,7 +33,7 @@
 <input type="text" name="reason" required placeholder="why is it undone?">
 <button type="submit">Undo</button>
 </form>{{end}}
-</p>
+</div>
 {{end}}<p class="details"><a href="{{.Details}}">details</a></p>
 </section>
 {{end}}{{if not .Data.Cards}}<p class="empty">Nothing here.</p>

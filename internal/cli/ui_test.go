@@ -142,8 +142,9 @@ func TestUIRejectsForeignHost(t *testing.T) {
 
 // TestUIPostNeedsOriginAndCSRF: a POST without the page's Origin is a
 // 403 (a cross-site form), with the Origin but a wrong csrf field a
-// 403 (a stale form), and with both the 303 with the quit channel
-// fired.
+// 403 (a stale form), and with both a 200 page that says the page
+// stopped (a redirect would land on a server already shutting down:
+// the browser showed its own error page) with the quit channel fired.
 func TestUIPostNeedsOriginAndCSRF(t *testing.T) {
 	s, _ := newTestUIServer(t)
 	// A real browser form sends this Content-Type: without it,
@@ -170,8 +171,8 @@ func TestUIPostNeedsOriginAndCSRF(t *testing.T) {
 	}
 
 	rec = uiRequest(t, s, http.MethodPost, "/quit", "", hdrs, "csrf="+s.csrf)
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("the right Origin and csrf: %d, want 303: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "close this tab") {
+		t.Fatalf("the right Origin and csrf: %d, want 200 and the stopped page: %s", rec.Code, rec.Body.String())
 	}
 	select {
 	case <-s.quit:
@@ -188,8 +189,12 @@ func TestUISecurityHeaders(t *testing.T) {
 	want := map[string]string{
 		"Content-Security-Policy": "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
 		"X-Content-Type-Options":  "nosniff",
-		"Referrer-Policy":         "no-referrer",
-		"Cache-Control":           "no-store",
+		// same-origin, never no-referrer: under no-referrer a
+		// browser posts the page's own forms with Origin: null, and
+		// the origin lock refuses every real click (seen in a real
+		// browser run, 2026-12-24).
+		"Referrer-Policy": "same-origin",
+		"Cache-Control":   "no-store",
 	}
 
 	rec := uiRequest(t, s, http.MethodGet, "/", "", uiCookie(s), "")
