@@ -1447,9 +1447,31 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 		return fail(err, stderr)
 	}
 	defer d.Close()
-	all, err := facts.List(d)
+	lines, err := driftLines(d)
 	if err != nil {
 		return fail(err, stderr)
+	}
+	for _, l := range lines {
+		fmt.Fprintln(stdout, l)
+	}
+	if len(lines) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// driftLines is the exact lines memorai check prints for the drift
+// and its read errors, shared with the memory page's drift box so
+// the two cannot diverge: one line per drifted copy — the fact's
+// key, the copy's value, the repo's logical name, the path and line,
+// the fact's current value, every value redacted — then one line per
+// read error, its "memorai: " prefix dropped. An underlying read
+// failure (the facts, the copies table, the repos) is returned as an
+// error: check exits 1, the page fails the load.
+func driftLines(d *db.DB) ([]string, error) {
+	all, err := facts.List(d)
+	if err != nil {
+		return nil, err
 	}
 	factByKey := map[string]facts.Fact{}
 	for _, f := range all {
@@ -1461,41 +1483,39 @@ func runCheck(rest []string, stdout, stderr io.Writer) int {
 	crows, err := d.SQL().Query(
 		`SELECT fact_key, repo_id, rel_path, pattern FROM copies ORDER BY id`)
 	if err != nil {
-		return fail(err, stderr)
+		return nil, err
 	}
 	for crows.Next() {
 		var key, repo, path, pattern string
 		if err := crows.Scan(&key, &repo, &path, &pattern); err != nil {
 			crows.Close()
-			return fail(err, stderr)
+			return nil, err
 		}
 		keyByUse[repo+"\x00"+path+"\x00"+pattern] = key
 	}
 	crows.Close()
 	if err := crows.Err(); err != nil {
-		return fail(err, stderr)
+		return nil, err
 	}
 	rs, err := repos.Load(d)
 	if err != nil {
-		return fail(err, stderr)
+		return nil, err
 	}
 	drift, errs := facts.Drift(d)
+	lines := make([]string, 0, len(drift)+len(errs))
 	for _, c := range drift {
 		f := factByKey[keyByUse[c.Use.Repo+"\x00"+c.Use.Path+"\x00"+c.Use.Pattern]]
 		base := c.Use.Repo
 		if re, ok := rs[c.Use.Repo]; ok && re.Name != "" {
 			base = re.Name
 		}
-		fmt.Fprintf(stdout, "drift: %s has %q in %s/%s:%d (want %q)\n",
-			f.Key, secrets.Redact(c.Value), base, c.Use.Path, c.Line, secrets.Redact(f.Value))
+		lines = append(lines, fmt.Sprintf("drift: %s has %q in %s/%s:%d (want %q)",
+			f.Key, secrets.Redact(c.Value), base, c.Use.Path, c.Line, secrets.Redact(f.Value)))
 	}
 	for _, e := range errs {
-		fmt.Fprintf(stdout, "%s\n", strings.TrimPrefix(e.Error(), "memorai: "))
+		lines = append(lines, strings.TrimPrefix(e.Error(), "memorai: "))
 	}
-	if len(drift) > 0 || len(errs) > 0 {
-		return 1
-	}
-	return 0
+	return lines, nil
 }
 
 // --- verify ---

@@ -180,6 +180,12 @@ func (s *uiServer) handler() http.Handler {
 	mux.HandleFunc("/review/edit", s.handleReviewAction)
 	mux.HandleFunc("/review/undo", s.handleReviewAction)
 	mux.HandleFunc("/item/", s.handleItem)
+	// The Memory area's routes (v1 plan C, task 4): the memory page
+	// and the record and fact detail pages — all through the wrapper
+	// above, so the locks hold for them as for every route.
+	mux.HandleFunc("/memory", s.handleMemory)
+	mux.HandleFunc("/record", s.handleRecord)
+	mux.HandleFunc("/fact", s.handleFact)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Every response carries the security headers, the
 		// refused ones as much as the rendered ones: the page

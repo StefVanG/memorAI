@@ -206,3 +206,47 @@ textarea {
   background: #ffffff;
   margin-bottom: 8px;
 }
+
+/* The Memory area (v1 plan C, task 4): the picker and the search
+   box, the counts, the session lines and their scope marker. */
+
+.picker select,
+.search input[type="text"] {
+  font: inherit;
+  padding: 6px 10px;
+  border: 1px solid #d9d9d6;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.search {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0 16px;
+}
+
+.counts {
+  list-style: none;
+  display: flex;
+  gap: 16px;
+  padding: 0;
+  margin: 0 0 16px;
+}
+
+.session-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+.scope {
+  display: inline-block;
+  min-width: 44px;
+  margin-right: 8px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #ececea;
+  color: #6b6b66;
+  font-size: 11px;
+  text-align: center;
+}

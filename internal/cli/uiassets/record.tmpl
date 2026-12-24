@@ -1,0 +1,9 @@
+{{define "content"}}
+{{if .Data.Error}}<p class="error">{{.Data.Error}}</p>
+{{end}}{{if .Data.Title}}<h2>{{.Data.Title}}</h2>
+{{end}}{{if .Data.Render}}<pre>{{.Data.Render}}</pre>
+{{end}}{{if .Data.History}}<h3>history</h3>
+<pre>{{range .Data.History}}{{.}}
+{{end}}</pre>
+{{end}}<p class="details"><a href="/memory">back to the memory</a></p>
+{{end}}

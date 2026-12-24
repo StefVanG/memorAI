@@ -1,0 +1,32 @@
+{{define "content"}}
+<form method="get" action="/memory" class="picker">
+<select name="repo">
+{{range .Data.Repos}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+{{end}}</select>
+<button type="submit">Show</button>
+</form>
+<form method="get" action="/memory" class="search">
+<input type="hidden" name="repo" value="{{.Data.Repo}}">
+<input type="text" name="q" value="{{.Data.Q}}" placeholder="search the memory">
+<button type="submit">Search</button>
+</form>
+<ul class="counts">
+<li>Rules {{.Data.Rules}}</li>
+<li>Decisions {{.Data.Decisions}}</li>
+<li>Lessons {{.Data.Lessons}}</li>
+<li>Facts {{.Data.Facts}}</li>
+</ul>
+{{if .Data.NoHits}}<p class="empty">No hits.</p>
+{{end}}{{range .Data.Answers}}<section class="card">
+<pre>{{.Text}}</pre>
+<p class="details"><a href="{{.Details}}">details</a></p>
+</section>
+{{end}}<h2>what an agent gets when a session starts here</h2>
+{{if .Data.SessionGlobal}}<p class="hint">global only (no repo selected)</p>
+{{end}}{{range .Data.Session}}<div class="session-line">{{if .Marker}}<span class="scope">{{.Marker}}</span> {{end}}{{.Text}}</div>
+{{end}}{{if not .Data.Session}}<p class="empty">Nothing here.</p>
+{{end}}<h2>drift</h2>
+<pre>{{.Data.Drift}}</pre>
+<h2>connected agents</h2>
+<pre>{{.Data.Connect}}</pre>
+{{end}}
