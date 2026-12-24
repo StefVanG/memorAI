@@ -11,6 +11,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -472,7 +473,7 @@ func (s *uiServer) handleItem(w http.ResponseWriter, r *http.Request) {
 			// hand-edited store; the write gate never stores one) is
 			// not put into a text box on a page: the refusal names
 			// the way out instead.
-			if secrets.Contains(string(b)) {
+			if uiHoldsSecret(b) {
 				data.Error = "this proposal holds a value that looks like a secret, so the page does not show it for editing: reject it, or edit it with memorai approve " + id + " --edit"
 				break
 			}
@@ -481,6 +482,43 @@ func (s *uiServer) handleItem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, "item", data)
+}
+
+// uiHoldsSecret reports whether the proposal's JSON holds a
+// recognized secret in any of its decoded fields: the JSON text
+// itself is not enough — a pattern anchored at a line start (a
+// Dockerfile ENV line) does not match once the field sits after its
+// name on an indented line.
+func uiHoldsSecret(b []byte) bool {
+	if secrets.Contains(string(b)) {
+		return true
+	}
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		// Not JSON we can walk: hold it back rather than show it.
+		return true
+	}
+	var walk func(any) bool
+	walk = func(x any) bool {
+		switch t := x.(type) {
+		case string:
+			return secrets.Contains(t)
+		case []any:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+		case map[string]any:
+			for k, e := range t {
+				if secrets.Contains(k) || walk(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(v)
 }
 
 // renderStatus is render with the caller's status: a refused action

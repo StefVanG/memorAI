@@ -22,7 +22,7 @@
 <p class="details"><a href="{{.Details}}">details</a></p>
 </section>
 {{end}}<h2>what an agent gets when a session starts here</h2>
-{{if .Data.SessionGlobal}}<p class="hint">global only (no repo selected)</p>
+{{if .Data.SessionGlobal}}<p class="hint">{{.Data.SessionGlobal}}</p>
 {{end}}{{range .Data.Session}}<div class="session-line">{{if .Marker}}<span class="scope">{{.Marker}}</span> {{end}}{{.Text}}</div>
 {{end}}{{if not .Data.Session}}<p class="empty">Nothing here.</p>
 {{end}}<h2>drift</h2>

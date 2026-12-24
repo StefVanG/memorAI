@@ -449,4 +449,36 @@ func TestUIRedactsStoredSecrets(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "<textarea") {
 		t.Errorf("the edit page offers a text box for a proposal holding a secret: %s", rec.Body.String())
 	}
+
+	// A pattern anchored at a line start (a Dockerfile ENV line) is
+	// found in the decoded field, though not in the indented JSON,
+	// where the line starts with the field's name.
+	rule2 := uiRuleSeed(t, s)
+	value := "hunter2" + "hunter2"
+	envLine := "ENV DB_PASSWORD " + value
+	if err := s.d.Write(context.Background(), func(tx *sql.Tx) ([]db.Event, error) {
+		_, err := tx.Exec(`UPDATE review_items SET proposal = replace(proposal, 'keep the replies short', ?) WHERE id = ?`,
+			envLine, rule2.ID)
+		return []db.Event{{Actor: "test", Op: "update", Table: "review_items", RecordID: strconv.FormatInt(rule2.ID, 10)}}, err
+	}); err != nil {
+		t.Fatalf("plant the ENV line: %v", err)
+	}
+	rec = uiRequest(t, s, http.MethodGet, "/item/"+uiItemID(rule2)+"?edit=1", "", uiCookie(s), "")
+	if strings.Contains(rec.Body.String(), value) || strings.Contains(rec.Body.String(), "<textarea") {
+		t.Errorf("the edit page shows a field holding an ENV credential: %s", rec.Body.String())
+	}
+}
+
+// uiRuleSeed proposes one more agent rule for the secret tests.
+func uiRuleSeed(t *testing.T, s *uiServer) review.Item {
+	t.Helper()
+	it, err := review.ProposeRecord(s.d, store.Config{}, "mcp:claude", records.Record{
+		Kind: "rule", Key: "ui.test.rule2", Scope: "global",
+		Text: "keep the replies short", SourceClass: "S3",
+		Evidence: []facts.Evidence{{SourceClass: "S3", Kind: "statement", Summary: "guessed in session"}},
+	}, uiReviewNow)
+	if err != nil {
+		t.Fatalf("propose the rule: %v", err)
+	}
+	return it
 }

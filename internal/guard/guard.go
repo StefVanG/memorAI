@@ -323,7 +323,9 @@ func isBinary(data []byte) bool {
 // that commit would transfer; for a tag, the tag object itself.
 func catObject(repo, typ, id string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", repo}, "cat-file", typ, id)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	// No lazy fetch: in a partial clone a missing object is an error
+	// (the guard fails closed), never a fetch from the remote.
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("memorai: guard: git cat-file %s: %v", typ, err)

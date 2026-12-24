@@ -22,6 +22,7 @@ import (
 	"github.com/StefVanG/memorai/internal/repos"
 	"github.com/StefVanG/memorai/internal/resolve"
 	"github.com/StefVanG/memorai/internal/secrets"
+	"github.com/StefVanG/memorai/internal/store"
 )
 
 // errUnknownMemoryRepo is the 400 of /memory?repo=: the value is not
@@ -67,7 +68,7 @@ type uiMemoryData struct {
 	Facts         int
 	Answers       []uiMemoryAnswer
 	NoHits        bool
-	SessionGlobal bool // "all": the report is the global-only one
+	SessionGlobal string // why the report is the global-only one ("" when it is not)
 	Session       []uiSessionLine
 	Drift         string
 	Connect       string
@@ -196,7 +197,7 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 	var sb strings.Builder
 	wd := ""
 	if repo == "all" {
-		data.SessionGlobal = true
+		data.SessionGlobal = "global only (no repo selected)"
 	} else {
 		wd = rs[repo].Path
 	}
@@ -211,9 +212,20 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 	// for "all", whose report is global-only. A line that a global and
 	// a repo record both render cannot be told apart by its text: it
 	// is marked global/repo, never one of them by chance.
+	// The repo's scope is in the report only when its folder still
+	// resolves to it — the check SessionStartAt makes; a moved checkout
+	// gets the global-only report, and the markers follow it.
 	sessionScopes := []string{"global"}
 	if repo != "all" {
-		sessionScopes = append(sessionScopes, "repo:"+repo)
+		var names map[string]string
+		if cfg, err := store.LoadConfig(s.home); err == nil {
+			names = cfg.RepoNames
+		}
+		if id, err := repos.Identity(wd, names); err == nil && id == repo {
+			sessionScopes = append(sessionScopes, "repo:"+repo)
+		} else {
+			data.SessionGlobal = "global only: the repo's folder was not found (moved? run memorai repos scan)"
+		}
 	}
 	marks := map[string]map[string]bool{}
 	for _, kind := range []string{"rule", "decision", "lesson"} {

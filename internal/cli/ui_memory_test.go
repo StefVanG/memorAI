@@ -389,3 +389,27 @@ func TestUIRecordKeepsEvidenceState(t *testing.T) {
 		t.Errorf("the details page does not say who decided it:\n%s", body)
 	}
 }
+
+// TestUIMemoryMarkersMovedRepo: when a tracked repo's folder is gone
+// (moved, no scan since), its session-start report is the global-only
+// one; the markers follow the report, so the twin line says global,
+// and the page says the report is global only.
+func TestUIMemoryMarkersMovedRepo(t *testing.T) {
+	s, _ := newTestUIServer(t)
+	idA, _, dirA, rule, _ := uiMemorySeed(t, s)
+	twin := rule
+	twin.Scope = "repo:" + idA
+	if _, _, err := records.Add(s.d, "user", twin, uiReviewNow); err != nil {
+		t.Fatalf("store the twin rule: %v", err)
+	}
+	if err := os.Rename(dirA, dirA+"-moved"); err != nil {
+		t.Fatalf("move the repo: %v", err)
+	}
+	body := uiRequest(t, s, http.MethodGet, "/memory?repo="+idA, "", uiCookie(s), "").Body.String()
+	if strings.Contains(body, "global/repo") || strings.Contains(body, `<span class="scope">repo</span>`) {
+		t.Errorf("a global-only report carries a repo marker:\n%s", body)
+	}
+	if !strings.Contains(body, "global only") {
+		t.Errorf("the page does not say the report is global only:\n%s", body)
+	}
+}
