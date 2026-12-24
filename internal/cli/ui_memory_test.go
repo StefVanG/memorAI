@@ -413,3 +413,30 @@ func TestUIMemoryMarkersMovedRepo(t *testing.T) {
 		t.Errorf("the page does not say the report is global only:\n%s", body)
 	}
 }
+
+// TestUIMemoryOtherRepoInFolder: when another repo now sits in a
+// tracked repo's recorded folder, the view of the tracked repo is the
+// global-only report, never the other repo's lines under its name.
+func TestUIMemoryOtherRepoInFolder(t *testing.T) {
+	s, _ := newTestUIServer(t)
+	idA, idB, dirA, _, _ := uiMemorySeed(t, s)
+	evid := []facts.Evidence{{SourceClass: "S1", Kind: "statement", Summary: "stated by the user at the CLI"}}
+	if _, _, err := records.Add(s.d, "user", records.Record{Kind: "decision", Key: "ui.mem.beta", Scope: "repo:" + idB,
+		Text: "beta-only choice", Question: "which?", SourceClass: "S1", DecidedBy: "user", Evidence: evid}, uiReviewNow); err != nil {
+		t.Fatalf("store the beta decision: %v", err)
+	}
+	dirB := filepath.Join(filepath.Dir(dirA), "beta")
+	if err := os.Rename(dirA, dirA+"-moved"); err != nil {
+		t.Fatalf("move alpha: %v", err)
+	}
+	if err := os.Rename(dirB, dirA); err != nil {
+		t.Fatalf("put beta in alpha's folder: %v", err)
+	}
+	body := uiRequest(t, s, http.MethodGet, "/memory?repo="+idA, "", uiCookie(s), "").Body.String()
+	if strings.Contains(body, "beta-only choice") {
+		t.Errorf("the alpha view shows beta's records:\n%s", body)
+	}
+	if !strings.Contains(body, "global only") {
+		t.Errorf("the alpha view does not say the report is global only:\n%s", body)
+	}
+}

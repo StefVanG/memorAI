@@ -194,12 +194,26 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 	// The session-start text: the exact report the hook prints for
 	// the view — for a repo, from its recorded path; for "all", the
 	// global-only report, said so on the page.
+	// A repo's report comes from its recorded folder only while that
+	// folder is still this repo: a moved checkout (or another repo now
+	// in its place) gets the global-only report, said so on the page,
+	// never another repo's lines under this repo's name.
 	var sb strings.Builder
 	wd := ""
+	sessionScopes := []string{"global"}
 	if repo == "all" {
 		data.SessionGlobal = "global only (no repo selected)"
 	} else {
-		wd = rs[repo].Path
+		var names map[string]string
+		if cfg, err := store.LoadConfig(s.home); err == nil {
+			names = cfg.RepoNames
+		}
+		if id, err := repos.Identity(rs[repo].Path, names); err == nil && id == repo {
+			wd = rs[repo].Path
+			sessionScopes = append(sessionScopes, "repo:"+repo)
+		} else {
+			data.SessionGlobal = "global only: the repo's folder was not found (moved? run memorai repos scan)"
+		}
 	}
 	if err := SessionStartAt(s.d, s.home, wd, &sb, s.now()); err != nil {
 		return nil, err
@@ -212,21 +226,7 @@ func (s *uiServer) memoryPageData(repo, qtext string) (*uiMemoryData, error) {
 	// for "all", whose report is global-only. A line that a global and
 	// a repo record both render cannot be told apart by its text: it
 	// is marked global/repo, never one of them by chance.
-	// The repo's scope is in the report only when its folder still
-	// resolves to it — the check SessionStartAt makes; a moved checkout
-	// gets the global-only report, and the markers follow it.
-	sessionScopes := []string{"global"}
-	if repo != "all" {
-		var names map[string]string
-		if cfg, err := store.LoadConfig(s.home); err == nil {
-			names = cfg.RepoNames
-		}
-		if id, err := repos.Identity(wd, names); err == nil && id == repo {
-			sessionScopes = append(sessionScopes, "repo:"+repo)
-		} else {
-			data.SessionGlobal = "global only: the repo's folder was not found (moved? run memorai repos scan)"
-		}
-	}
+	// The markers use the report's own scopes (sessionScopes, above).
 	marks := map[string]map[string]bool{}
 	for _, kind := range []string{"rule", "decision", "lesson"} {
 		cur, err := records.Current(s.d, kind, sessionScopes)
