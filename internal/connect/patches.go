@@ -1,0 +1,268 @@
+// patches.go: the file patches the tools yet to be connected build
+// on. The JSON entry patch edits a tool's MCP registration in its
+// JSON config file, order-preserving over jsonedit's document: the
+// user's own entries, key order, number and string text and the
+// trailing newline stay byte-identical. The marked TOML block writes
+// a tool's TOML config as plain text — no TOML library: the block is
+// ours — between two marker lines, and nothing outside them is ever
+// touched.
+package connect
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// jsonEntryPatch is the file patch for a tool's MCP registration in
+// its JSON config file: it sets the value at path, creating missing
+// parent objects (appended at the end of their parent) and refusing
+// — with an error naming the file and the key — a node on the path
+// that exists but is not an object, never replacing it: replacing it
+// would drop the user's content. An equal entry leaves the input
+// bytes unchanged; an entry that differs (an older binary path, say)
+// is replaced. Unpatch removes only the last key: the parents stay,
+// even if now empty, and a missing key or parent leaves the input
+// unchanged. An empty or missing file is {}.
+func jsonEntryPatch(file string, path []string, value func() jval) (
+	patch func(old []byte) ([]byte, error),
+	unpatch func(cur []byte) ([]byte, error),
+) {
+	if len(path) == 0 {
+		err := fmt.Errorf("not edited: %s: an empty path", file)
+		return func(_ []byte) ([]byte, error) { return nil, err },
+			func(_ []byte) ([]byte, error) { return nil, err }
+	}
+	// walkTo returns the object that holds the key at the end of
+	// path, following path[:len-1]; a missing parent is created
+	// (appended at the end of its parent) when create is set, and
+	// reported as a nil object otherwise. A parent on the path that
+	// exists but is not an object is refused, never replaced:
+	// replacing it would drop the user's content.
+	walkTo := func(doc *jobj, create bool) (*jobj, error) {
+		cur := doc
+		for _, key := range path[:len(path)-1] {
+			v := cur.get(key)
+			if v == nil {
+				if !create {
+					return nil, nil
+				}
+				next := &jobj{}
+				cur.set(key, next)
+				cur = next
+				continue
+			}
+			obj, ok := v.(*jobj)
+			if !ok {
+				return nil, fmt.Errorf("not edited: %s: %q is not an object", file, key)
+			}
+			cur = obj
+		}
+		return cur, nil
+	}
+	patch = func(old []byte) ([]byte, error) {
+		doc, err := jsonDoc(old)
+		if err != nil {
+			return nil, fmt.Errorf("not edited: %s: %v", file, err)
+		}
+		parent, err := walkTo(doc, true)
+		if err != nil {
+			return nil, err
+		}
+		last := path[len(path)-1]
+		next := value()
+		if existing := parent.get(last); existing != nil && jvalEqual(existing, next) {
+			// An equal entry: the input bytes stay unchanged.
+			return old, nil
+		}
+		// A missing key is set; an entry that differs (an older
+		// binary path) is replaced in place.
+		parent.set(last, next)
+		return encodeOrdered(file, doc, old)
+	}
+	unpatch = func(cur []byte) ([]byte, error) {
+		doc, err := jsonDoc(cur)
+		if err != nil {
+			return nil, fmt.Errorf("not edited: %s: %v", file, err)
+		}
+		parent, err := walkTo(doc, false)
+		if err != nil {
+			return nil, err
+		}
+		if parent == nil {
+			// A missing parent: the entry was never set.
+			return cur, nil
+		}
+		last := path[len(path)-1]
+		if parent.get(last) == nil {
+			// A missing key: the file stays as it is.
+			return cur, nil
+		}
+		// Only the last key is removed: the parents stay, even if
+		// now empty.
+		parent.remove(last)
+		return encodeOrdered(file, doc, cur)
+	}
+	return patch, unpatch
+}
+
+// jvalEqual reports whether two nodes carry the same JSON value: on
+// decoded content (a number's value, not its text; object key order
+// and raw forms aside), so a file the owner hand-formatted
+// differently is still recognised as "our entry" and left untouched.
+func jvalEqual(a, b jval) bool {
+	switch x := a.(type) {
+	case *jobj:
+		y, ok := b.(*jobj)
+		if !ok || len(x.pairs) != len(y.pairs) {
+			return false
+		}
+		for _, p := range x.pairs {
+			q := y.get(p.key)
+			if q == nil || !jvalEqual(p.v, q) {
+				return false
+			}
+		}
+		return true
+	case *jarr:
+		y, ok := b.(*jarr)
+		if !ok || len(x.items) != len(y.items) {
+			return false
+		}
+		for i := range x.items {
+			if !jvalEqual(x.items[i], y.items[i]) {
+				return false
+			}
+		}
+		return true
+	case jstr:
+		y, ok := b.(jstr)
+		return ok && x.s == y.s
+	case jnum:
+		// A number is compared by value (1.0 and 1 are the same
+		// entry), falling back to the text when it is not a float
+		// at all.
+		y, ok := b.(jnum)
+		if !ok {
+			return false
+		}
+		if af, aerr := strconv.ParseFloat(x.text, 64); aerr == nil {
+			if bf, berr := strconv.ParseFloat(y.text, 64); berr == nil {
+				return af == bf
+			}
+		}
+		return x.text == y.text
+	case jbool:
+		y, ok := b.(jbool)
+		return ok && x.b == y.b
+	case jnull:
+		_, ok := b.(jnull)
+		return ok
+	default:
+		return false
+	}
+}
+
+// tomlBlockPatch is the file patch for a tool's TOML config file:
+// block — the text between the two marker lines, without a trailing
+// newline — sits between
+//
+//	# memorai:begin (written by memorai connect; memorai connect --undo removes it)
+//	# memorai:end
+//
+// and nothing outside the markers is ever touched. There is no TOML
+// library: the block is ours and the edit is text. Patch appends the
+// block — one blank line before it when the file is not empty and
+// ends with a newline — and the result ends with a newline; a marked
+// block already there is replaced in place, the input bytes
+// unchanged when the block is already there. Unpatch removes the
+// marker lines and everything between them, plus the one line
+// terminator Patch wrote before the begin marker — the blank line
+// for a file that ended with a newline, the terminator Patch added
+// for one that did not: unpatch(patch(x)) is x exactly. A begin
+// marker without an end marker is an error naming the file: a
+// half-removed block is never edited or guessed at.
+func tomlBlockPatch(file, block string) (
+	patch func(old []byte) ([]byte, error),
+	unpatch func(cur []byte) ([]byte, error),
+) {
+	const begin = "# memorai:begin (written by memorai connect; memorai connect --undo removes it)"
+	const end = "# memorai:end"
+	marked := begin + "\n" + block + "\n" + end
+
+	// bounds finds the marked block in s: beginAt the start of the
+	// begin line, endAt the start of the end line, endAfter the end
+	// of the end line (past its newline when there is one). Both
+	// markers must start their line; a begin without an end is an
+	// error naming the file.
+	bounds := func(s string) (found bool, beginAt, endAt, endAfter int, err error) {
+		i := strings.Index(s, begin)
+		if i < 0 || (i > 0 && s[i-1] != '\n') {
+			return false, 0, 0, 0, nil
+		}
+		rest := s[i+len(begin):]
+		j := strings.Index(rest, end)
+		if j <= 0 || rest[j-1] != '\n' {
+			return false, 0, 0, 0,
+				fmt.Errorf("not edited: %s: the memorAI block has no end marker", file)
+		}
+		endAt = i + len(begin) + j
+		endAfter = endAt + len(end)
+		if k := strings.IndexByte(s[endAfter:], '\n'); k >= 0 {
+			endAfter += k + 1
+		}
+		return true, i, endAt, endAfter, nil
+	}
+	patch = func(old []byte) ([]byte, error) {
+		s := string(old)
+		found, beginAt, endAt, endAfter, err := bounds(s)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			// A marked block is replaced in place: the bytes stay
+			// unchanged when the block is already there.
+			if s[beginAt+len(begin)+1:endAt] == block {
+				return old, nil
+			}
+			out := s[:beginAt] + marked
+			if endAfter > endAt+len(end) {
+				// The end line carried a newline: keep one.
+				out += "\n"
+			}
+			return []byte(out + s[endAfter:]), nil
+		}
+		// No marked block: append it, the result ending with a
+		// newline. Exactly one newline goes before the begin
+		// marker: the blank line for a file that ends with a
+		// newline, and the line terminator for one that does not —
+		// the two files must patch to different bytes, and the
+		// unpatch removes exactly that one newline, giving back
+		// the original bytes exactly either way.
+		if len(strings.TrimSpace(s)) == 0 {
+			return []byte(marked + "\n"), nil
+		}
+		return []byte(s + "\n" + marked + "\n"), nil
+	}
+	unpatch = func(cur []byte) ([]byte, error) {
+		s := string(cur)
+		found, beginAt, _, endAfter, err := bounds(s)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return cur, nil
+		}
+		at := beginAt
+		if at > 0 {
+			// The line terminator Patch wrote before the begin
+			// marker goes too: the blank line for a file that
+			// ended with a newline, the terminator Patch added for
+			// one that did not — so the original bytes come back
+			// exactly.
+			at--
+		}
+		return []byte(s[:at] + s[endAfter:]), nil
+	}
+	return patch, unpatch
+}

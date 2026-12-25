@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -323,5 +324,91 @@ func TestSessionStartAtMatchesCwd(t *testing.T) {
 	}
 	if strings.Contains(outside.String(), "picture:") {
 		t.Fatalf("report outside every repo = %q, want no picture line", outside.String())
+	}
+}
+
+// TestSessionStartFormatVibe (v1 plan D1, task 1): --format vibe is
+// the whole report as one line of JSON — the shape a tool's
+// session_start hook reads from stdout: the context is the text
+// report byte-identical; with an uninitialized home the output is
+// still valid JSON, the error line as the context, and the exit code
+// stays 0 (a hook must never break the session); an unknown format
+// falls back to the text report; the receiving sighting rule is
+// unchanged (only a delivered report).
+func TestSessionStartFormatVibe(t *testing.T) {
+	home, repoPath, now := mainEnv(t)
+	var out, errOut bytes.Buffer
+	if rc := cli.Run([]string{"rule", "vibe.format.rule", "the vibe rule holds"}, &out, &errOut, now); rc != 0 {
+		t.Fatalf("rule exited %d: %s%s", rc, out.String(), errOut.String())
+	}
+	t.Chdir(repoPath)
+
+	var textOut, defOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start", "--format", "text"}, &textOut, &errOut, now); rc != 0 {
+		t.Fatalf("session-start --format text exited %d: %s", rc, textOut.String())
+	}
+	// The default is today's output, byte-identical.
+	if rc := cli.Run([]string{"session-start"}, &defOut, &errOut, now); rc != 0 {
+		t.Fatalf("session-start exited %d: %s", rc, defOut.String())
+	}
+	if defOut.String() != textOut.String() {
+		t.Fatalf("default session-start =\n%s\nwant the --format text output:\n%s", defOut.String(), textOut.String())
+	}
+
+	var vibeOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start", "--format", "vibe", "--client", "vibe-client"}, &vibeOut, &errOut, now); rc != 0 {
+		t.Fatalf("session-start --format vibe exited %d, want 0: %s", rc, vibeOut.String())
+	}
+	if n := strings.Count(vibeOut.String(), "\n"); n != 1 || !strings.HasSuffix(vibeOut.String(), "\n") {
+		t.Fatalf("vibe output = %q, want one line of JSON plus the trailing newline", vibeOut.String())
+	}
+	type vibe struct {
+		HookSpecificOutput struct {
+			AdditionalContext string `json:"additional_context"`
+		} `json:"hook_specific_output"`
+	}
+	var decoded vibe
+	if err := json.Unmarshal(vibeOut.Bytes(), &decoded); err != nil {
+		t.Fatalf("vibe output is not valid JSON: %v: %s", err, vibeOut.String())
+	}
+	if decoded.HookSpecificOutput.AdditionalContext != textOut.String() {
+		t.Fatalf("additional_context =\n%q\nwant the --format text output:\n%q",
+			decoded.HookSpecificOutput.AdditionalContext, textOut.String())
+	}
+
+	// A delivered vibe report records the receiving sighting, the
+	// same rule as the text report.
+	d := openDB(t, home)
+	all, err := sightings.List(d)
+	if err != nil {
+		t.Fatalf("sightings.List: %v", err)
+	}
+	if len(all) != 1 || all[0].Client != "vibe-client" || all[0].Kind != sightings.Receiving {
+		t.Fatalf("sightings = %#v, want one receiving row for vibe-client", all)
+	}
+
+	// An unknown format is ignored: the hook path never fails.
+	var unknownOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start", "--format", "bogus"}, &unknownOut, &errOut, now); rc != 0 {
+		t.Fatalf("session-start --format bogus exited %d, want 0: %s", rc, unknownOut.String())
+	}
+	if unknownOut.String() != textOut.String() {
+		t.Fatalf("unknown format output =\n%s\nwant the text report:\n%s", unknownOut.String(), textOut.String())
+	}
+
+	// An uninitialized home: still valid JSON, the error line as the
+	// context, exit 0.
+	t.Setenv("MEMORAI_HOME", t.TempDir())
+	var initOut bytes.Buffer
+	if rc := cli.Run([]string{"session-start", "--format", "vibe"}, &initOut, &errOut, now); rc != 0 {
+		t.Fatalf("session-start --format vibe (uninitialized home) exited %d, want 0: %s", rc, initOut.String())
+	}
+	var initDecoded vibe
+	if err := json.Unmarshal(initOut.Bytes(), &initDecoded); err != nil {
+		t.Fatalf("uninitialized vibe output is not valid JSON: %v: %s", err, initOut.String())
+	}
+	if !strings.Contains(initDecoded.HookSpecificOutput.AdditionalContext, "memorai:") {
+		t.Fatalf("uninitialized additional_context = %q, want the error line",
+			initDecoded.HookSpecificOutput.AdditionalContext)
 	}
 }

@@ -6,6 +6,8 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -30,8 +32,18 @@ const maxSessionStartLines = 40
 // that is ever invoked wrong must still report, not fail. The
 // --client flag names the agent the hook runs for: a receiving
 // sighting is recorded for that client and the working directory's
-// repo.
+// repo. The --format flag names the output: text (today's lines) or
+// vibe — an unknown value is ignored, the text report printed: the
+// hook path must never fail.
 func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
+	fs := flag.NewFlagSet("session-start", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	client := fs.String("client", "", "the agent client to record a receiving sighting for")
+	format := fs.String("format", "text", "the report format: text or vibe")
+	_ = fs.Parse(rest) // a wrong invocation still reports, not fails
+	if *format == "vibe" {
+		return runSessionStartVibe(stdout, *client, now)
+	}
 	d, err := openDB(store.Home())
 	if err != nil {
 		// The error text appears once: the home error already
@@ -40,10 +52,6 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 		return 0
 	}
 	defer d.Close()
-	fs := flag.NewFlagSet("session-start", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	client := fs.String("client", "", "the agent client to record a receiving sighting for")
-	_ = fs.Parse(rest) // a wrong invocation still reports, not fails
 	err = SessionStart(d, store.Home(), stdout, now)
 	if err != nil {
 		fmt.Fprintf(stdout, "memorai: %s\n", unprefixed(err))
@@ -51,22 +59,79 @@ func runSessionStart(rest []string, stdout io.Writer, now time.Time) int {
 	// The receiving sighting means the session got the rules: it is
 	// recorded only after the report was delivered, never for a
 	// failed one.
-	if *client != "" && err == nil {
-		// The working directory's repo, or global outside a
-		// repo (or when it cannot be resolved).
-		repo := "global"
-		if cfg, err := store.LoadConfig(store.Home()); err == nil {
-			if wd, err := os.Getwd(); err == nil {
-				if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
-					repo = id
-				}
+	recordReceiving(d, store.Home(), *client, now, err == nil)
+	return 0
+}
+
+// runSessionStartVibe is the session hook for the tools whose
+// session_start hook reads one line of JSON from the hook's stdout:
+// the whole report as {"hook_specific_output":{"additional_context":
+// "<the text report>"}}, built with encoding/json, never by string
+// concatenation. On any error — an uninitialized home, an unreadable
+// store — the output is still that JSON, the error line as the
+// context, and the exit code stays 0: a hook must never break the
+// user's session.
+func runSessionStartVibe(stdout io.Writer, client string, now time.Time) int {
+	report := ""
+	var err error
+	var d *db.DB
+	d, err = openDB(store.Home())
+	if err == nil {
+		defer d.Close()
+		var buf bytes.Buffer
+		err = SessionStart(d, store.Home(), &buf, now)
+		if err == nil {
+			report = buf.String()
+		}
+	}
+	if err != nil {
+		// The same error line the text report prints, as the
+		// context: the text appears exactly once.
+		report = "memorai: " + unprefixed(err)
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(vibeOutput{HookSpecificOutput: vibeOutputHook{
+		AdditionalContext: report,
+	}}) != nil {
+		return 0 // a report that cannot be built is still not a failing session
+	}
+	if _, werr := stdout.Write(out.Bytes()); werr != nil {
+		return 0 // a report that could not be written was not delivered
+	}
+	recordReceiving(d, store.Home(), client, now, err == nil)
+	return 0
+}
+
+// vibeOutput is the one line of JSON the tools' session_start hooks
+// read from stdout.
+type vibeOutput struct {
+	HookSpecificOutput vibeOutputHook `json:"hook_specific_output"`
+}
+
+type vibeOutputHook struct {
+	AdditionalContext string `json:"additional_context"`
+}
+
+// recordReceiving records the receiving sighting for client — the
+// working directory's repo, or global outside a repo (or when it
+// cannot be resolved) — only when delivered is set: the report was
+// delivered, never for a failed one. The error is dropped: a
+// sighting must never fail the session.
+func recordReceiving(d *db.DB, home, client string, now time.Time, delivered bool) {
+	if d == nil || client == "" || !delivered {
+		return
+	}
+	repo := "global"
+	if cfg, err := store.LoadConfig(home); err == nil {
+		if wd, err := os.Getwd(); err == nil {
+			if id, err := repos.Identity(wd, cfg.RepoNames); err == nil {
+				repo = id
 			}
 		}
-		// The error is dropped: a sighting must never fail the
-		// session.
-		_ = sightings.Record(d, *client, sightings.Receiving, repo, now)
 	}
-	return 0
+	_ = sightings.Record(d, client, sightings.Receiving, repo, now)
 }
 
 // SessionStart is the session hook report for the data home home: it
