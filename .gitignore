@@ -14,3 +14,4 @@ bin/
 .agents/wsp/personal.md
 /secrets/
 .ai/private/
+.ai/runs/
