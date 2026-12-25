@@ -222,7 +222,7 @@ func tomlBlockPatch(file, block string) (
 		if found {
 			// A marked block is replaced in place: the bytes stay
 			// unchanged when the block is already there.
-			if s[beginAt+len(begin)+1:endAt] == block {
+			if s[beginAt+len(begin)+1:endAt] == block+"\n" {
 				return old, nil
 			}
 			out := s[:beginAt] + marked
