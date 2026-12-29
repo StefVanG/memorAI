@@ -54,7 +54,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	// The tool config-dir overrides are pinned to unset, so the
 	// tools resolve under the temp user home no matter what the
 	// machine has set.
-	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME"} {
+	for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "QWEN_HOME",
+		"OPENCODE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "VIBE_HOME"} {
 		t.Setenv(k, "")
 	}
 	return f
@@ -108,7 +109,7 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 				}
 				f.mcp[name]["memorai"] = true
 				if file, ok := f.registrationFile(name); ok {
-					f.setRegistration(file, true)
+					f.writeRegistration(name, file, true)
 				}
 				return []byte("added"), nil
 			}
@@ -119,7 +120,7 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 			if a == "memorai" {
 				delete(f.mcp[name], "memorai")
 				if file, ok := f.registrationFile(name); ok {
-					f.setRegistration(file, false)
+					f.writeRegistration(name, file, false)
 				}
 				return []byte("removed"), nil
 			}
@@ -132,15 +133,94 @@ func (f *testEnv) run(name string, args ...string) ([]byte, error) {
 // registrationFile is the file the fake tool CLI rewrites on an mcp
 // add/remove, the registration state connect reads: claude's
 // .claude.json in the user home, qwen's settings.json in its config
-// dir. Codex has none here: connect still asks its CLI.
+// dir, pi's mcp.json in its agent dir, vibe's config.toml in its
+// home. Codex and opencode have none here: connect still asks the
+// codex CLI, and opencode is registered by a file patch, never a CLI
+// call.
 func (f *testEnv) registrationFile(name string) (string, bool) {
 	switch name {
 	case "claude":
 		return filepath.Join(f.home, ".claude.json"), true
 	case "qwen":
 		return filepath.Join(f.home, ".qwen", "settings.json"), true
+	case "pi":
+		return filepath.Join(f.home, ".pi", "agent", "mcp.json"), true
+	case "vibe":
+		return filepath.Join(f.home, ".vibe", "config.toml"), true
 	}
 	return "", false
+}
+
+// writeRegistration keeps the fake CLI's registration state in its
+// own file: the JSON mcpServers form for claude, qwen and pi (the
+// shared setRegistration), the TOML [[mcp_servers]] table for vibe
+// (its config is TOML, not JSON).
+func (f *testEnv) writeRegistration(name, file string, on bool) {
+	if name == "vibe" {
+		f.setVibeRegistration(file, on)
+		return
+	}
+	f.setRegistration(file, on)
+}
+
+// setVibeRegistration adds or removes the fake vibe CLI's memorai
+// [[mcp_servers]] table in config.toml, creating the file and its
+// folder like the real CLI and keeping every other line.
+func (f *testEnv) setVibeRegistration(file string, on bool) {
+	t := f.t
+	data, err := os.ReadFile(file)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("the fake CLI cannot read %s: %v", file, err)
+	}
+	s := string(data)
+	if on {
+		if strings.Contains(s, `name = "memorai"`) {
+			return
+		}
+		if s != "" && !strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
+		s += "\n[[mcp_servers]]\nname = \"memorai\"\ncommand = \"" + f.bin + "\"\nargs = [\"mcp\"]\n"
+	} else {
+		s = removeVibeMemoraiTable(s)
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatalf("the fake CLI cannot make %s: %v", filepath.Dir(file), err)
+	}
+	if err := os.WriteFile(file, []byte(s), 0o600); err != nil {
+		t.Fatalf("the fake CLI cannot write %s: %v", file, err)
+	}
+}
+
+// removeVibeMemoraiTable drops the [[mcp_servers]] table whose name
+// is memorai, the way the real vibe mcp remove does: a table runs to
+// the next header line, and every other table stays.
+func removeVibeMemoraiTable(s string) string {
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	i := 0
+	for i < len(lines) {
+		if strings.TrimSpace(lines[i]) == "[[mcp_servers]]" {
+			j := i
+			for j+1 < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[j+1]), "[") {
+				j++
+			}
+			isMemorai := false
+			for k := i; k <= j; k++ {
+				if strings.TrimSpace(lines[k]) == `name = "memorai"` {
+					isMemorai = true
+				}
+			}
+			if !isMemorai {
+				out = append(out, lines[i:j+1]...)
+			}
+			i = j + 1
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	return strings.Join(out, "\n")
 }
 
 // setRegistration adds or removes the fake CLI's memorai entry in
@@ -166,7 +246,10 @@ func (f *testEnv) setRegistration(file string, on bool) {
 	} else if servers != nil {
 		delete(servers, "memorai")
 		if len(servers) == 0 {
+			// The last server is gone: the empty section goes too,
+			// like the real CLIs' own remove.
 			servers = nil
+			delete(doc, "mcpServers")
 		}
 	}
 	if servers != nil {

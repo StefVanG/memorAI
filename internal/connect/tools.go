@@ -1,21 +1,24 @@
-// tools.go: the three tool specs connect supports, from the v1
-// survey (.ai/survey-v1.md, checked against each tool's docs and a
-// real install): the MCP registration commands, the session-start
-// hook files, the client names that identify the tools' sessions,
+// tools.go: the tool specs connect supports, from the v1 survey
+// (.ai/survey-v1.md, checked against each tool's docs and a real
+// install): the MCP registration (a CLI command or a file patch),
+// the session-start channel (hook file, instruction block or TOML
+// hook block), the client names that identify the tools' sessions,
 // and the one trust step only the user can take.
 package connect
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // serverName is the MCP server name memorAI registers under in each
 // tool.
 const serverName = "memorai"
 
-// toolSpecs is the list behind Tools(): claude-code, codex and
-// qwen-code, with the ids memorai setup uses.
+// toolSpecs is the list behind Tools(): the six tools connect
+// supports, the first three being the ids memorai setup uses.
 var toolSpecs = []Tool{
 	{
 		ID:                  "claude-code",
@@ -84,6 +87,136 @@ var toolSpecs = []Tool{
 			}, nil
 		},
 	},
+	{
+		// OpenCode registers by a file patch, not a CLI call: it has
+		// no remove command, and a patch gives a symmetric undo. It
+		// passes the MCP server instructions to the model, so a
+		// connected sighting also proves receiving.
+		ID:                  "opencode",
+		Binary:              "opencode",
+		ClientNames:         []string{"opencode"},
+		InjectsInstructions: true,
+		Actions: func(env Env) ([]Action, error) {
+			// The config dir: $OPENCODE_CONFIG_DIR when set, else
+			// <home>/.config/opencode (XDG-style, not a plain
+			// <home>/.opencode).
+			dir := agentConfigDir(env, "OPENCODE_CONFIG_DIR",
+				filepath.Join(".config", "opencode"))
+			file := filepath.Join(dir, "opencode.json")
+			if cur, err := readExistingFile(file); err != nil {
+				return nil, err
+			} else if cur == nil {
+				// A .jsonc holds comments the JSON edit cannot keep:
+				// refuse with the file named, never write a second
+				// config. An opencode.json already present is the
+				// user's and is patched regardless of a .jsonc.
+				if jsonc := filepath.Join(dir, "opencode.jsonc"); fileExists(jsonc) {
+					return nil, fmt.Errorf("not edited: %s: opencode.json is missing and a .jsonc cannot keep comments memorAI would write; add memorai by hand or rename it to opencode.json", jsonc)
+				}
+			}
+			// The entry the tool's own `opencode mcp add --global`
+			// writes, under mcp.servers.
+			patch, unpatch := jsonEntryPatch(file, []string{"mcp", "servers", serverName},
+				func() jval {
+					return &jobj{pairs: []jkv{
+						{key: "type", v: jstr{s: "local"}},
+						{key: "command", v: &jarr{items: []jval{
+							jstr{s: env.Bin}, jstr{s: "mcp"},
+						}}},
+					}}
+				})
+			return []Action{{
+				Tool:     "opencode",
+				Describe: "register memorai with opencode: write mcp.servers.memorai to " + file,
+				File:     file,
+				Patch:    patch,
+				Unpatch:  unpatch,
+			}}, nil
+		},
+	},
+	{
+		// Pi has no session-start hook: the rules arrive through the
+		// instruction block in its global AGENTS.md, read at session
+		// start. The agent's memorai_session_start call records the
+		// receiving sighting.
+		ID:          "pi",
+		Binary:      "pi",
+		ClientNames: []string{"pi"},
+		TrustStep:   "Pi asks once per folder whether to trust it",
+		Actions: func(env Env) ([]Action, error) {
+			// The agent dir: $PI_CODING_AGENT_DIR when set, else
+			// <home>/.pi/agent.
+			dir := agentConfigDir(env, "PI_CODING_AGENT_DIR",
+				filepath.Join(".pi", "agent"))
+			instruction, uninstruction := InstructionBlock()
+			return []Action{
+				// pi mcp add rewrites mcp.json itself.
+				commandAction("pi",
+					"register memorai with pi: pi mcp add memorai -- "+env.Bin+" mcp",
+					[]string{"pi", "mcp", "add", serverName, "--", env.Bin, "mcp"},
+					[]string{"pi", "mcp", "remove", serverName},
+					[]string{filepath.Join(dir, "mcp.json")}),
+				{
+					Tool:     "pi",
+					Describe: "write the memorai instruction block to " + filepath.Join(dir, "AGENTS.md"),
+					File:     filepath.Join(dir, "AGENTS.md"),
+					Patch:    instruction,
+					Unpatch:  uninstruction,
+				},
+			}, nil
+		},
+	},
+	{
+		// Mistral Vibe starts the MCP server in the repo and runs its
+		// session_start hook there: the hook's stdout must be the
+		// JSON Vibe's hooks speak, hence --format vibe.
+		ID:          "mistral-vibe",
+		Binary:      "vibe",
+		ClientNames: []string{"mistral-vibe"},
+		TrustStep:   "Mistral Vibe asks once per folder whether to trust it",
+		Actions: func(env Env) ([]Action, error) {
+			// The home: $VIBE_HOME when set, else <home>/.vibe.
+			dir := agentConfigDir(env, "VIBE_HOME", ".vibe")
+			hookFile := filepath.Join(dir, "hooks.toml")
+			// The command is a TOML basic string: escape backslash
+			// and double quote in it.
+			command := tomlBasicString(shellWord(env.Bin) +
+				" session-start --client mistral-vibe --format vibe")
+			block := "[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"" + command + "\""
+			patch, unpatch := tomlBlockPatch(hookFile, block)
+			return []Action{
+				// vibe mcp add rewrites config.toml itself.
+				commandAction("mistral-vibe",
+					"register memorai with mistral-vibe: vibe mcp add memorai --transport stdio --command "+env.Bin+" --arg mcp",
+					[]string{"vibe", "mcp", "add", serverName, "--transport", "stdio", "--command", env.Bin, "--arg", "mcp"},
+					[]string{"vibe", "mcp", "remove", serverName},
+					[]string{filepath.Join(dir, "config.toml")}),
+				{
+					Tool:     "mistral-vibe",
+					Describe: "write the memorai session_start hook block to " + hookFile,
+					File:     hookFile,
+					Patch:    patch,
+					Unpatch:  unpatch,
+				},
+			}, nil
+		},
+	},
+}
+
+// fileExists reports whether path exists and is not a symlink: the
+// opencode .jsonc check only needs the file's presence, but a link
+// would be edited through, so it counts as present and refuses too.
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// tomlBasicString is one value of a TOML basic (double-quoted)
+// string: only backslash and double quote need escaping.
+func tomlBasicString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
 }
 
 // agentConfigDir resolves a tool's config directory from the env's

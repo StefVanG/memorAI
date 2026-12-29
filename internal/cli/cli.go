@@ -290,7 +290,7 @@ Usage:
   memorai mcp
   memorai setup <agent>
   memorai setup model [--yes] [--model NAME] [--replace]
-  memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
+  memorai connect [claude-code|codex|qwen-code|opencode|pi|mistral-vibe]... [--yes] [--undo] [--status]
   memorai guard <repo>
   memorai history survey
   memorai backfill [--max N]
@@ -2767,7 +2767,7 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 	status := fs.Bool("status", false, "report each tool's connection status")
 	pos, err := parseArgs(fs, rest)
 	if err != nil {
-		return usageErr(stderr, "usage: memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]")
+		return usageErr(stderr, "usage: memorai connect [claude-code|codex|qwen-code|opencode|pi|mistral-vibe]... [--yes] [--undo] [--status]")
 	}
 	if *status && (*undo || *yes) {
 		return usageErr(stderr, "connect --status takes no tools and no --yes or --undo")
@@ -2788,7 +2788,7 @@ func runConnect(rest []string, stdin io.Reader, stdout, stderr io.Writer, now ti
 	}
 	if len(tools) == 0 {
 		if len(pos) == 0 {
-			fmt.Fprintln(stdout, "no supported agent tools found on PATH (claude, codex or qwen)")
+			fmt.Fprintln(stdout, "no supported agent tools found on PATH (claude, codex, qwen, opencode, pi or vibe)")
 			return 1
 		}
 		return fail(fmt.Errorf("none of the requested tools are installed: %s", strings.Join(pos, ", ")), stderr)
@@ -2897,7 +2897,7 @@ func connectTools(pos []string, env connect.Env) ([]connect.Tool, error) {
 			}
 		}
 		if found == nil {
-			return nil, fmt.Errorf("unknown tool %q (want claude-code, codex or qwen-code)", p)
+			return nil, fmt.Errorf("unknown tool %q (want claude-code|codex|qwen-code|opencode|pi|mistral-vibe)", p)
 		}
 		if !seen[found.ID] {
 			seen[found.ID] = true
@@ -2920,9 +2920,10 @@ func connectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Tim
 // writeConnectStatus writes the connect status to w: two lines per
 // tool, the two checks from the sightings (the repo by its logical
 // name), then the tool's memorai skill state and the tool's calls of
-// memorAI's MCP tools over the 7 days before now. A skill-read or
-// count-read error is printed in its part of the line and does not
-// fail the status; only StatusOf failing does.
+// memorAI's MCP tools over the 7 days before now — a tool without a
+// skill action prints no skill part. A skill-read or count-read error
+// is printed in its part of the line and does not fail the status;
+// only StatusOf failing does.
 func writeConnectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now time.Time, w io.Writer) error {
 	sts, err := connect.StatusOf(d, tools)
 	if err != nil {
@@ -2934,13 +2935,20 @@ func writeConnectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now tim
 	for i, t := range tools {
 		// Two lines per tool: the connection, then the skill and the
 		// use under it, aligned with the checks — one line ran past
-		// 250 characters and wrapped mid-part in a terminal.
-		fmt.Fprintf(w, "%-11s  %s · %s\n%13s%s · %s", sts[i].Tool,
+		// 250 characters and wrapped mid-part in a terminal. A tool
+		// without a skill action prints no skill part: the used part
+		// stands alone.
+		fmt.Fprintf(w, "%-11s  %s · %s\n", sts[i].Tool,
 			statusCheck("connected", sts[i].Connected, byID),
-			statusCheck("receiving", sts[i].Receiving, byID),
-			"",
-			skillStatusPart(env, t),
-			usageUsedPart(d, t, now))
+			statusCheck("receiving", sts[i].Receiving, byID))
+		parts := []string{skillStatusPart(env, t), usageUsedPart(d, t, now)}
+		seen := parts[:0]
+		for _, p := range parts {
+			if p != "" {
+				seen = append(seen, p)
+			}
+		}
+		fmt.Fprintf(w, "%13s%s", "", strings.Join(seen, " · "))
 		if never := usageNeverPart(d, t, now); never != "" {
 			fmt.Fprintf(w, " · %s", never)
 		}
@@ -2955,6 +2963,12 @@ func writeConnectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now tim
 func skillStatusPart(env connect.Env, t connect.Tool) string {
 	state, err := connect.SkillState(env, t)
 	if err != nil {
+		// A tool without a skill action (opencode, pi and
+		// mistral-vibe in v1 plan D1) prints no skill part, not an
+		// error.
+		if errors.Is(err, connect.ErrNoSkill) {
+			return ""
+		}
 		return "skill: " + err.Error()
 	}
 	switch state {

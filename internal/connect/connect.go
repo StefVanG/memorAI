@@ -12,6 +12,7 @@ package connect
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,7 +82,8 @@ type Tool struct {
 }
 
 // Tools lists the tools connect supports, in stable order:
-// claude-code, codex and qwen-code (the ids memorai setup uses).
+// claude-code, codex, qwen-code, opencode, pi and mistral-vibe
+// (the first three the ids memorai setup uses).
 func Tools() []Tool {
 	return toolSpecs
 }
@@ -104,20 +106,26 @@ func toolByID(id string) (Tool, error) {
 			return t, nil
 		}
 	}
-	return Tool{}, fmt.Errorf("unknown tool %q (want claude-code, codex or qwen-code)", id)
+	return Tool{}, fmt.Errorf("unknown tool %q (want claude-code|codex|qwen-code|opencode|pi|mistral-vibe)", id)
 }
 
 // Plan returns the actions still needed to connect t: the
 // registration when the tool does not have it, the hook patch when
-// the file does not carry the current memorAI hook. An existing
-// memorAI hook without the --client flag counts as present: it is
-// proposed for replacement as one action, never duplicated. Plan is
-// empty when the tool is already connected. A hook file that exists
-// but is unreadable, a symlink, not valid JSON, or carries a hooks
-// that is not an object or a hooks.SessionStart that is not a list,
-// is an error with the patch's own message — the refusal the apply
-// used to make, moved here so the plan fails before anything runs. A
-// missing file is still fine: the patch creates it.
+// the file does not carry the current memorAI hook, and the other
+// file patches (the MCP registration in a JSON config, the
+// instruction block, the marked TOML block) when the file does not
+// carry their entry yet — the patch itself decides, and one that
+// would change nothing is skipped. An existing memorAI hook without
+// the --client flag counts as present: it is proposed for
+// replacement as one action, never duplicated. Plan is empty when
+// the tool is already connected. A file that exists but is
+// unreadable, a symlink, not valid JSON, or carries a shape the patch
+// cannot edit (a hooks that is not an object or a
+// hooks.SessionStart that is not a list, a node on the path that is
+// not an object, a marked block without its end marker), is an error
+// with the patch's own message — the refusal the apply used to make,
+// moved here so the plan fails before anything runs. A missing file
+// is still fine: the patch creates it.
 func Plan(env Env, t Tool) ([]Action, error) {
 	all, err := t.Actions(env)
 	if err != nil {
@@ -158,6 +166,27 @@ func Plan(env Env, t Tool) ([]Action, error) {
 				return nil, fmt.Errorf("not edited: %s: a skill memorAI did not write", a.File)
 			}
 			a.Describe = "update the memorai skill: " + a.File
+			out = append(out, a)
+			continue
+		}
+		if a.HookCommand == "" {
+			// A file patch that is not a session-start hook: the MCP
+			// registration in a JSON config, the instruction block,
+			// the marked TOML block. The patch itself decides — one
+			// that would change nothing means the file already
+			// carries the current entry; an error (a broken file, a
+			// node on the path that is not an object, an unterminated
+			// block) is the plan's own refusal, naming the file,
+			// before anything runs.
+			if cur != nil {
+				neu, err := a.Patch(cur)
+				if err != nil {
+					return nil, err
+				}
+				if bytes.Equal(neu, cur) {
+					continue
+				}
+			}
 			out = append(out, a)
 			continue
 		}
@@ -329,10 +358,12 @@ func applyErr(tool string, applied []manifestAction, total int, err error) error
 
 // Undo reverses the latest connect of toolID from its manifest: each
 // file patch is undone with the tool's Unpatch (memorAI's own entry
-// only; later edits by the user or the tool stay) — or, when connect
-// upgraded an older memorAI hook, with Restore, which puts that old
-// command back in place of the --client one — and each registration
-// with the tool spec's own undo command: the manifest's undo_command
+// only; later edits by the user or the tool stay) — a file the
+// connect created is removed when the Unpatch empties it, so a file
+// that did not exist before the connect is gone again — or, when
+// connect upgraded an older memorAI hook, with Restore, which puts
+// that old command back in place of the --client one — and each
+// registration with the tool spec's own undo command: the manifest's undo_command
 // is for the human reader, never executed, so an edited manifest
 // cannot run a command memorAI does not know. The whole manifest is
 // checked before the first backup, write or command — at least one
@@ -533,6 +564,20 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 			if bytes.Equal(neu, cur) {
 				lines = append(lines, ma.File+": already without memorAI's entry")
 				continue
+			}
+			// A file the connect created (the connect's own folder
+			// holds no backup of it) is removed when the unpatch
+			// empties it: writing an empty file would leave a file
+			// that did not exist before the connect.
+			if len(bytes.TrimSpace(neu)) == 0 {
+				if _, err := os.Stat(filepath.Join(latestDir, backupName(ma.File, env.Home))); os.IsNotExist(err) {
+					if err := os.Remove(ma.File); err != nil {
+						fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
+						continue
+					}
+					lines = append(lines, ma.File+": removed (it did not exist before the connect)")
+					continue
+				}
 			}
 			if err := writeAtomic(ma.File, neu, fileMode(ma.File)); err != nil {
 				fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
@@ -751,11 +796,17 @@ func removeDirIfEmpty(dir string) error {
 	return nil
 }
 
+// ErrNoSkill reports that a tool has no skill action (opencode, pi
+// and mistral-vibe in v1 plan D1): the status prints no skill part
+// for it, not an error.
+var ErrNoSkill = errors.New("no skill action")
+
 // SkillState reports one tool's installed skill: "installed" — the
 // file holds the current text, "outdated" — it holds an older memorAI
 // text (the marker is there), "missing" — no file at the path, "not
-// memorAI's" — a file without the marker. A symlink or an unreadable
-// file is the readExistingFile refusal. The status line of
+// memorAI's" — a file without the marker. A tool without a skill
+// action is ErrNoSkill; a symlink or an unreadable file is the
+// readExistingFile refusal. The status line of
 // `memorai connect --status` prints it.
 func SkillState(env Env, t Tool) (string, error) {
 	acts, err := t.Actions(env)
@@ -770,7 +821,7 @@ func SkillState(env Env, t Tool) (string, error) {
 		}
 	}
 	if file == "" {
-		return "", fmt.Errorf("the tool %s has no skill action", t.ID)
+		return "", fmt.Errorf("the tool %s: %w", t.ID, ErrNoSkill)
 	}
 	cur, err := readExistingFile(file)
 	if err != nil {
@@ -1361,16 +1412,17 @@ func InstructionBlock() (
 }
 
 // registrationQuery reports whether the tool has memorai registered,
-// without starting anything: for claude-code and qwen-code it reads
-// the tool's own config file — so the preview can run before the
-// user said yes and record no false sighting — and for codex, whose
-// registration lives in a TOML file, it is the tool's own read-only
-// CLI call. A missing file means not registered. A file that exists
-// but cannot be read, or is not valid JSON, is an error: unreadable
-// is not the same as absent. For codex a failed lookup is an error
-// the same way, except for its own missing-server message — a broken
-// config.toml is neither registered nor not registered, so the
-// caller must see the failure.
+// without starting anything — a read must start nothing: it reads
+// the tool's own registration state (the config files for
+// claude-code, qwen-code, opencode, pi and mistral-vibe, the tool's
+// own read-only CLI call for codex, whose registration lives in a
+// TOML file), so the preview can run before the user said yes and
+// record no false sighting. A missing file means not registered. A
+// file that exists but cannot be read, or is not valid JSON, is an
+// error: unreadable is not the same as absent. For codex a failed
+// lookup is an error the same way, except for its own missing-server
+// message — a broken config.toml is neither registered nor not
+// registered, so the caller must see the failure.
 func registrationQuery(env Env, t Tool) (bool, error) {
 	var path string
 	switch t.ID {
@@ -1378,6 +1430,24 @@ func registrationQuery(env Env, t Tool) (bool, error) {
 		path = claudeJSONPath(env)
 	case "qwen-code":
 		path = filepath.Join(agentConfigDir(env, "QWEN_HOME", ".qwen"), "settings.json")
+	case "opencode":
+		path = filepath.Join(agentConfigDir(env, "OPENCODE_CONFIG_DIR",
+			filepath.Join(".config", "opencode")), "opencode.json")
+	case "pi":
+		path = filepath.Join(agentConfigDir(env, "PI_CODING_AGENT_DIR",
+			filepath.Join(".pi", "agent")), "mcp.json")
+	case "mistral-vibe":
+		// config.toml is TOML, not JSON: the check is the text of
+		// the [[mcp_servers]] table the add command wrote.
+		path = filepath.Join(agentConfigDir(env, "VIBE_HOME", ".vibe"), "config.toml")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("cannot read the %s registration file %s: %v", t.ID, path, err)
+		}
+		return vibeMCPRegistered(data), nil
 	case "codex":
 		out, err := env.Run("codex", "mcp", "get", serverName)
 		if err == nil {
@@ -1406,11 +1476,62 @@ func registrationQuery(env Env, t Tool) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("cannot read the %s registration file %s: %v", t.ID, path, err)
 	}
+	if t.ID == "opencode" {
+		// opencode keeps its MCP servers under mcp.servers, not
+		// under mcpServers.
+		mcp, _ := doc.get("mcp").(*jobj)
+		if mcp == nil {
+			return false, nil
+		}
+		servers, _ := mcp.get("servers").(*jobj)
+		if servers == nil {
+			return false, nil
+		}
+		return servers.get(serverName) != nil, nil
+	}
 	servers, _ := doc.get("mcpServers").(*jobj)
 	if servers == nil {
 		return false, nil
 	}
 	return servers.get(serverName) != nil, nil
+}
+
+// vibeMCPRegistered reports whether the TOML text carries a
+// [[mcp_servers]] table whose name is memorai — the table `vibe mcp
+// add` writes. No TOML library: the check is text over the lines, a
+// table runs to the next header line, and the name value is a quoted
+// string.
+func vibeMCPRegistered(data []byte) bool {
+	inTable := false
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inTable = line == "[[mcp_servers]]"
+			continue
+		}
+		if !inTable {
+			continue
+		}
+		key, rest, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "name" {
+			continue
+		}
+		val := strings.TrimSpace(rest)
+		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
+			inner := val[1 : len(val)-1]
+			if val[0] == '"' {
+				inner = strings.ReplaceAll(inner, `\"`, `"`)
+			}
+			val = inner
+		}
+		if val == serverName {
+			return true
+		}
+	}
+	return false
 }
 
 // claudeJSONPath is the file claude-code keeps its MCP registrations

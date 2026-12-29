@@ -292,7 +292,7 @@ func (s *uiServer) connectBox() string {
 		return "connect: " + err.Error()
 	}
 	if len(tools) == 0 {
-		return "no supported agent tools found on PATH (claude, codex or qwen)"
+		return "no supported agent tools found on PATH (claude, codex, qwen, opencode, pi or vibe)"
 	}
 	var b strings.Builder
 	if err := writeConnectStatus(s.d, tools, env, s.now(), &b); err != nil {
