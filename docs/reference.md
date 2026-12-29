@@ -1432,9 +1432,11 @@ in real sessions on a local oMLX model (2026-12-29):
   `mcp.servers.memorai = {"type": "local", "command": ["<bin>", "mcp"]}`
   — a config edit, since OpenCode has no remove command. OpenCode passes
   memorAI's MCP instructions (with the repo's rules) to the model, so a
-  connected session is also a receiving one. A config that exists only
-  as `opencode.jsonc` is refused (its comments cannot be kept): add
-  memorAI by hand or rename the file.
+  connected session is also a receiving one. A `memorai` entry already
+  there (one you configured) is left alone, and `--undo` removes only
+  the entry connect wrote — one you changed since stays. A config that
+  exists only as `opencode.jsonc` is refused (its comments cannot be
+  kept): add memorAI by hand or rename the file.
 - **Pi** (`pi`): `pi mcp add memorai --exposure direct --description
   "…" -- <bin> mcp` (the tools listed for the model directly, and one
   fixed line in Pi's system prompt), plus a marked block in
@@ -1442,17 +1444,23 @@ in real sessions on a local oMLX model (2026-12-29):
   is `Before your first reply in every session, call
   memorai_session_start and follow the rules it returns.` Pi has no
   session-start hook: the agent's own `memorai_session_start` call is
-  the receiving check. Pi asks once per folder whether to trust it.
+  the receiving check. An `AGENTS.md` with unmatched memorAI markers
+  is refused, so neither connect nor undo can cut into your own
+  instructions. Pi asks once per folder whether to trust it.
 - **Mistral Vibe** (`mistral-vibe`): `vibe mcp add memorai --transport
   stdio --command <bin> --arg mcp --env MEMORAI_HOME=<data home>`
   (Vibe starts MCP servers without your environment, so the data home is
   passed explicitly), plus a marked `session_start` hook in
-  `~/.vibe/hooks.toml` (or `$VIBE_HOME`) running `<bin> session-start
-  --client mistral-vibe --format vibe` — the session-start report as
-  the one line of JSON Vibe's hooks read. Vibe asks once per folder
-  whether to trust it. Its own `vibe mcp remove` leaves
-  `mcp_servers = []` in `config.toml`; that line is Vibe's, not
-  memorAI's.
+  `~/.vibe/hooks.toml` (or `$VIBE_HOME`) running `env
+  MEMORAI_HOME=<data home> <bin> session-start --client mistral-vibe
+  --format vibe` — the session-start report as the one line of JSON
+  Vibe's hooks read, from the same data home the MCP registration
+  uses. A `hooks.toml` that defines its hooks inline (`hooks = [...]`)
+  is refused: add the hook by hand. Vibe asks once per folder whether
+  to trust it. Vibe's own `vibe mcp add` and `remove` rewrite
+  `config.toml` and drop comments in it (the connect backup keeps the
+  original), and `remove` leaves `mcp_servers = []`: both are Vibe's
+  behaviour, not memorAI's.
 
 None of the three gets a memorai skill. `--undo` removes their entries
 and the files connect created (Pi's `AGENTS.md`, Vibe's `hooks.toml`,

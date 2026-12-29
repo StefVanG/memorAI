@@ -113,14 +113,25 @@ func TestJSONEntryPatch(t *testing.T) {
 		}
 	})
 
-	t.Run("a stale entry is replaced", func(t *testing.T) {
-		stale := strings.Replace(patched, "/opt/memorai/memorai", "/old/memorai", 1)
-		got, err := patch([]byte(stale))
+	t.Run("an existing different entry is left alone", func(t *testing.T) {
+		// Codex D1 review: an entry already there — an older one, or
+		// one the user configured with their own options — is never
+		// replaced: the user's options would be lost and the undo
+		// could not give them back. Its unpatch leaves it too.
+		other := strings.Replace(patched, "/opt/memorai/memorai", "/old/memorai", 1)
+		got, err := patch([]byte(other))
 		if err != nil {
 			t.Fatalf("patch: %v", err)
 		}
-		if string(got) != patched {
-			t.Fatalf("patch =\n%s\nwant the stale command replaced, everything else byte-identical:\n%s", got, patched)
+		if string(got) != other {
+			t.Fatalf("patch =\n%s\nwant the existing entry left alone:\n%s", got, other)
+		}
+		back, err := unpatch([]byte(other))
+		if err != nil {
+			t.Fatalf("unpatch: %v", err)
+		}
+		if string(back) != other {
+			t.Fatalf("unpatch removed an entry the patch did not write:\n%s", back)
 		}
 	})
 
@@ -281,4 +292,37 @@ command = "echo hi"
 			t.Fatalf("unpatch =\n%s\nwant the input unchanged:\n%s", back, fixture)
 		}
 	})
+}
+
+// TestVibeRegisteredInlineComment (Codex D1 review): a name line with
+// a trailing comment is still memorai's table.
+func TestVibeRegisteredInlineComment(t *testing.T) {
+	data := []byte("[[mcp_servers]] # mine\nname = \"memorai\" # memory\ntransport = \"stdio\"\n")
+	if !vibeMCPRegistered(data) {
+		t.Errorf("a commented memorai table is not recognised")
+	}
+}
+
+// TestTOMLBlockFindsLineStartMarker (Codex D1 review): a mention of
+// the begin marker inside a line does not hide the real block later
+// in the file — the patch replaces it instead of appending a second.
+func TestTOMLBlockFindsLineStartMarker(t *testing.T) {
+	const begin = "# memorai:begin (written by memorai connect; memorai connect --undo removes it)"
+	patch, _ := tomlBlockPatch("hooks.toml", "new = 1")
+	in := "x = \"see " + begin + "\"\n\n" + begin + "\nold = 1\n# memorai:end\n"
+	out, err := patch([]byte(in))
+	if err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	if strings.Count(string(out), "\n"+begin+"\n") != 1 || !strings.Contains(string(out), "new = 1") || strings.Contains(string(out), "old = 1") {
+		t.Errorf("patch did not replace the real block:\n%s", out)
+	}
+}
+
+// TestTOMLBasicStringControlChars (Codex D1 review): a control
+// character in a path is escaped, so the TOML still parses.
+func TestTOMLBasicStringControlChars(t *testing.T) {
+	if got := tomlBasicString("a\nb\tc\"d\\e"); got != `a\nb\tc\"d\\e` {
+		t.Errorf("tomlBasicString = %q", got)
+	}
 }

@@ -257,6 +257,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 	for _, a := range acts {
 		replaced := ""
 		replacedSkill := false
+		created := false
 		if a.File != "" {
 			cur, err := readExistingFile(a.File)
 			if err != nil {
@@ -295,6 +296,9 @@ func Apply(env Env, acts []Action, now time.Time) error {
 				if a.HookCommand != "" {
 					replaced = upgradedCommand(cur, a.HookCommand)
 				}
+				// A file that did not exist is recorded as created:
+				// only then may the undo remove it.
+				created = cur == nil
 				neu, err := a.Patch(cur)
 				if err != nil {
 					return applyErr(tool, applied, len(acts), err)
@@ -338,6 +342,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 			File:          a.File,
 			Replaced:      replaced,
 			ReplacedSkill: replacedSkill,
+			Created:       created,
 			Touches:       a.Touches,
 		})
 		if err := writeAtomic(filepath.Join(dir, "manifest.json"),
@@ -565,12 +570,14 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 				lines = append(lines, ma.File+": already without memorAI's entry")
 				continue
 			}
-			// A file the connect created (the connect's own folder
-			// holds no backup of it) is removed when the unpatch
-			// empties it — no text, or an empty JSON object: writing
-			// it would leave a file that did not exist before the
-			// connect.
-			if t := bytes.TrimSpace(neu); len(t) == 0 || string(t) == "{}" {
+			// A file the connect recorded as created (the manifest
+			// says so, and the connect's own folder holds no backup
+			// of it) is removed when the unpatch empties it — no
+			// text, or, for a JSON file, an empty object: writing it
+			// would leave a file that did not exist before the
+			// connect. Without the record the file stays.
+			t := bytes.TrimSpace(neu)
+			if ma.Created && (len(t) == 0 || (strings.HasSuffix(ma.File, ".json") && string(t) == "{}")) {
 				if _, err := os.Stat(filepath.Join(latestDir, backupName(ma.File, env.Home))); os.IsNotExist(err) {
 					if err := os.Remove(ma.File); err != nil {
 						fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
@@ -964,6 +971,7 @@ type manifestAction struct {
 	File          string   `json:"file,omitempty"`
 	Replaced      string   `json:"replaced,omitempty"`
 	ReplacedSkill bool     `json:"replaced_skill,omitempty"`
+	Created       bool     `json:"created,omitempty"`
 	Touches       []string `json:"touches,omitempty"`
 }
 
@@ -1384,7 +1392,11 @@ func InstructionBlock() (
 	block := "<!-- memorai:start -->\n" + sessionStartLine + "\n" + recall.Preamble + "\n<!-- memorai:end -->"
 	patch = func(old []byte) ([]byte, error) {
 		s := string(old)
-		if strings.Contains(s, "<!-- memorai:start -->") && strings.Contains(s, "<!-- memorai:end -->") {
+		present, err := instructionMarkers(s)
+		if err != nil {
+			return nil, err
+		}
+		if present {
 			return old, nil
 		}
 		if len(bytes.TrimSpace(old)) == 0 {
@@ -1398,10 +1410,14 @@ func InstructionBlock() (
 	}
 	unpatch = func(cur []byte) ([]byte, error) {
 		s := string(cur)
-		i := strings.Index(s, "<!-- memorai:start -->")
-		if i < 0 {
+		present, err := instructionMarkers(s)
+		if err != nil {
+			return nil, err
+		}
+		if !present {
 			return cur, nil
 		}
+		i := strings.Index(s, "<!-- memorai:start -->")
 		j := strings.Index(s[i:], "<!-- memorai:end -->")
 		if j < 0 {
 			return nil, fmt.Errorf("the memorAI block has no end marker")
@@ -1417,6 +1433,24 @@ func InstructionBlock() (
 		return []byte(s[:lineStart] + s[lineEnd:]), nil
 	}
 	return patch, unpatch
+}
+
+// instructionMarkers reports whether s holds memorAI's instruction
+// block: exactly one start marker followed by exactly one end marker.
+// No marker at all is "not present"; anything else — a start without
+// an end, two starts, an end before the start — is an error: appending
+// a fresh pair, or cutting from the first start to the last end, could
+// delete the user's own instructions in between.
+func instructionMarkers(s string) (bool, error) {
+	starts := strings.Count(s, "<!-- memorai:start -->")
+	ends := strings.Count(s, "<!-- memorai:end -->")
+	switch {
+	case starts == 0 && ends == 0:
+		return false, nil
+	case starts == 1 && ends == 1 && strings.Index(s, "<!-- memorai:start -->") < strings.Index(s, "<!-- memorai:end -->"):
+		return true, nil
+	}
+	return false, fmt.Errorf("unmatched memorAI markers (<!-- memorai:start --> / <!-- memorai:end -->): fix or remove them by hand")
 }
 
 // registrationQuery reports whether the tool has memorai registered,
@@ -1517,7 +1551,8 @@ func vibeMCPRegistered(data []byte) bool {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			inTable = line == "[[mcp_servers]]"
+			head, _, _ := strings.Cut(line, "#")
+			inTable = strings.TrimSpace(head) == "[[mcp_servers]]"
 			continue
 		}
 		if !inTable {
@@ -1528,12 +1563,15 @@ func vibeMCPRegistered(data []byte) bool {
 			continue
 		}
 		val := strings.TrimSpace(rest)
-		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
-			inner := val[1 : len(val)-1]
-			if val[0] == '"' {
-				inner = strings.ReplaceAll(inner, `\"`, `"`)
+		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') {
+			// The string runs to its closing quote; a comment may
+			// follow it.
+			if end := strings.IndexByte(val[1:], val[0]); end >= 0 {
+				inner := val[1 : 1+end]
+				val = inner
 			}
-			val = inner
+		} else if head, _, ok := strings.Cut(val, "#"); ok {
+			val = strings.TrimSpace(head)
 		}
 		if val == serverName {
 			return true

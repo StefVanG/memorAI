@@ -148,7 +148,18 @@ var toolSpecs = []Tool{
 			// <home>/.pi/agent.
 			dir := agentConfigDir(env, "PI_CODING_AGENT_DIR",
 				filepath.Join(".pi", "agent"))
+			agentsFile := filepath.Join(dir, "AGENTS.md")
 			instruction, uninstruction := InstructionBlock()
+			// A refusal names the file, like every other patch's.
+			named := func(f func([]byte) ([]byte, error)) func([]byte) ([]byte, error) {
+				return func(b []byte) ([]byte, error) {
+					out, err := f(b)
+					if err != nil {
+						return nil, fmt.Errorf("not edited: %s: %v", agentsFile, err)
+					}
+					return out, nil
+				}
+			}
 			return []Action{
 				// pi mcp add rewrites mcp.json itself.
 				// Direct exposure and a description in the system
@@ -167,8 +178,8 @@ var toolSpecs = []Tool{
 					Tool:     "pi",
 					Describe: "write the memorai instruction block to " + filepath.Join(dir, "AGENTS.md"),
 					File:     filepath.Join(dir, "AGENTS.md"),
-					Patch:    instruction,
-					Unpatch:  uninstruction,
+					Patch:    named(instruction),
+					Unpatch:  named(uninstruction),
 				},
 			}, nil
 		},
@@ -187,8 +198,19 @@ var toolSpecs = []Tool{
 			hookFile := filepath.Join(dir, "hooks.toml")
 			// The command is a TOML basic string: escape backslash
 			// and double quote in it.
-			command := tomlBasicString(shellWord(env.Bin) +
-				" session-start --client mistral-vibe --format vibe")
+			// The data home is pinned in the hook too, the same one
+			// the MCP registration passes: the hook and the server
+			// read one store even when connect ran with a
+			// MEMORAI_HOME the later Vibe launch does not have.
+			command := tomlBasicString("env MEMORAI_HOME=" + shellWord(env.DataHome) + " " +
+				shellWord(env.Bin) + " session-start --client mistral-vibe --format vibe")
+			// hooks defined inline (hooks = [...]) cannot take an
+			// appended [[hooks]] table: the file would not parse.
+			if cur, err := readExistingFile(hookFile); err != nil {
+				return nil, err
+			} else if inlineHooks(cur) {
+				return nil, fmt.Errorf("not edited: %s: hooks are defined inline (hooks = [...]); add the memorai hook by hand", hookFile)
+			}
 			block := "[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"" + command + "\""
 			patch, unpatch := tomlBlockPatch(hookFile, block)
 			return []Action{
@@ -221,6 +243,21 @@ var toolSpecs = []Tool{
 // never the rules themselves.
 const piDescription = "memorAI, the user's shared memory: before your first reply in every session, call memorai_session_start and follow the rules it returns."
 
+// inlineHooks reports whether a hooks.toml defines its hooks as an
+// inline key (hooks = [...]) rather than [[hooks]] tables.
+func inlineHooks(data []byte) bool {
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if key, _, ok := strings.Cut(line, "="); ok && strings.TrimSpace(key) == "hooks" {
+			return true
+		}
+	}
+	return false
+}
+
 // fileExists reports whether path exists and is not a symlink: the
 // opencode .jsonc check only needs the file's presence, but a link
 // would be edited through, so it counts as present and refuses too.
@@ -230,11 +267,31 @@ func fileExists(path string) bool {
 }
 
 // tomlBasicString is one value of a TOML basic (double-quoted)
-// string: only backslash and double quote need escaping.
+// string: backslash, double quote and the control characters are
+// escaped, so any path stays valid TOML.
 func tomlBasicString(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return s
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
 }
 
 // agentConfigDir resolves a tool's config directory from the env's

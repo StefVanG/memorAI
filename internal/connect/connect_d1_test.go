@@ -189,8 +189,8 @@ func TestPlanMistralVibe(t *testing.T) {
 	}
 	const begin = "# memorai:begin (written by memorai connect; memorai connect --undo removes it)"
 	const end = "# memorai:end"
-	wantBlock := "[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"" +
-		f.bin + " session-start --client mistral-vibe --format vibe\""
+	wantBlock := "[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"env MEMORAI_HOME=" +
+		f.dataHome + " " + f.bin + " session-start --client mistral-vibe --format vibe\""
 	block := string(mustPatch(t, acts[1].Patch, nil))
 	if want := begin + "\n" + wantBlock + "\n" + end + "\n"; block != want {
 		t.Errorf("the fresh hooks.toml = %q, want %q", block, want)
@@ -546,8 +546,8 @@ command = "echo hi"
 	}
 	const begin = "# memorai:begin (written by memorai connect; memorai connect --undo removes it)"
 	const end = "# memorai:end"
-	wantBlock := begin + "\n[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"" +
-		f.bin + " session-start --client mistral-vibe --format vibe\"\n" + end
+	wantBlock := begin + "\n[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"env MEMORAI_HOME=" +
+		f.dataHome + " " + f.bin + " session-start --client mistral-vibe --format vibe\"\n" + end
 	if !strings.Contains(string(hData), wantBlock) {
 		t.Errorf("hooks.toml lacks the marked block:\n%s", hData)
 	}
@@ -640,5 +640,151 @@ func TestVibeUnterminatedBlockRefused(t *testing.T) {
 	}
 	if got := mustRead(t, hooks); strings.Contains(string(got), "memorai:end") {
 		t.Errorf("the refused plan wrote into hooks.toml:\n%s", got)
+	}
+}
+
+// TestPiUnmatchedMarkersRefused (Codex D1 review): an AGENTS.md that
+// carries a memorAI start marker without its end marker is refused
+// at the plan, naming the file: appending a fresh pair would let the
+// undo cut from the old start to the new end, deleting the user's
+// instructions in between.
+func TestPiUnmatchedMarkersRefused(t *testing.T) {
+	f := newTestEnv(t)
+	agents := filepath.Join(f.home, ".pi", "agent", "AGENTS.md")
+	original := "# my rules\n<!-- memorai:start -->\nkeep this\nand this\n"
+	mustSeed(t, agents, original)
+	if _, err := connect.Plan(f.env(), toolWithID(t, "pi")); err == nil || !strings.Contains(err.Error(), agents) {
+		t.Fatalf("Plan = %v, want a refusal naming %s", err, agents)
+	}
+	if got := mustRead(t, agents); string(got) != original {
+		t.Errorf("the refused plan changed AGENTS.md:\n%s", got)
+	}
+}
+
+// TestUndoKeepsFilesItDidNotCreate (Codex D1 review): undo removes a
+// file only when the connect recorded that it created it — a file
+// that existed (even empty) stays when its backup is missing, and a
+// connect-created AGENTS.md the user then wrote "{}" into keeps that
+// text ({} counts as empty only for a JSON file).
+func TestUndoKeepsFilesItDidNotCreate(t *testing.T) {
+	t.Run("an existing empty file whose backup is gone", func(t *testing.T) {
+		f := newTestEnv(t)
+		agents := filepath.Join(f.home, ".pi", "agent", "AGENTS.md")
+		mustSeed(t, agents, "")
+		pi := toolWithID(t, "pi")
+		acts, err := connect.Plan(f.env(), pi)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if err := connect.Apply(f.env(), acts, d1Now); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		dir := backupDir(t, f, "pi")
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "AGENTS.md") {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+		if _, err := connect.Undo(f.env(), "pi", d1Now); err != nil {
+			t.Fatalf("Undo: %v", err)
+		}
+		if _, err := os.Stat(agents); err != nil {
+			t.Errorf("undo removed an AGENTS.md that existed before the connect: %v", err)
+		}
+	})
+	t.Run("a created markdown file holding {}", func(t *testing.T) {
+		f := newTestEnv(t)
+		agents := filepath.Join(f.home, ".pi", "agent", "AGENTS.md")
+		pi := toolWithID(t, "pi")
+		acts, err := connect.Plan(f.env(), pi)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if err := connect.Apply(f.env(), acts, d1Now); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		cur := mustRead(t, agents)
+		if err := os.WriteFile(agents, append(cur, []byte("{}\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := connect.Undo(f.env(), "pi", d1Now); err != nil {
+			t.Fatalf("Undo: %v", err)
+		}
+		if got, err := os.ReadFile(agents); err != nil || string(got) != "{}\n" {
+			t.Errorf("undo lost the user's line: %q (%v), want \"{}\\n\"", got, err)
+		}
+	})
+}
+
+// TestOpenCodeKeepsUserEntry (Codex D1 review): a memorai entry the
+// user configured (with an extra field) counts as registered — the
+// plan leaves it alone; and after a connect, an entry the user
+// changed is left in place by the undo.
+func TestOpenCodeKeepsUserEntry(t *testing.T) {
+	t.Run("an existing entry is left alone", func(t *testing.T) {
+		f := newTestEnv(t)
+		cfg := openCodeConfig(t, f)
+		original := "{\n  \"mcp\": {\n    \"servers\": {\n      \"memorai\": {\n        \"type\": \"local\",\n        \"command\": [\"memorai\", \"mcp\"],\n        \"timeout\": 9000\n      }\n    }\n  }\n}\n"
+		mustSeed(t, cfg, original)
+		acts, err := connect.Plan(f.env(), toolWithID(t, "opencode"))
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if len(acts) != 0 {
+			t.Fatalf("Plan returns %d actions for a user-configured entry, want 0: %#v", len(acts), acts)
+		}
+	})
+	t.Run("an entry changed after connect survives undo", func(t *testing.T) {
+		f := newTestEnv(t)
+		cfg := openCodeConfig(t, f)
+		mustSeed(t, cfg, "{\n  \"model\": \"m\"\n}\n")
+		oc := toolWithID(t, "opencode")
+		acts, err := connect.Plan(f.env(), oc)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if err := connect.Apply(f.env(), acts, d1Now); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		changed := "{\n  \"model\": \"m\",\n  \"mcp\": {\n    \"servers\": {\n      \"memorai\": {\n        \"type\": \"local\",\n        \"command\": [\"/elsewhere/memorai\", \"mcp\"]\n      }\n    }\n  }\n}\n"
+		if err := os.WriteFile(cfg, []byte(changed), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := connect.Undo(f.env(), "opencode", d1Now); err != nil {
+			t.Fatalf("Undo: %v", err)
+		}
+		if got := mustRead(t, cfg); !strings.Contains(string(got), "/elsewhere/memorai") {
+			t.Errorf("undo removed the entry the user changed:\n%s", got)
+		}
+	})
+}
+
+// TestVibeHookPinsDataHome (Codex D1 review): the session_start hook
+// pins the same data home the MCP registration passes, so the hook
+// and the server read one store even when connect ran with a
+// MEMORAI_HOME the later Vibe launch does not have.
+func TestVibeHookPinsDataHome(t *testing.T) {
+	f := newTestEnv(t)
+	acts, err := connect.Plan(f.env(), toolWithID(t, "mistral-vibe"))
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	block := string(mustPatch(t, acts[1].Patch, nil))
+	if !strings.Contains(block, "env MEMORAI_HOME="+f.dataHome+" ") {
+		t.Errorf("the hook does not pin the data home %s:\n%s", f.dataHome, block)
+	}
+}
+
+// TestVibeInlineHooksRefused (Codex D1 review): a hooks.toml that
+// defines hooks inline (hooks = [...]) cannot take an appended
+// [[hooks]] table — the result would not parse: the plan refuses,
+// naming the file.
+func TestVibeInlineHooksRefused(t *testing.T) {
+	f := newTestEnv(t)
+	hooks := filepath.Join(f.home, ".vibe", "hooks.toml")
+	mustSeed(t, hooks, "hooks = []\n")
+	if _, err := connect.Plan(f.env(), toolWithID(t, "mistral-vibe")); err == nil || !strings.Contains(err.Error(), hooks) {
+		t.Fatalf("Plan = %v, want a refusal naming %s", err, hooks)
 	}
 }

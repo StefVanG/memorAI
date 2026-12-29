@@ -71,14 +71,14 @@ func jsonEntryPatch(file string, path []string, value func() jval) (
 			return nil, err
 		}
 		last := path[len(path)-1]
-		next := value()
-		if existing := parent.get(last); existing != nil && jvalEqual(existing, next) {
-			// An equal entry: the input bytes stay unchanged.
+		if parent.get(last) != nil {
+			// An entry is already there — memorAI's own, or one the
+			// user configured: it is left alone, never replaced (a
+			// user's options would be lost, and the undo could not
+			// give them back).
 			return old, nil
 		}
-		// A missing key is set; an entry that differs (an older
-		// binary path) is replaced in place.
-		parent.set(last, next)
+		parent.set(last, value())
 		return encodeOrdered(file, doc, old)
 	}
 	unpatch = func(cur []byte) ([]byte, error) {
@@ -95,8 +95,10 @@ func jsonEntryPatch(file string, path []string, value func() jval) (
 			return cur, nil
 		}
 		last := path[len(path)-1]
-		if parent.get(last) == nil {
-			// A missing key: the file stays as it is.
+		if existing := parent.get(last); existing == nil || !jvalEqual(existing, value()) {
+			// A missing key, or an entry that is not the one the
+			// patch writes (the user changed or replaced it): the
+			// file stays as it is.
 			return cur, nil
 		}
 		// The last key is removed, then every parent on the path the
@@ -225,8 +227,17 @@ func tomlBlockPatch(file, block string) (
 	// markers must start their line; a begin without an end is an
 	// error naming the file.
 	bounds := func(s string) (found bool, beginAt, endAt, endAfter int, err error) {
-		i := strings.Index(s, begin)
-		if i < 0 || (i > 0 && s[i-1] != '\n') {
+		// The begin marker counts only as a whole line: a mention
+		// inside a line (in a string, say) is not the block.
+		i := -1
+		if strings.HasPrefix(s, begin+"\n") || s == begin {
+			i = 0
+		} else if k := strings.Index(s, "\n"+begin+"\n"); k >= 0 {
+			i = k + 1
+		} else if strings.HasSuffix(s, "\n"+begin) {
+			i = len(s) - len(begin)
+		}
+		if i < 0 {
 			return false, 0, 0, 0, nil
 		}
 		rest := s[i+len(begin):]
