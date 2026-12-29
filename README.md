@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">memorAI</h1>
-<p align="center"><b><i>You only say it once!</i></b><br><b>Local memory for coding agents that you govern</b><br>Claude Code, Codex and Qwen Code share one reviewed memory. One Go binary, offline core.</p>
+<p align="center"><b><i>You only say it once!</i></b><br><b>Local memory for coding agents that you govern</b><br>Claude Code, Codex, Qwen Code, OpenCode, Pi and Mistral Vibe share one reviewed memory. One Go binary, offline core.</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue" alt="License: AGPL-3.0-or-later"></a>
@@ -131,7 +131,7 @@ memorai init --roots ~/code,~/work # the same without asking (non-interactive): 
 
 The config stays a plain file a power user may edit: `~/.memorai/config.json`.
 
-Connect your agents. `memorai connect` detects which of Claude Code, Codex and Qwen Code are installed, shows exactly what it would change — the MCP registration and the session-start hook in each tool's config, and a `memorai` skill that tells the agent when to use memorAI's tools — and writes only after you confirm:
+Connect your agents. `memorai connect` detects which of Claude Code, Codex, Qwen Code, OpenCode, Pi and Mistral Vibe are installed, shows exactly what it would change — the MCP registration and the way each tool gets your rules at session start (a hook, the MCP instructions, or one fixed line in the tool's own instruction file), plus a `memorai` skill for the first three — and writes only after you confirm:
 
 ```sh
 memorai connect            # preview; on a terminal it asks, otherwise rerun with --yes

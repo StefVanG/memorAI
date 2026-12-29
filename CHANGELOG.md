@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `memorai connect` also connects OpenCode, Pi and Mistral Vibe, each checked in real sessions on a local oMLX model: OpenCode through its MCP config (it passes memorAI's instructions to the model), Pi with its tools listed directly and one fixed start line in its `AGENTS.md`, Mistral Vibe with a session-start hook (`memorai session-start --format vibe`). Preview, backups, `--status` and `--undo` work as for the first three.
 - `memorai ui`: a local page to review what waits for you (approve, reject, edit then approve, undo) and to see your memory per repo (counts, search, the exact session-start text, drift, connected agents). Loopback only, a one-time link, no JavaScript, nothing stored by the page; every action is the same operation as the CLI's.
 
 ## v0.2.0 — connect your agents without editing config

@@ -153,10 +153,10 @@ memorai picture update [--repo <path>]
 memorai summary [--days N] [--all]
 memorai ledger [--all]
 memorai unattended [until <HH:MM> | off]
-memorai session-start
+memorai session-start [--client <tool>] [--format text|vibe]
 memorai mcp
 memorai setup <agent>
-memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
+memorai connect [claude-code|codex|qwen-code|opencode|pi|mistral-vibe]... [--yes] [--undo] [--status]
 memorai ui [--no-open]
 memorai guard <repo>
 memorai history survey
@@ -1327,7 +1327,11 @@ directory's repo once the report is printed (a failed report — the
 brief could not be read, or the output could not be written — prints
 its error line and records none); `memorai connect` registers the hook with the
 right client for each tool, so the sighting says which agent's
-session received the rules.
+session received the rules. `--format vibe` prints the same report as
+the one line of JSON Mistral Vibe's session_start hook reads,
+`{"hook_specific_output": {"additional_context": "<report>"}}`; an
+error is still that JSON, the error line as the context, exit 0. An
+unknown format prints the text report.
 
 ## Connect
 
@@ -1336,11 +1340,13 @@ one command that writes outside the data home, and only after
 confirmation:
 
 ```sh
-memorai connect [claude-code|codex|qwen-code]... [--yes] [--undo] [--status]
+memorai connect [claude-code|codex|qwen-code|opencode|pi|mistral-vibe]... [--yes] [--undo] [--status]
 ```
 
-Without tool names it detects which of the three supported tools are
-installed (their CLI on PATH). For each tool it plans the changes:
+Without tool names it detects which of the six supported tools are
+installed (their CLI on PATH). For Claude Code, Codex and Qwen Code it
+plans the changes below; OpenCode, Pi and Mistral Vibe are described
+after them ("OpenCode, Pi and Mistral Vibe"). For each tool:
 
 - the MCP registration, through the tool's own CLI: `claude mcp add
   -s user memorai -- <bin> mcp`, `codex mcp add memorai -- <bin>
@@ -1417,6 +1423,41 @@ text of every string, number and key it did not write — a `\u2014`
 escape stays an escape — and its trailing newline everywhere except
 inside `hooks.SessionStart`; a file in another indent style is
 re-indented to the two-space form, and the backup holds the original.
+
+**OpenCode, Pi and Mistral Vibe.** Each gets what it can take, checked
+in real sessions on a local oMLX model (2026-12-29):
+
+- **OpenCode** (`opencode`): memorAI is added to
+  `~/.config/opencode/opencode.json` (or `$OPENCODE_CONFIG_DIR`) as
+  `mcp.servers.memorai = {"type": "local", "command": ["<bin>", "mcp"]}`
+  — a config edit, since OpenCode has no remove command. OpenCode passes
+  memorAI's MCP instructions (with the repo's rules) to the model, so a
+  connected session is also a receiving one. A config that exists only
+  as `opencode.jsonc` is refused (its comments cannot be kept): add
+  memorAI by hand or rename the file.
+- **Pi** (`pi`): `pi mcp add memorai --exposure direct --description
+  "…" -- <bin> mcp` (the tools listed for the model directly, and one
+  fixed line in Pi's system prompt), plus a marked block in
+  `~/.pi/agent/AGENTS.md` (or `$PI_CODING_AGENT_DIR`) whose first line
+  is `Before your first reply in every session, call
+  memorai_session_start and follow the rules it returns.` Pi has no
+  session-start hook: the agent's own `memorai_session_start` call is
+  the receiving check. Pi asks once per folder whether to trust it.
+- **Mistral Vibe** (`mistral-vibe`): `vibe mcp add memorai --transport
+  stdio --command <bin> --arg mcp --env MEMORAI_HOME=<data home>`
+  (Vibe starts MCP servers without your environment, so the data home is
+  passed explicitly), plus a marked `session_start` hook in
+  `~/.vibe/hooks.toml` (or `$VIBE_HOME`) running `<bin> session-start
+  --client mistral-vibe --format vibe` — the session-start report as
+  the one line of JSON Vibe's hooks read. Vibe asks once per folder
+  whether to trust it. Its own `vibe mcp remove` leaves
+  `mcp_servers = []` in `config.toml`; that line is Vibe's, not
+  memorAI's.
+
+None of the three gets a memorai skill. `--undo` removes their entries
+and the files connect created (Pi's `AGENTS.md`, Vibe's `hooks.toml`,
+OpenCode's `opencode.json` when connect made it), giving back the
+original bytes.
 
 A hook from before connect (a `memorai session-start` command
 without `--client`) counts as present: connect replaces it with the
