@@ -151,9 +151,16 @@ var toolSpecs = []Tool{
 			instruction, uninstruction := InstructionBlock()
 			return []Action{
 				// pi mcp add rewrites mcp.json itself.
+				// Direct exposure and a description in the system
+				// prompt: in a real session (2026-12-29, Pi 1.11) the
+				// model called memorai_session_start only with both —
+				// Pi's default code mode hides the tools behind a
+				// meta tool, and the AGENTS.md line alone was not
+				// enough.
 				commandAction("pi",
-					"register memorai with pi: pi mcp add memorai -- "+env.Bin+" mcp",
-					[]string{"pi", "mcp", "add", serverName, "--", env.Bin, "mcp"},
+					"register memorai with pi: pi mcp add memorai --exposure direct --description \""+piDescription+"\" -- "+env.Bin+" mcp",
+					[]string{"pi", "mcp", "add", serverName, "--exposure", "direct",
+						"--description", piDescription, "--", env.Bin, "mcp"},
 					[]string{"pi", "mcp", "remove", serverName},
 					[]string{filepath.Join(dir, "mcp.json")}),
 				{
@@ -186,9 +193,15 @@ var toolSpecs = []Tool{
 			patch, unpatch := tomlBlockPatch(hookFile, block)
 			return []Action{
 				// vibe mcp add rewrites config.toml itself.
+				// The data home goes in explicitly: Vibe starts MCP
+				// servers with a reduced environment (HOME, PATH,
+				// USER, …; no MEMORAI_HOME — seen in a real session
+				// 2026-12-29), so a data home set by MEMORAI_HOME
+				// would otherwise be missed.
 				commandAction("mistral-vibe",
-					"register memorai with mistral-vibe: vibe mcp add memorai --transport stdio --command "+env.Bin+" --arg mcp",
-					[]string{"vibe", "mcp", "add", serverName, "--transport", "stdio", "--command", env.Bin, "--arg", "mcp"},
+					"register memorai with mistral-vibe: vibe mcp add memorai --transport stdio --command "+env.Bin+" --arg mcp --env MEMORAI_HOME="+env.DataHome,
+					[]string{"vibe", "mcp", "add", serverName, "--transport", "stdio", "--command", env.Bin, "--arg", "mcp",
+						"--env", "MEMORAI_HOME=" + env.DataHome},
 					[]string{"vibe", "mcp", "remove", serverName},
 					[]string{filepath.Join(dir, "config.toml")}),
 				{
@@ -202,6 +215,11 @@ var toolSpecs = []Tool{
 		},
 	},
 }
+
+// piDescription is the server description Pi shows in its system
+// prompt: one fixed line telling the agent to load memorAI first,
+// never the rules themselves.
+const piDescription = "memorAI, the user's shared memory: before your first reply in every session, call memorai_session_start and follow the rules it returns."
 
 // fileExists reports whether path exists and is not a symlink: the
 // opencode .jsonc check only needs the file's presence, but a link

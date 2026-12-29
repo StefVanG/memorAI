@@ -102,7 +102,11 @@ func TestPlanPi(t *testing.T) {
 	if len(acts) != 2 {
 		t.Fatalf("Plan returns %d actions, want 2: %#v", len(acts), acts)
 	}
-	wantAdd := []string{"pi", "mcp", "add", "memorai", "--", f.bin, "mcp"}
+	// Direct exposure and a description in the system prompt: in a
+	// real session (2026-12-29, Pi 1.11) the model called
+	// memorai_session_start only with both.
+	wantAdd := []string{"pi", "mcp", "add", "memorai", "--exposure", "direct",
+		"--description", "memorAI, the user's shared memory: before your first reply in every session, call memorai_session_start and follow the rules it returns.", "--", f.bin, "mcp"}
 	if strings.Join(acts[0].Command, " ") != strings.Join(wantAdd, " ") {
 		t.Errorf("action 0 command = %q, want %q", acts[0].Command, wantAdd)
 	}
@@ -122,6 +126,12 @@ func TestPlanPi(t *testing.T) {
 		t.Errorf("action 1 is a CLI call, want a file patch: %#v", acts[1])
 	}
 	block := string(mustPatch(t, acts[1].Patch, nil))
+	// The block opens with the direct session-start line: the
+	// preamble alone did not make the model call memorAI in a real
+	// session (2026-12-29).
+	if !strings.HasPrefix(block, "<!-- memorai:start -->\nBefore your first reply in every session, call memorai_session_start and follow the rules it returns.\n") {
+		t.Errorf("the AGENTS.md block does not open with the session-start line:\n%s", block)
+	}
 	for _, want := range []string{"<!-- memorai:start -->", recall.Preamble, "<!-- memorai:end -->"} {
 		if !strings.Contains(block, want) {
 			t.Errorf("the fresh AGENTS.md block lacks %q:\n%s", want, block)
@@ -154,8 +164,11 @@ func TestPlanMistralVibe(t *testing.T) {
 	if len(acts) != 2 {
 		t.Fatalf("Plan returns %d actions, want 2: %#v", len(acts), acts)
 	}
+	// Vibe starts MCP servers with a reduced environment (no
+	// MEMORAI_HOME, seen in a real session 2026-12-29): the data home
+	// is passed explicitly.
 	wantAdd := []string{"vibe", "mcp", "add", "memorai", "--transport", "stdio",
-		"--command", f.bin, "--arg", "mcp"}
+		"--command", f.bin, "--arg", "mcp", "--env", "MEMORAI_HOME=" + f.dataHome}
 	if strings.Join(acts[0].Command, " ") != strings.Join(wantAdd, " ") {
 		t.Errorf("action 0 command = %q, want %q", acts[0].Command, wantAdd)
 	}
@@ -293,11 +306,12 @@ func TestOpenCodeFreshFile(t *testing.T) {
 	if _, err := connect.Undo(f.env(), "opencode", d1Now); err != nil {
 		t.Fatalf("Undo: %v", err)
 	}
-	// The entry is gone; the empty parents stay (the entry patch
-	// removes only its own key).
-	want := "{\n  \"mcp\": {\n    \"servers\": {}\n  }\n}\n"
-	if got := mustRead(t, cfg); string(got) != want {
-		t.Errorf("Undo left %q, want %q", got, want)
+	// The file did not exist before the connect: the undo removes
+	// it (the entry and the parents it emptied are gone, nothing of
+	// the user's is left).
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		got, _ := os.ReadFile(cfg)
+		t.Errorf("Undo left opencode.json (%v): %q", err, got)
 	}
 }
 
@@ -382,7 +396,8 @@ func TestPiRoundTrip(t *testing.T) {
 	if err := connect.Apply(f.env(), acts, d1Now); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if !f.called("pi", "mcp", "add", "memorai", "--", f.bin, "mcp") {
+	if !f.called("pi", "mcp", "add", "memorai", "--exposure", "direct",
+		"--description", "memorAI, the user's shared memory: before your first reply in every session, call memorai_session_start and follow the rules it returns.", "--", f.bin, "mcp") {
 		t.Errorf("Apply did not run the pi mcp add command; calls: %#v", f.calls)
 	}
 	// The fake CLI wrote the registration; the block is in place.
@@ -511,7 +526,7 @@ command = "echo hi"
 		t.Fatalf("Apply: %v", err)
 	}
 	if !f.called("vibe", "mcp", "add", "memorai", "--transport", "stdio",
-		"--command", f.bin, "--arg", "mcp") {
+		"--command", f.bin, "--arg", "mcp", "--env", "MEMORAI_HOME="+f.dataHome) {
 		t.Errorf("Apply did not run the vibe mcp add command; calls: %#v", f.calls)
 	}
 	// The user's config and the user's other server stay byte-

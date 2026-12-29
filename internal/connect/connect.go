@@ -567,9 +567,10 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 			}
 			// A file the connect created (the connect's own folder
 			// holds no backup of it) is removed when the unpatch
-			// empties it: writing an empty file would leave a file
-			// that did not exist before the connect.
-			if len(bytes.TrimSpace(neu)) == 0 {
+			// empties it — no text, or an empty JSON object: writing
+			// it would leave a file that did not exist before the
+			// connect.
+			if t := bytes.TrimSpace(neu); len(t) == 0 || string(t) == "{}" {
 				if _, err := os.Stat(filepath.Join(latestDir, backupName(ma.File, env.Home))); os.IsNotExist(err) {
 					if err := os.Remove(ma.File); err != nil {
 						fail(fmt.Sprintf("%s: not removed: %v", ma.File, err), err)
@@ -1362,6 +1363,10 @@ func encodeOrdered(file string, doc *jobj, old []byte) ([]byte, error) {
 	return out, nil
 }
 
+// sessionStartLine is the first line of the instruction block: what
+// the agent must do before its first reply.
+const sessionStartLine = "Before your first reply in every session, call memorai_session_start and follow the rules it returns."
+
 // InstructionBlock returns the Patch and Unpatch of the memorAI
 // entry in a tool's global instruction file: the recall preamble
 // between two markers, one line each. It is for the tools whose
@@ -1373,7 +1378,10 @@ func InstructionBlock() (
 	patch func(old []byte) (new []byte, err error),
 	unpatch func(cur []byte) (new []byte, err error),
 ) {
-	block := "<!-- memorai:start -->\n" + recall.Preamble + "\n<!-- memorai:end -->"
+	// The block opens with a direct session-start line: the preamble
+	// alone did not make a model call memorAI before a simple reply
+	// in a real session (Pi, 2026-12-29).
+	block := "<!-- memorai:start -->\n" + sessionStartLine + "\n" + recall.Preamble + "\n<!-- memorai:end -->"
 	patch = func(old []byte) ([]byte, error) {
 		s := string(old)
 		if strings.Contains(s, "<!-- memorai:start -->") && strings.Contains(s, "<!-- memorai:end -->") {

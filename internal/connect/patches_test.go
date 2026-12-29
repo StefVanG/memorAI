@@ -124,6 +124,22 @@ func TestJSONEntryPatch(t *testing.T) {
 		}
 	})
 
+	t.Run("unpatch removes the parents it emptied", func(t *testing.T) {
+		// A config without any mcp key: patch creates mcp.servers,
+		// unpatch must take them away again, byte for byte.
+		orig := "{\n  \"model\": \"omlx/m\"\n}\n"
+		p, err := patch([]byte(orig))
+		if err != nil {
+			t.Fatalf("patch: %v", err)
+		}
+		back, err := unpatch(p)
+		if err != nil {
+			t.Fatalf("unpatch: %v", err)
+		}
+		if string(back) != orig {
+			t.Fatalf("unpatch(patch(x)) =\n%s\nwant the original bytes:\n%s", back, orig)
+		}
+	})
 	t.Run("unpatch gives back the original bytes", func(t *testing.T) {
 		got, err := patch([]byte(fixture))
 		if err != nil {

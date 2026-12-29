@@ -326,7 +326,10 @@ func TestConnectStatusShowsSkillAndUse(t *testing.T) {
 	if strings.Contains(first, "skill") || strings.Contains(first, "used:") {
 		t.Errorf("the codex connection line carries the skill or use part:\n%s", first)
 	}
-	if !strings.HasPrefix(second, strings.Repeat(" ", 13)+"skill ✓ · used: ") {
+	// Indented under the checks: the status prints all six tools
+	// here (the fake PATH finds every binary), so the column fits
+	// mistral-vibe (12) and the indent is 14.
+	if !strings.HasPrefix(second, strings.Repeat(" ", 14)+"skill ✓ · used: ") {
 		t.Errorf("the codex second line is not the indented skill and use line:\n%q", second)
 	}
 	claude := statusLine(t, s, "claude-code")

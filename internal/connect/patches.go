@@ -21,9 +21,10 @@ import (
 // that exists but is not an object, never replacing it: replacing it
 // would drop the user's content. An equal entry leaves the input
 // bytes unchanged; an entry that differs (an older binary path, say)
-// is replaced. Unpatch removes only the last key: the parents stay,
-// even if now empty, and a missing key or parent leaves the input
-// unchanged. An empty or missing file is {}.
+// is replaced. Unpatch removes the last key, and the parents the
+// removal left empty go with it (a parent that holds anything else
+// stays); a missing key or parent leaves the input unchanged. An
+// empty or missing file is {}.
 func jsonEntryPatch(file string, path []string, value func() jval) (
 	patch func(old []byte) ([]byte, error),
 	unpatch func(cur []byte) ([]byte, error),
@@ -98,12 +99,40 @@ func jsonEntryPatch(file string, path []string, value func() jval) (
 			// A missing key: the file stays as it is.
 			return cur, nil
 		}
-		// Only the last key is removed: the parents stay, even if
-		// now empty.
+		// The last key is removed, then every parent on the path the
+		// removal left empty, innermost first: a patch that created
+		// mcp.servers takes them away again, so unpatch(patch(x)) is
+		// x. A parent that still holds anything stays.
 		parent.remove(last)
+		for i := len(path) - 2; i >= 0; i-- {
+			holder, err := walkPrefix(doc, path[:i])
+			if err != nil || holder == nil {
+				break
+			}
+			child, _ := holder.get(path[i]).(*jobj)
+			if child == nil || !child.empty() {
+				break
+			}
+			holder.remove(path[i])
+		}
 		return encodeOrdered(file, doc, cur)
 	}
 	return patch, unpatch
+}
+
+// walkPrefix returns the object at the end of prefix in doc (doc
+// itself for an empty prefix), or nil when a step is missing or not
+// an object.
+func walkPrefix(doc *jobj, prefix []string) (*jobj, error) {
+	cur := doc
+	for _, key := range prefix {
+		next, ok := cur.get(key).(*jobj)
+		if !ok {
+			return nil, nil
+		}
+		cur = next
+	}
+	return cur, nil
 }
 
 // jvalEqual reports whether two nodes carry the same JSON value: on

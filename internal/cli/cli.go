@@ -2932,13 +2932,22 @@ func writeConnectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now tim
 	// The repo ids become their logical names; a lookup failure
 	// keeps the raw id.
 	byID, _ := repos.Load(d)
+	// The tool column fits the longest id printed (at least 11, the
+	// width the first three tools always had): mistral-vibe is 12,
+	// and a narrower column would push its line out of alignment.
+	width := 11
+	for _, st := range sts {
+		if len(st.Tool) > width {
+			width = len(st.Tool)
+		}
+	}
 	for i, t := range tools {
 		// Two lines per tool: the connection, then the skill and the
 		// use under it, aligned with the checks — one line ran past
 		// 250 characters and wrapped mid-part in a terminal. A tool
 		// without a skill action prints no skill part: the used part
 		// stands alone.
-		fmt.Fprintf(w, "%-11s  %s · %s\n", sts[i].Tool,
+		fmt.Fprintf(w, "%-*s  %s · %s\n", width, sts[i].Tool,
 			statusCheck("connected", sts[i].Connected, byID),
 			statusCheck("receiving", sts[i].Receiving, byID))
 		parts := []string{skillStatusPart(env, t), usageUsedPart(d, t, now)}
@@ -2948,7 +2957,7 @@ func writeConnectStatus(d *db.DB, tools []connect.Tool, env connect.Env, now tim
 				seen = append(seen, p)
 			}
 		}
-		fmt.Fprintf(w, "%13s%s", "", strings.Join(seen, " · "))
+		fmt.Fprintf(w, "%*s%s", width+2, "", strings.Join(seen, " · "))
 		if never := usageNeverPart(d, t, now); never != "" {
 			fmt.Fprintf(w, " · %s", never)
 		}

@@ -86,11 +86,22 @@ func TestCLIConnectStatusSixTools(t *testing.T) {
 	}
 	// The second line of a no-skill tool is the indented used part
 	// only.
-	ocFirst, ocSecond, _ := cutStatusLine(oc)
-	if want := strings.Repeat(" ", 13) + "used: no calls in 7 days"; ocSecond != want {
+	// The column fits the longest id printed (mistral-vibe, 12), so
+	// every tool's lines line up: the first part starts at 14, the
+	// second line is indented 14.
+	_, ocSecond, _ := cutStatusLine(oc)
+	if want := strings.Repeat(" ", 14) + "used: no calls in 7 days"; ocSecond != want {
 		t.Errorf("opencode second line = %q, want %q", ocSecond, want)
 	}
-	_ = ocFirst
+	for _, tool := range []string{"claude-code", "opencode", "mistral-vibe"} {
+		first, second, _ := cutStatusLine(findStatusLineOrFatal(t, s, tool))
+		if len(first) < 14 || first[12:14] != "  " || first[14] == ' ' {
+			t.Errorf("%s first line is not aligned at column 14: %q", tool, first)
+		}
+		if !strings.HasPrefix(second, strings.Repeat(" ", 14)) || second[14] == ' ' {
+			t.Errorf("%s second line is not indented 14: %q", tool, second)
+		}
+	}
 	if strings.Contains(s, "no skill action") {
 		t.Errorf("the status leaks the no-skill-action error:\n%s", s)
 	}
