@@ -1434,7 +1434,9 @@ in real sessions on a local oMLX model (2026-12-29):
   memorAI's MCP instructions (with the repo's rules) to the model, so a
   connected session is also a receiving one. A `memorai` entry already
   there (one you configured) is left alone, and `--undo` removes only
-  the entry connect wrote — one you changed since stays. A config that
+  the entry connect wrote — one you changed since stays. The connect
+  manifest records which memorai binary ran the connect, so an undo
+  run from another binary (a source build, then brew) still finds it. A config that
   exists only as `opencode.jsonc` is refused (its comments cannot be
   kept): add memorAI by hand or rename the file.
 - **Pi** (`pi`): `pi mcp add memorai --exposure direct --description

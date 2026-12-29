@@ -204,15 +204,19 @@ var toolSpecs = []Tool{
 			// MEMORAI_HOME the later Vibe launch does not have.
 			command := tomlBasicString("env MEMORAI_HOME=" + shellWord(env.DataHome) + " " +
 				shellWord(env.Bin) + " session-start --client mistral-vibe --format vibe")
-			// hooks defined inline (hooks = [...]) cannot take an
-			// appended [[hooks]] table: the file would not parse.
-			if cur, err := readExistingFile(hookFile); err != nil {
-				return nil, err
-			} else if inlineHooks(cur) {
-				return nil, fmt.Errorf("not edited: %s: hooks are defined inline (hooks = [...]); add the memorai hook by hand", hookFile)
-			}
+
 			block := "[[hooks]]\nname = \"memorai\"\ntype = \"session_start\"\ncommand = \"" + command + "\""
-			patch, unpatch := tomlBlockPatch(hookFile, block)
+			blockPatch, unpatch := tomlBlockPatch(hookFile, block)
+			// Hooks defined inline (hooks = [...]) cannot take an
+			// appended [[hooks]] table — the file would not parse. The
+			// check is on the bytes the patch reads, so the preview and
+			// the apply both refuse; the undo (unpatch) is not blocked.
+			patch := func(old []byte) ([]byte, error) {
+				if inlineHooks(old) {
+					return nil, fmt.Errorf("not edited: %s: hooks are defined inline (hooks = [...]); add the memorai hook by hand", hookFile)
+				}
+				return blockPatch(old)
+			}
 			return []Action{
 				// vibe mcp add rewrites config.toml itself.
 				// The data home goes in explicitly: Vibe starts MCP
@@ -251,8 +255,11 @@ func inlineHooks(data []byte) bool {
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
-		if key, _, ok := strings.Cut(line, "="); ok && strings.TrimSpace(key) == "hooks" {
-			return true
+		if key, _, ok := strings.Cut(line, "="); ok {
+			k := strings.Trim(strings.TrimSpace(key), `"'`)
+			if k == "hooks" {
+				return true
+			}
 		}
 	}
 	return false

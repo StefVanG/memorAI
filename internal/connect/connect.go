@@ -346,7 +346,7 @@ func Apply(env Env, acts []Action, now time.Time) error {
 			Touches:       a.Touches,
 		})
 		if err := writeAtomic(filepath.Join(dir, "manifest.json"),
-			manifestJSON(tool, now, applied), 0o600); err != nil {
+			manifestJSON(tool, env.Bin, now, applied), 0o600); err != nil {
 			return applyErr(tool, applied, len(acts), err)
 		}
 	}
@@ -428,6 +428,7 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 		return nil, fmt.Errorf("%s: read the connect manifest: %v", toolID, err)
 	}
 	var m struct {
+		Bin     string           `json:"bin"`
 		Actions []manifestAction `json:"actions"`
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -437,7 +438,15 @@ func Undo(env Env, toolID string, now time.Time) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	acts, err := tool.Actions(env)
+	// The actions are built with the binary the connect ran from (the
+	// manifest records it): an undo run from another memorai binary —
+	// a source build, then brew — still recognises the entries connect
+	// wrote, and an entry the user re-pointed is still theirs.
+	actEnv := env
+	if m.Bin != "" {
+		actEnv.Bin = m.Bin
+	}
+	acts, err := tool.Actions(actEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -977,12 +986,13 @@ type manifestAction struct {
 
 // manifestJSON is the manifest of one connect run, written after
 // every applied action so a partially applied run is still undoable.
-func manifestJSON(tool string, now time.Time, applied []manifestAction) []byte {
+func manifestJSON(tool, bin string, now time.Time, applied []manifestAction) []byte {
 	m := struct {
 		Tool    string           `json:"tool"`
 		At      string           `json:"at"`
+		Bin     string           `json:"bin,omitempty"`
 		Actions []manifestAction `json:"actions"`
-	}{Tool: tool, At: now.UTC().Format(time.RFC3339), Actions: applied}
+	}{Tool: tool, At: now.UTC().Format(time.RFC3339), Bin: bin, Actions: applied}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		// The fields are plain strings and string slices: this

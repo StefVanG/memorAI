@@ -788,3 +788,79 @@ func TestVibeInlineHooksRefused(t *testing.T) {
 		t.Fatalf("Plan = %v, want a refusal naming %s", err, hooks)
 	}
 }
+
+// TestOpenCodeUndoFromAnotherBinary (Codex D1 re-review): connect run
+// from one memorai binary and undo from another (a source build, then
+// brew) still removes the entry connect wrote: it is recognised by
+// its shape, not by the undo's own binary path.
+func TestOpenCodeUndoFromAnotherBinary(t *testing.T) {
+	f := newTestEnv(t)
+	cfg := openCodeConfig(t, f)
+	original := "{\n  \"model\": \"m\"\n}\n"
+	mustSeed(t, cfg, original)
+	oc := toolWithID(t, "opencode")
+	acts, err := connect.Plan(f.env(), oc)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if err := connect.Apply(f.env(), acts, d1Now); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	other := f.env()
+	other.Bin = "/opt/homebrew/bin/memorai"
+	if _, err := connect.Undo(other, "opencode", d1Now); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	if got := mustRead(t, cfg); string(got) != original {
+		t.Errorf("undo from another binary left:\n%s\nwant the original:\n%s", got, original)
+	}
+}
+
+// TestVibeInlineHooksQuotedAndAtApply (Codex D1 re-review): the quoted
+// key form ("hooks" = []) is refused too; the check runs on the bytes
+// the patch reads (so a file turned inline after the preview is
+// refused at apply); and an inline file does not block the undo.
+func TestVibeInlineHooksQuotedAndAtApply(t *testing.T) {
+	t.Run("quoted key", func(t *testing.T) {
+		f := newTestEnv(t)
+		hooks := filepath.Join(f.home, ".vibe", "hooks.toml")
+		mustSeed(t, hooks, "\"hooks\" = []\n")
+		if _, err := connect.Plan(f.env(), toolWithID(t, "mistral-vibe")); err == nil || !strings.Contains(err.Error(), hooks) {
+			t.Fatalf("Plan = %v, want a refusal naming %s", err, hooks)
+		}
+	})
+	t.Run("turned inline after the preview", func(t *testing.T) {
+		f := newTestEnv(t)
+		hooks := filepath.Join(f.home, ".vibe", "hooks.toml")
+		acts, err := connect.Plan(f.env(), toolWithID(t, "mistral-vibe"))
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		mustSeed(t, hooks, "hooks = []\n")
+		if err := connect.Apply(f.env(), acts, d1Now); err == nil {
+			t.Fatalf("Apply wrote into an inline hooks.toml")
+		}
+		if got := mustRead(t, hooks); string(got) != "hooks = []\n" {
+			t.Errorf("apply changed the inline file: %q", got)
+		}
+	})
+	t.Run("an inline file does not block the undo", func(t *testing.T) {
+		f := newTestEnv(t)
+		hooks := filepath.Join(f.home, ".vibe", "hooks.toml")
+		vibe := toolWithID(t, "mistral-vibe")
+		acts, err := connect.Plan(f.env(), vibe)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if err := connect.Apply(f.env(), acts, d1Now); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		mustSeed(t, hooks, "hooks = []\n")
+		if _, err := connect.Undo(f.env(), "mistral-vibe", d1Now); err != nil {
+			t.Fatalf("Undo blocked by an inline hooks.toml: %v", err)
+		}
+		if !f.called("vibe", "mcp", "remove", "memorai") {
+			t.Errorf("undo did not remove the MCP registration; calls: %#v", f.calls)
+		}
+	})
+}

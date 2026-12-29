@@ -29,6 +29,7 @@ func jsonEntryPatch(file string, path []string, value func() jval) (
 	patch func(old []byte) ([]byte, error),
 	unpatch func(cur []byte) ([]byte, error),
 ) {
+
 	if len(path) == 0 {
 		err := fmt.Errorf("not edited: %s: an empty path", file)
 		return func(_ []byte) ([]byte, error) { return nil, err },
