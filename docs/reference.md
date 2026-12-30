@@ -1446,7 +1446,10 @@ in real sessions on a local oMLX model (2026-12-29):
   is `Before your first reply in every session, call
   memorai_session_start and follow the rules it returns.` Pi has no
   session-start hook: the agent's own `memorai_session_start` call is
-  the receiving check. An `AGENTS.md` with unmatched memorAI markers
+  the receiving check, and the rules arrive only when the model follows
+  that line (in a test with a small local model and a one-line
+  greeting, it did in 2 of 5 sessions; `memorai connect --status`
+  shows whether it happens for you). An `AGENTS.md` with unmatched memorAI markers
   is refused, so neither connect nor undo can cut into your own
   instructions. Pi asks once per folder whether to trust it.
 - **Mistral Vibe** (`mistral-vibe`): `vibe mcp add memorai --transport
